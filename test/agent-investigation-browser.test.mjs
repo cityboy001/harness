@@ -89,7 +89,9 @@ test('real preview accepts a rewritten static navigation selector after scoped i
   const website = { ...files, 'index.html': '<button class="add" id="first">加购 A</button><button class="add">加购 B</button><a href="admin.html">后台</a>',
     'admin.html': '<h1>后台管理</h1>' };
   const ambiguous = await browserTest({ files: website, actions: [{ action: 'click', selector: '.add' }] }, { executablePath });
-  assert.match(ambiguous.steps[0].error, /strict mode violation/);
+  assert.match(ambiguous.steps[0].error, /\.add 匹配到 2 个元素/);
+  assert.deepEqual(ambiguous.steps[0].controls.filter(({ class: className }) => className === 'add')
+    .map(({ label }) => label), ['加购 A', '加购 B']);
   const fixed = await browserTest({ files: website, actions: [
     { action: 'click', selector: '#first' }, { action: 'click', selector: 'a[href="admin.html"]' },
     { action: 'assert_text', value: '后台管理' }
@@ -124,4 +126,29 @@ test('real Chromium can open the requested page directly at a phone viewport', {
   assert.equal(result.status, 'passed', JSON.stringify(result));
   assert.equal(result.steps[0].measurement.width, 375);
   assert.equal(result.steps[0].measurement.page, 'calendar.html');
+});
+
+test('layout waits for calendar cells rendered after a click and supports structural selectors', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 12000
+}, async () => {
+  const website = { ...files, 'index.html': `<h1>2026 年 11 月</h1><button id="load">显示日历</button>
+    <section id="calendar"><header>星期日</header></section><script>
+    document.querySelector('#load').onclick = () => setTimeout(() => {
+      document.querySelector('#calendar').insertAdjacentHTML('beforeend', '<div class="day">1</div><div class="day">2</div>');
+    }, 250);
+    </script>` };
+  const result = await browserTest({ files: website, actions: [
+    { action: 'click', selector: '#load' },
+    { action: 'assert_layout', scope: '#calendar', selector: '.day:nth-child(2 of .day)',
+      reference: '.day:nth-child(2)', metric: 'verticalGap', comparison: 'min', limit: 0 },
+    { action: 'assert_layout', scope: '#calendar', selector: '.day:nth-child(1)',
+      metric: 'rightInset', comparison: 'min', limit: 0 }
+  ] }, { executablePath });
+  assert.equal(result.steps[1]?.ok, true, JSON.stringify(result));
+  assert.match(result.steps[2]?.error, /容器内目标 \.day:nth-child\(1\) 匹配到 0 个元素/);
+  assert.equal(result.status, 'failed');
+  const textMismatch = await browserTest({ files: website, actions: [
+    { action: 'assert_text', selector: 'h1', value: '2026年11月', exact: true }
+  ] }, { executablePath });
+  assert.match(textMismatch.steps[0]?.error, /2026年11月.*2026 年 11 月/);
 });

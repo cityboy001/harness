@@ -59,7 +59,8 @@ export function openStore(root, encryptionKey) {
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       prompt TEXT NOT NULL, model_id TEXT NOT NULL, model_name TEXT NOT NULL, state TEXT NOT NULL,
-      response TEXT, created INTEGER NOT NULL, result_type TEXT, agent_progress TEXT, agent_events TEXT
+      response TEXT, created INTEGER NOT NULL, result_type TEXT, agent_progress TEXT, agent_events TEXT,
+      agent_started_at INTEGER, agent_elapsed_ms INTEGER
     );
     CREATE TABLE IF NOT EXISTS message_reasoning (
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -97,6 +98,8 @@ export function openStore(root, encryptionKey) {
   }
   if (!messageColumns.has('agent_progress')) db.exec('ALTER TABLE messages ADD COLUMN agent_progress TEXT');
   if (!messageColumns.has('agent_events')) db.exec('ALTER TABLE messages ADD COLUMN agent_events TEXT');
+  if (!messageColumns.has('agent_started_at')) db.exec('ALTER TABLE messages ADD COLUMN agent_started_at INTEGER');
+  if (!messageColumns.has('agent_elapsed_ms')) db.exec('ALTER TABLE messages ADD COLUMN agent_elapsed_ms INTEGER');
   if (!messageColumns.has('chat_id')) db.exec('ALTER TABLE messages ADD COLUMN chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE');
   db.exec('CREATE INDEX IF NOT EXISTS chat_message_history ON messages(project_id, chat_id, created)');
   db.prepare(`UPDATE messages SET state = 'failed', agent_progress = NULL, response = CASE WHEN EXISTS (

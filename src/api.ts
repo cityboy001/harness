@@ -45,9 +45,10 @@ export type AgentEvent =
   | { kind: 'assign'; role: AgentRole; task: string; round: number; taskId?: string; title?: string; dependsOn?: string[] }
   | { kind: 'status'; role: AgentRole; state: AgentState; detail?: string; taskId?: string; title?: string }
   | { kind: 'check'; role: 'browser'; state: 'done' | 'failed'; round: number; step?: number; action?: string; selector?: string; expected?: string; detail?: string; diagnostic?: boolean }
-  | { kind: 'activity'; taskId?: string; detail: string; decision?: string }
+  | { kind: 'activity'; taskId?: string; detail: string; decision?: string; elapsedMs?: number }
+  | { kind: 'progress'; detail: string; elapsedMs: number; taskId?: never; decision?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
-export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | null; agent_progress: string | null; agent_events?: AgentEvent[] }
+export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null }
 export interface ProjectChat { id: string; title: string }
 export interface ProjectWorkspace {
   project: Project;

@@ -635,9 +635,10 @@ test('editor helpers accumulate small patches, preserve a partial patch after tr
         ] });
         case 2:
           assert.equal(observations[0].results[0].status, 'partial');
-          assert.match(observations[0].results[0].error, /预算/);
+          assert.match(observations[0].results[0].error, /长度截断.*3000 \/ 15800.*2800 推理 token.*3200 \/ 16000/);
           assert.deepEqual(observations[0].results[0].files, ['a.js', 'b.js']);
           assert.equal(observations[0].results[1].status, 'done');
+          assert.equal(tokens, 45010);
           return call('merge', 'merge_delegated_changes', { batch: observations[0].batch });
         default: return JSON.stringify({ summary: '并行改动已合并', candidate: observations.at(-1).candidate });
       }
@@ -646,14 +647,22 @@ test('editor helpers accumulate small patches, preserve a partial patch after tr
     if (title === '脚本') {
       if (!observations.length) return call('first', 'submit_patch', { changes: { 'a.js': 'const a = 1;' } });
       if (observations.length === 1) return call('second', 'submit_patch', { changes: { 'b.js': 'const b = 2;' } });
-      throw new ModelOutputLimitError();
+      throw new ModelOutputLimitError({ requestedTokens: tokens, usage: {
+        completion_tokens: 3000, completion_tokens_details: { reasoning_tokens: 2800 }
+      } });
     }
-    if (!observations.length && tokens === 9000) return call('first', 'submit_patch', { changes: {} }, 8640);
+    if (!observations.length) {
+      assert.equal(tokens, 16000);
+      return call('first', 'submit_patch', { changes: {} }, tokens - 360);
+    }
     assert.equal(tokens, 360);
     assert.equal(options.toolChoice, 'none');
-    return '{"changes":{"style.css":"h1 { color: blue; }"},"summary":"样式完成"}';
-  }, { maxTokens: 32000, react: true, onActivity: event => activity.push(event) });
+    return { usage: { completion_tokens: 50 }, message: {
+      content: '{"changes":{"style.css":"h1 { color: blue; }"},"summary":"样式完成"}'
+    } };
+  }, { maxTokens: 64000, react: true, onActivity: event => activity.push(event) });
   assert.deepEqual([output.files['a.js'], output.files['b.js'], output.files['style.css']],
     ['const a = 1;', 'const b = 2;', 'h1 { color: blue; }']);
-  assert.ok(activity.some(event => event.detail === '子 Agent 部分完成' && event.decision.includes('预算')));
+  assert.ok(activity.some(event => event.detail === '子 Agent 开始' && event.decision.includes('分配 16000 输出 token')));
+  assert.ok(activity.some(event => event.detail === '子 Agent 部分完成' && event.decision.includes('长度截断')));
 });

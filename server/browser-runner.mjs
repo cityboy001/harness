@@ -75,8 +75,8 @@ async function snapshot(target) {
     undefined, { timeout: actionTimeout })).slice(0, 4500);
 }
 
-async function visibleControls(scope) {
-  return scope.locator('button, input, select, textarea, a, [role="button"]').evaluateAll((nodes) =>
+async function visibleControls(scope, selector = 'button, input, select, textarea, a, [role="button"]') {
+  return scope.locator(selector).evaluateAll((nodes) =>
     nodes.filter((node) => node.getClientRects().length).slice(0, 20).map((node) => ({
       tag: node.tagName.toLowerCase(),
       id: node.id.slice(0, 100),
@@ -88,9 +88,8 @@ async function visibleControls(scope) {
 }
 
 async function measureLayout(frame, step) {
-  return frame.locator('html').evaluate(async (root, { scope, selector, reference, metric }) => {
+  return frame.locator('html[data-builder-preview-ready]').evaluate(async (root, { scope, selector, reference, metric }) => {
     const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-    await nextFrame();
     const unique = (parent, css, label) => {
       const matches = parent.querySelectorAll(css);
       if (matches.length !== 1) throw new Error(`${label} ${css} 匹配到 ${matches.length} 个元素，需要唯一匹配。`);
@@ -106,15 +105,17 @@ async function measureLayout(frame, step) {
       }
       return { left, top, right, bottom, width, height };
     };
-    const container = unique(root.ownerDocument, scope, '组件容器');
-    const target = unique(container, selector, '目标');
-    const other = reference ? unique(container, reference, '参考元素') : null;
-    if (target === other) throw new Error('目标与参考元素必须不同。');
-    const read = () => [rect(container, '组件容器'), rect(target, '目标'), other ? rect(other, '参考元素') : null];
+    const read = () => {
+      const container = unique(root.ownerDocument, scope, '组件容器');
+      const target = unique(container, selector, '容器内目标');
+      const other = reference ? unique(container, reference, '容器内参考元素') : null;
+      if (target === other) throw new Error('目标与参考元素必须不同。');
+      return [rect(container, '组件容器'), rect(target, '目标'), other ? rect(other, '参考元素') : null];
+    };
     const deadline = performance.now() + 1800;
     let previous;
     let stable;
-    let visibilityError;
+    let measurementError;
     while (performance.now() < deadline) {
       await nextFrame();
       try {
@@ -124,13 +125,14 @@ async function measureLayout(frame, step) {
           break;
         }
         previous = current;
-        visibilityError = undefined;
+        measurementError = undefined;
       } catch (error) {
-        visibilityError = error;
+        if (error.name === 'SyntaxError') throw error;
+        measurementError = error;
         previous = undefined;
       }
     }
-    if (!stable) throw visibilityError ?? new Error('元素边界仍在变化，无法取得稳定的布局测量。');
+    if (!stable) throw measurementError ?? new Error('元素边界仍在变化，无法取得稳定的布局测量。');
     const [boundary, subject, referenceRect] = stable;
     const anchor = referenceRect ?? boundary;
     const values = {
@@ -143,7 +145,7 @@ async function measureLayout(frame, step) {
       centerYAlignment: Math.abs((subject.top + subject.bottom - anchor.top - anchor.bottom) / 2)
     };
     return { value: values[metric], width: innerWidth, height: innerHeight, scrollX, scrollY,
-      target: subject, scope: boundary, ...(other && { reference: anchor }) };
+      target: subject, scope: boundary, ...(referenceRect && { reference: anchor }) };
   }, step, { timeout: actionTimeout });
 }
 
@@ -217,6 +219,24 @@ async function performAction(frame, step) {
       throw new Error('Unsupported action');
   }
   return {};
+}
+
+async function actionError(frame, step, error) {
+  const message = String(error.message).split('\n')[0].slice(0, 300);
+  if (step.action === 'assert_layout' || step.action === 'scroll_until') return message;
+  const target = frame.locator(step.selector || 'body');
+  const count = await target.count().catch(() => undefined);
+  if (count === 0 && step.selector && step.action !== 'assert_count') return `当前预览页找不到 ${step.selector}。`;
+  if (count > 1 && message.includes('strict mode violation')) {
+    return `${step.selector} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
+  }
+  if (step.action === 'assert_text' && error.name === 'TimeoutError') {
+    const actual = await target.filter({ visible: true }).evaluateAll((elements) => elements.slice(0, 3)
+      .map((element) => (element.innerText ?? '').trim().slice(0, 180))).catch(() => []);
+    const sample = actual.length ? `目标可见文字样本 ${actual.map((value) => JSON.stringify(value)).join('、')}。` : '目标没有可见文字样本。';
+    return `在 ${step.selector || '页面'} 未找到${step.exact ? '完全' : ''}匹配的可见文字 ${JSON.stringify(step.value)}。${sample}`;
+  }
+  return message;
 }
 
 export async function browserTest({ files, actions, page: initialPage, viewport }, { executablePath } = {}) {
@@ -300,10 +320,10 @@ export async function browserTest({ files, actions, page: initialPage, viewport 
         }
         steps.push({ action: step.action, ok: true, ...await performAction(frame, step) });
       } catch (error) {
-        const controls = await visibleControls(frame).catch(() => []);
-        const missing = step.selector && await frame.locator(step.selector).count().then((count) => count === 0).catch(() => false);
-        const errorText = missing && step.action !== 'scroll_until' ? '当前预览页找不到 ' + step.selector :
-          String(error.message).split('\n')[0].slice(0, 240);
+        const ambiguous = String(error.message).includes('strict mode violation');
+        const matches = ambiguous && step.selector ? await visibleControls(frame, step.selector).catch(() => []) : [];
+        const controls = matches.length ? matches : await visibleControls(frame).catch(() => []);
+        const errorText = await actionError(frame, step, error);
         const classToken = step.action === 'assert_text' && /^[A-Za-z_][\w-]{0,39}$/.test(step.value) ? step.value : null;
         const classMatches = classToken && await frame.locator(step.selector || 'body').evaluateAll(
           (nodes, token) => nodes.some((node) => Array.from(node.getElementsByClassName(token)).some(

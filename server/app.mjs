@@ -287,13 +287,16 @@ export async function createApp(config) {
     const chats = store.all("SELECT id, coalesce(title, '新对话') AS title FROM project_chats WHERE project_id = ? ORDER BY created DESC, rowid DESC", item.id);
     const activeGeneration = store.get("SELECT id, chat_id, agent_progress FROM messages WHERE project_id = ? AND state = 'running'", item.id) ?? null;
     const records = store.all(`SELECT messages.id, prompt, model_id, model_name, state, response, created, result_type, agent_progress, agent_events,
+      agent_started_at, agent_elapsed_ms,
       message_reasoning.message_id IS NOT NULL AS has_reasoning,
       EXISTS (SELECT 1 FROM generation_runs r
         WHERE r.message_id = messages.id AND r.base_revision IS ? AND r.draft_files IS NOT NULL) AS has_checkpoint FROM messages
       LEFT JOIN message_reasoning ON message_reasoning.message_id = messages.id
       WHERE project_id = ? AND chat_id IS ? ORDER BY created, messages.rowid`, item.active_revision, item.id, chat);
-    return { project: projectView(item), chats, activeGeneration, messages: records.map(({ agent_events, ...record }) => ({
-      ...record, agent_events: agent_events ? JSON.parse(agent_events) : []
+    const now = Date.now();
+    return { project: projectView(item), chats, activeGeneration, messages: records.map(({ agent_events, agent_started_at, agent_elapsed_ms, ...record }) => ({
+      ...record, agent_events: agent_events ? JSON.parse(agent_events) : [],
+      agent_elapsed_ms: record.state === 'running' && agent_started_at !== null ? Math.max(0, now - agent_started_at) : agent_elapsed_ms
     })) };
   });
   route('POST', '/projects/:id/chats', async (request, reply) => {
@@ -355,11 +358,15 @@ export async function createApp(config) {
     const modelId = resume ? resume.model_id : field(request.body?.modelId ?? 'platform', '模型', 64);
     const model = modelConfig(modelId, item.user_id);
     const messageId = resumeId ?? id();
+    const startedAt = Date.now();
+    const started = performance.now();
+    const elapsed = () => Math.floor(performance.now() - started);
     store.transaction(() => {
       if (store.get("SELECT id FROM messages WHERE project_id = ? AND state = 'running'", item.id)) throw new PublicError(409, '这个项目正在生成，请等待当前请求完成。');
       if (tasks.size >= (config.generationConcurrency ?? 4)) throw new PublicError(503, '生成任务较多，请稍后重试。');
       if (resume) {
-        store.run("UPDATE messages SET state = 'running', response = NULL, agent_events = NULL, agent_progress = ? WHERE id = ?", '正在继续修改候选…', messageId);
+        store.run("UPDATE messages SET state = 'running', response = NULL, agent_events = NULL, agent_progress = ?, agent_started_at = ?, agent_elapsed_ms = NULL WHERE id = ?",
+          '正在继续修改候选…', startedAt, messageId);
         store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
         return;
       }
@@ -369,18 +376,23 @@ export async function createApp(config) {
       } else {
         quota(item.user_id + ':' + (modelId === 'demo' ? 'demo' : 'custom'), config.dailyCustom ?? 30);
       }
-      const now = Date.now();
-      store.run('INSERT INTO messages (id, project_id, chat_id, prompt, model_id, model_name, state, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        messageId, item.id, chat, prompt, modelId, model.name, 'running', now);
+      store.run('INSERT INTO messages (id, project_id, chat_id, prompt, model_id, model_name, state, created, agent_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        messageId, item.id, chat, prompt, modelId, model.name, 'running', startedAt, startedAt);
       if (modelId !== 'demo') store.run('INSERT INTO generation_runs (message_id, base_revision) VALUES (?, ?)', messageId, item.active_revision);
       if (chat) store.run('UPDATE project_chats SET title = ? WHERE id = ? AND title IS NULL',
         [...prompt.replace(/\s+/gu, ' ')].slice(0, 32).join(''), chat);
-      store.run('UPDATE projects SET updated = ? WHERE id = ?', now, item.id);
+      store.run('UPDATE projects SET updated = ? WHERE id = ?', startedAt, item.id);
     });
     const controller = new AbortController();
     const { signal } = controller;
     const task = (async () => {
       const events = [];
+      let lastProgress;
+      function recordEvent(event) {
+        if (signal.aborted || events.length >= 100) return;
+        events.push({ ...event, elapsedMs: elapsed() });
+        store.run('UPDATE messages SET agent_events = ? WHERE id = ?', JSON.stringify(events), messageId);
+      }
       const draftController = new AbortController();
       const draftSignal = AbortSignal.any([signal, draftController.signal]);
       let draft;
@@ -459,13 +471,13 @@ export async function createApp(config) {
               ? (config.deepseekMaxTokens ?? 64000)
               : (config.maxTokens ?? 10000),
             onProgress(stage) {
-              if (signal.aborted) return;
+              if (signal.aborted || stage === lastProgress) return;
+              lastProgress = stage;
               store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage || null, messageId);
+              if (stage) recordEvent({ kind: 'progress', detail: stage });
             },
             onActivity({ detail, decision }) {
-              if (signal.aborted || events.length >= 100) return;
-              events.push({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
-              store.run('UPDATE messages SET agent_events = ? WHERE id = ?', JSON.stringify(events), messageId);
+              recordEvent({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
             },
             onReasoning(chunk) {
               if (signal.aborted || reasoningTruncated) return;
@@ -483,7 +495,8 @@ export async function createApp(config) {
           const saved = store.get('SELECT draft_id FROM generation_runs WHERE message_id = ?', messageId);
           if (saved?.draft_id) throw new PublicError(422, '本轮未提交已验证的版本，已保留候选。\n\n' + output.summary);
           store.transaction(() => {
-            store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL WHERE id = ?", output.summary, messageId);
+            store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+              output.summary, elapsed(), messageId);
             store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
           });
           return;
@@ -498,18 +511,20 @@ export async function createApp(config) {
           }
           store.run('INSERT INTO revisions VALUES (?, ?, ?, ?)', next, item.id, (prior?.version ?? 0) + 1, JSON.stringify(output.files));
           store.run('UPDATE projects SET active_revision = ?, updated = ? WHERE id = ?', next, Date.now(), item.id);
-          store.run("UPDATE messages SET state = 'complete', result_type = 'revision', response = ?, agent_progress = NULL WHERE id = ?", output.summary, messageId);
+          store.run("UPDATE messages SET state = 'complete', result_type = 'revision', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+            output.summary, elapsed(), messageId);
           store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
         }), signal, !previewClosed);
       } catch (error) {
         flushReasoning();
         if (signal.aborted) {
-          store.run("UPDATE messages SET state = ?, agent_progress = NULL, response = ? WHERE id = ?",
-            closing ? 'failed' : 'stopped', closing ? '平台重启中断了生成。可继续修改已保存的候选。' : '已停止生成。', messageId);
+          store.run("UPDATE messages SET state = ?, agent_progress = NULL, response = ?, agent_elapsed_ms = ? WHERE id = ?",
+            closing ? 'failed' : 'stopped', closing ? '平台重启中断了生成。可继续修改已保存的候选。' : '已停止生成。', elapsed(), messageId);
           return;
         }
         if (!(error instanceof PublicError)) app.log.error({ project: item.id, code: error.code, name: error.name }, 'Generation failed');
-        store.run("UPDATE messages SET state = 'failed', response = ?, agent_progress = NULL WHERE id = ?", error instanceof PublicError ? error.message : '生成失败，请稍后重试。', messageId);
+        store.run("UPDATE messages SET state = 'failed', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+          error instanceof PublicError ? error.message : '生成失败，请稍后重试。', elapsed(), messageId);
       } finally {
         await discardDraft();
       }

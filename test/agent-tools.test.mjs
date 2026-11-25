@@ -168,7 +168,9 @@ test('browser actions validate and normalize all supported operation arguments',
     ['inconsistent count range', [{ ...valid[7], maxCount: 0 }], /maxCount/],
     ['layout without scope', [{ ...layout, scope: undefined }], /scope/],
     ['gap without reference', [{ ...layout, reference: undefined }], /reference/],
-    ['directional layout with fabricated limit', [{ ...layout, limit: 1 }], /limit/],
+    ['directional layout with fabricated limit', [{ ...layout, comparison: 'not_increase', limit: 1 }], /not_increase.*省略 limit/],
+    ['directional layout with tolerance', [{ ...layout, comparison: 'not_increase', tolerance: 1 }], /tolerance.*equals/],
+    ['inset with reference', [{ ...layout, metric: 'rightInset' }], /rightInset.*省略 reference/],
     ['absolute layout without a threshold', [{ ...layout, comparison: 'min' }], /limit/],
     ['invalid acceptance ID', [{ ...layout, acceptanceId: 'Gap!' }], /acceptanceId/]
   ]) {

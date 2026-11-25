@@ -60,6 +60,7 @@ test('a failed browser check preserves a private candidate and resumes the same 
   }
   const failed = await waitFor('failed');
   assert.equal(failed.messages[0].has_checkpoint, 1);
+  assert.ok(Number.isInteger(failed.messages[0].agent_elapsed_ms));
   assert.equal(failed.project.revision, null);
   assert.equal(failed.project.hasSavedDraft, true);
   await app.close();
@@ -240,11 +241,17 @@ test('the owner can stop an active browser acceptance without publishing its dra
   assert.equal((await request('POST', stop, {}, outsider)).statusCode, 404);
   const active = (await get()).messages.find((entry) => entry.id === id);
   assert.equal(active.agent_progress, '正在检查候选网站…');
+  assert.ok(Number.isInteger(active.agent_elapsed_ms));
+  const earlierProgress = active.agent_events.filter((event) => event.kind === 'progress');
+  assert.equal(earlierProgress.at(-1).detail, active.agent_progress);
+  assert.ok(earlierProgress.every((event) => Number.isInteger(event.elapsedMs) && event.elapsedMs <= active.agent_elapsed_ms));
   assert.equal((await request('POST', stop, {}, owner)).statusCode, 202);
   await browserCancelled.promise;
   const stopped = await finished(id);
   assert.equal(stopped.state, 'stopped');
   assert.deepEqual(stopped.agent_events, active.agent_events);
+  assert.ok(stopped.agent_elapsed_ms >= earlierProgress.at(-1).elapsedMs);
+  assert.equal((await get()).messages.find((entry) => entry.id === id).agent_elapsed_ms, stopped.agent_elapsed_ms);
   assert.deepEqual((await request('POST', stop, {}, owner)).json(), { state: 'stopped' });
   assert.equal((await get()).project.revision, baseline);
   assert.equal((await get()).project.preview, 'running');
@@ -509,6 +516,7 @@ test('the agent opens and closes the workspace preview without changing the publ
   const closed = await generate('关闭预览', 'platform');
   assert.equal(closed.project.preview, 'stopped');
   assert.equal(closed.message.result_type, 'answer');
+  assert.ok(Number.isInteger(closed.message.agent_elapsed_ms));
   assert.equal(closed.message.agent_events.at(-1).detail, '已关闭预览');
   const opened = await generate('打开预览', 'platform');
   assert.equal(opened.project.preview, 'running');

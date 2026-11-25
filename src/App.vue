@@ -132,11 +132,18 @@ const sharedError = ref('');
 const shareLink = ref<ShareLink | null>(null);
 const shareFeedback = ref('');
 let poll: ReturnType<typeof setInterval> | undefined;
+let elapsedObservedAt = 0;
+const elapsedNow = ref(0);
 let polling: symbol | undefined;
 let viewToken = 0;
 let renderToken = 0;
 
 const running = computed(() => Boolean(activeGeneration.value));
+watch(running, (active, _previous, onCleanup) => {
+  if (!active) return;
+  const timer = setInterval(() => { elapsedNow.value = performance.now(); }, 1000);
+  onCleanup(() => clearInterval(timer));
+});
 const runningInAnotherChat = computed(() => activeGeneration.value !== null && (activeGeneration.value.chat_id ?? '') !== selectedChat.value);
 const customModels = computed(() => models.value.filter((model) => model.source === 'custom'));
 const activeModel = computed(() => models.value.find((model) => model.id === selectedModel.value) ?? platform.value);
@@ -145,6 +152,10 @@ const demoModel = computed(() => models.value.find((model) => model.source === '
 
 function formatDate(value: number) {
   return new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(value);
+}
+function agentElapsed(item: Conversation) {
+  if (item.agent_elapsed_ms == null) return undefined;
+  return item.agent_elapsed_ms + (item.state === 'running' ? Math.max(0, elapsedNow.value - elapsedObservedAt) : 0);
 }
 function stateLabel(item: Project) {
   if (item.draftRevision) return '候选预览';
@@ -220,7 +231,7 @@ function toggleReasoning(open: boolean, item: Conversation) {
     return;
   }
   expandedReasoning.add(item.id);
-  if (!completedReasoning.has(item.id)) void readReasoning(item.id);
+  if (item.has_reasoning && !completedReasoning.has(item.id)) void readReasoning(item.id);
 }
 
 async function initialize() {
@@ -344,6 +355,8 @@ function workspaceData(id: string, chat: string) {
   return api<ProjectWorkspace>('projects/' + id + (chat ? '?chat=' + encodeURIComponent(chat) : ''));
 }
 function updateWorkspace(result: ProjectWorkspace) {
+  elapsedObservedAt = performance.now();
+  elapsedNow.value = elapsedObservedAt;
   current.value = result.project;
   chats.value = result.chats;
   activeGeneration.value = result.activeGeneration;
@@ -425,7 +438,10 @@ async function refreshWorkspace(force = false) {
     const changedAgentEvents = result.messages.at(-1)?.agent_events?.length !== history.value.at(-1)?.agent_events?.length;
     const atBottom = thread.value && thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight < 36;
     updateWorkspace(result);
-    for (const id of expandedReasoning) if (!completedReasoning.has(id)) void readReasoning(id);
+    for (const item of result.messages) {
+      if (expandedReasoning.has(item.id) && item.has_reasoning && !completedReasoning.has(item.id) &&
+          !item.agent_events?.some(event => event.kind === 'activity')) void readReasoning(item.id);
+    }
     if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
     if (changed || differentStatus || changedDraft) {
       if (result.project.preview === 'running' || result.project.draftRevision) await loadPreview();
@@ -748,8 +764,8 @@ onUnmounted(() => {
                   <p class="danger-text" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ item.response }}</span></p>
                   <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
                 </div>
-                <AgentProgress v-if="item.agent_events?.length || item.has_reasoning"
-                  :events="item.agent_events ?? []" :state="item.state"
+                <AgentProgress v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length || item.has_reasoning"
+                  :events="item.agent_events ?? []" :state="item.state" :elapsed-ms="agentElapsed(item)"
                   :has-reasoning="Boolean(item.has_reasoning)" :reasoning="reasoning[item.id]"
                   :reasoning-error="reasoningErrors[item.id]" @toggle-progress="toggleReasoning($event, item)" />
                 <p v-if="item.state === 'running'" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>

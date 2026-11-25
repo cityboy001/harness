@@ -74,7 +74,9 @@ export async function runReAct({ messages, definitions, handlers, completion, si
         thinking: true, stream: true, signal, onReasoning: reportReasoning
       });
     } catch (error) {
-      if (error instanceof ModelOutputLimitError) budget.remaining = 0;
+      if (error instanceof ModelOutputLimitError) {
+        budget.remaining = Math.max(0, budget.remaining - (error.completionTokens ?? budget.remaining));
+      }
       throw error;
     }
     signal.throwIfAborted();

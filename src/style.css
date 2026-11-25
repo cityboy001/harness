@@ -134,10 +134,10 @@ p { line-height: 1.6; }
 .generation-error svg { flex-shrink: 0; }
 .generation-error .retry { margin-top: 4px; }
 .agent-task-log { margin-top: 6px; min-width: 0; }
-.agent-task-log > summary { color: var(--muted); cursor: pointer; }
 .agent-activity { padding-inline-start: 20px; margin: 6px 0; overflow-wrap: anywhere; }
 .agent-activity li + li { margin-top: 5px; }
 .agent-activity strong { font-weight: 600; }
+.agent-event-detail { white-space: pre-wrap; }
 .agent-history { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; }
 
 .agent-progress { margin: 8px 0; border: 1px solid var(--line); border-radius: 9px; font-size: .85rem; }
@@ -149,7 +149,7 @@ p { line-height: 1.6; }
 .agent-state[data-state="running"] { color: var(--accent); }
 .agent-state[data-state="failed"] { color: var(--danger); }
 .agent-state[data-state="done"] { color: var(--green); }
-.agent-tally { margin-left: 8px; color: var(--muted); font-size: .76rem; font-weight: 400; }
+.agent-tally { display: inline-block; margin-left: 8px; color: var(--muted); font-size: .76rem; font-weight: 400; font-variant-numeric: tabular-nums; }
 .agent-task-list { gap: 0; }
 .agent-task { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 8px; padding: 9px 0; border-top: 1px solid var(--line); }
 .agent-task-mark { display: grid; place-items: center; width: 19px; height: 19px; border: 1px solid var(--line); border-radius: 50%; color: var(--muted); }

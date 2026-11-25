@@ -12,8 +12,13 @@ export class PublicError extends Error {
 }
 
 export class ModelOutputLimitError extends PublicError {
-  constructor() {
+  constructor({ requestedTokens, usage } = {}) {
     super(502, '模型输出达到上限，请缩小这次改动范围。');
+    this.requestedTokens = requestedTokens;
+    const used = usage?.completion_tokens;
+    if (Number.isSafeInteger(used) && used >= 0) this.completionTokens = used;
+    const reasoning = usage?.completion_tokens_details?.reasoning_tokens;
+    if (Number.isSafeInteger(reasoning) && reasoning > 0 && reasoning <= used) this.reasoningTokens = reasoning;
   }
 }
 
@@ -284,7 +289,9 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     if (error instanceof PublicError) throw error;
     throw new TransientModelError(502, signal.aborted ? '模型请求超时，请重试。' : '模型响应中断，请重试。');
   });
-  if (result.finishReason === 'length' && !options.test) throw new ModelOutputLimitError();
+  if (result.finishReason === 'length' && !options.test) {
+    throw new ModelOutputLimitError({ requestedTokens: maxTokens, usage: result.usage });
+  }
   if (result.finishReason === 'content_filter') throw new PublicError(422, '模型服务未完成这次请求，请检查需求后重试。');
   if (typeof result.message?.content !== 'string' && !result.message?.tool_calls?.length) {
     throw new PublicError(502, '模型没有返回文本内容。');

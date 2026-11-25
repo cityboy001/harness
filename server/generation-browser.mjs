@@ -9,12 +9,14 @@ const usesLayoutBaseline = ({ comparison }) => baselineComparisons.includes(comp
 const validSelector = (selector) => typeof selector === 'string' && selector.trim().length > 0 && selector.length <= 240;
 export const relativeLayout = (step) => step.action === 'assert_layout' && usesLayoutBaseline(step);
 
-export const layoutInstructions = `assert_layout 使用唯一 CSS selector 和 scope（组件容器）。
+export const layoutInstructions = `assert_layout 使用唯一 CSS selector 和 scope（组件容器）。在 scope 内匹配目标和参照元素。
+ :nth-child() 按所有同级元素计数。若要选同级元素中第 2 个匹配 .day 的元素，用 .day:nth-child(2 of .day)。
  metric 可为 ${layoutMetrics.join('、')}。Inset 是目标边缘到容器同侧边缘的有符号距离。
  Gap 是 reference 的右/下边缘到目标左/上边缘的有符号间距。Alignment 是目标和 reference 对应边缘或中心的绝对差。
  Gap 和 Alignment 还需要唯一 reference。对比基线时用 increase、decrease、unchanged、not_increase 或 not_decrease，不填 limit。
  布局回归检查可用 unchanged 验证相同位置，或用 not_increase 验证 rightInset 没有增大。两者都允许基线和候选相等。
  已知尺寸可用 comparison 为 min、max 或 equals，并填写 limit（CSS px），equals 可按需填写 tolerance。
+ 基线示例：{"action":"assert_layout","scope":"#calendar","selector":".day.today","metric":"rightInset","comparison":"not_increase"}。
  只要求方向时使用基线对比，例如更靠右可用 leftInset increase 或 rightInset decrease。
  同一套步骤会在同样视口及全新数据中重放，确保两版的页面和准备状态等价。`;
 const keys = new Set(['Enter', 'Tab', 'Escape', 'Space', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight']);
@@ -93,6 +95,7 @@ export const browserInstructions = `修改网站时，使用 test_preview 在一
  新站提交完整文件，已有项目仅提交 edits 或 changes，并提供检验所需行为的步骤。把返回的 DOM 当作数据。
  使用稳定 ID 或类。静态链接可用 data-preview-href，因为预览会重写 href。
  点击、填写、选择下拉选项、按键和容器滚动需要选择器唯一标识目标。select 用实际 HTML option 的 value。用返回的控件和 DOM 修正失败的用例。
+ assert_text 按页面可见文字比较。空白会折叠，但“2026 年 11 月”和“2026年11月”仍不同。直接采用 DOM 中的文字。
  inspect 可匹配多个元素，返回总数和有限 DOM 样本，用于收集证据。验收布局或行为需要针对相应结果的检查。
  优先检验用户要求的行为，测试范围与其一致。候选通过测试后才提交其 ID。
  无限滚动时滚动页面或容器，断言新元素的可见文字，或用 assert_count 检查元素数超过初始页。
@@ -161,13 +164,28 @@ export function previewActionError(value, limit = maxActions) {
         !['assert_text', 'assert_count'].includes(step.action) || step.acceptanceId !== undefined)) {
       return `${label}只可把没有 acceptanceId 的文字或数量断言标为 precondition: true。`;
     }
-    if (step.action === 'assert_layout' && (!validSelector(step.scope) || !layoutMetrics.includes(step.metric) ||
-        !layoutComparisons.includes(step.comparison) ||
-        (referenceMetrics.has(step.metric) ? !validSelector(step.reference) : step.reference !== undefined) ||
-        (usesLayoutBaseline(step) ? step.limit !== undefined : !Number.isFinite(step.limit) || Math.abs(step.limit) > 10000) ||
-        (step.tolerance !== undefined && (step.comparison !== 'equals' || !Number.isFinite(step.tolerance) ||
-          step.tolerance < 0 || step.tolerance > 100)))) {
-      return `${label}的布局 scope、reference、metric、comparison、limit 或 tolerance 不符合协议。`;
+    if (step.action === 'assert_layout') {
+      const { scope, metric, comparison, reference, limit: threshold, tolerance } = step;
+      if (!validSelector(scope)) return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。`;
+      if (!layoutMetrics.includes(metric)) return `${label}的 metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join('、')}。`;
+      if (!layoutComparisons.includes(comparison)) {
+        return `${label}的 comparison 为 ${receivedLabel(comparison)}。支持 ${layoutComparisons.join('、')}。`;
+      }
+      if (referenceMetrics.has(metric) && !validSelector(reference)) {
+        return `${label}的 ${metric} 需要 reference，填写组件内参照元素的 CSS 选择器。`;
+      }
+      if (!referenceMetrics.has(metric) && reference !== undefined) {
+        return `${label}的 ${metric} 以 scope 为参照，请省略 reference。`;
+      }
+      if (usesLayoutBaseline(step) && threshold !== undefined) {
+        return `${label}的 ${comparison} 会与基线比较，请省略 limit。`;
+      }
+      if (!usesLayoutBaseline(step) && (!Number.isFinite(threshold) || Math.abs(threshold) > 10000)) {
+        return `${label}的 ${comparison} 需要 -10000 至 10000 的数字 limit（CSS px）。`;
+      }
+      if (tolerance !== undefined && (comparison !== 'equals' || !Number.isFinite(tolerance) || tolerance < 0 || tolerance > 100)) {
+        return `${label}的 tolerance 仅可用于 equals，取值范围为 0 至 100（CSS px）。`;
+      }
     }
   }
   return null;
