@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   ChevronRight, CircleAlert, CircleCheck, Folder, LoaderCircle, Search, Sparkles, UploadCloud, X
 } from 'lucide-vue-next';
@@ -9,10 +9,24 @@ import {
 } from './api';
 import KnowledgeTree from './knowledge/KnowledgeTree.vue';
 import KnowledgeFolderView from './knowledge/KnowledgeFolderView.vue';
-import KnowledgeDocEditor from './knowledge/KnowledgeDocEditor.vue';
 import KnowledgeFilePreview from './knowledge/KnowledgeFilePreview.vue';
 import KnowledgeSearchQa from './knowledge/KnowledgeSearchQa.vue';
 import KnowledgeSearchModal from './knowledge/KnowledgeSearchModal.vue';
+import KnowledgeViewStatus from './knowledge/KnowledgeViewStatus.vue';
+import { canPreviewWithoutDetail } from './knowledge/preview-format';
+
+let docEditorLoad: Promise<typeof import('./knowledge/KnowledgeDocEditor.vue')> | undefined;
+function loadDocEditor() {
+  return docEditorLoad ??= import('./knowledge/KnowledgeDocEditor.vue').catch((error) => {
+    docEditorLoad = undefined;
+    throw error;
+  });
+}
+const KnowledgeDocEditor = defineAsyncComponent({
+  loader: loadDocEditor,
+  loadingComponent: KnowledgeViewStatus,
+  errorComponent: KnowledgeViewStatus
+});
 
 const props = defineProps<{
   projectId: string;
@@ -153,6 +167,23 @@ const currentFolderChildren = computed(() =>
   nodes.value.filter((n) => (n.parent_id ?? null) === activeFolderId.value)
 );
 
+function prepareDocEditor() {
+  // The async component reports a load error if the document is opened.
+  void loadDocEditor().catch(() => {});
+}
+
+watch(() => rightView.value === 'browse' && !selectedDetail.value && !loadingDetail.value
+  && currentFolderChildren.value.some((node) => node.node_type === 'doc'), (visibleDocs, _, onCleanup) => {
+  if (!visibleDocs) return;
+  if (typeof window.requestIdleCallback === 'function') {
+    const task = window.requestIdleCallback(prepareDocEditor);
+    onCleanup(() => window.cancelIdleCallback(task));
+  } else {
+    const task = window.setTimeout(prepareDocEditor, 250);
+    onCleanup(() => window.clearTimeout(task));
+  }
+});
+
 const breadcrumbs = computed<Array<{ id: string | null; name: string }>>(() => {
   const list: Array<{ id: string | null; name: string }> = [{ id: null, name: '根目录' }];
   const target = selectedNode.value;
@@ -228,7 +259,7 @@ async function refreshTree() {
       const fresh = data.nodes.find((n) => n.id === selectedNodeId.value);
       if (!fresh) {
         selectedNodeId.value = null;
-        selectedDetail.value = null;
+        clearNodeDetail();
       } else if (selectedDetail.value && selectedDetail.value.id === fresh.id) {
         const becameReady = selectedDetail.value.state !== 'ready' && fresh.state === 'ready';
         selectedDetail.value = {
@@ -236,7 +267,7 @@ async function refreshTree() {
           ...fresh
         };
         if (becameReady && fresh.node_type === 'file') {
-          void loadNodeDetail(fresh.id, highlightText.value, sourceExcerpt.value);
+          void loadNodeDetail(fresh.id);
         }
       }
     }
@@ -248,12 +279,16 @@ async function refreshTree() {
   }
 }
 
-async function loadNodeDetail(nodeId: string, highlight = '', excerpt = '') {
+function clearNodeDetail() {
+  detailSeq++;
+  selectedDetail.value = null;
+  loadingDetail.value = false;
+}
+
+async function loadNodeDetail(nodeId: string) {
   const seq = ++detailSeq;
   loadingDetail.value = true;
   bannerError.value = '';
-  highlightText.value = highlight;
-  sourceExcerpt.value = excerpt;
   try {
     const detail = await api<KnowledgeNodeDetail>(basePath.value + '/items/' + nodeId);
     if (seq !== detailSeq || !alive) return;
@@ -268,22 +303,25 @@ async function loadNodeDetail(nodeId: string, highlight = '', excerpt = '') {
 function selectRoot() {
   rightView.value = 'browse';
   selectedNodeId.value = null;
-  selectedDetail.value = null;
+  clearNodeDetail();
   highlightText.value = '';
   sourceExcerpt.value = '';
 }
 
 function selectNode(node: KnowledgeNode, highlight = '', excerpt = '') {
   rightView.value = 'browse';
+  if (selectedNodeId.value !== node.id) clearNodeDetail();
   selectedNodeId.value = node.id;
   treeRef.value?.ensureExpanded(node.node_type === 'folder' ? node.id : node.parent_id);
-  if (node.node_type === 'folder') {
-    selectedDetail.value = null;
-    highlightText.value = '';
-    sourceExcerpt.value = '';
-  } else {
-    void loadNodeDetail(node.id, highlight, excerpt);
+  highlightText.value = highlight;
+  sourceExcerpt.value = excerpt;
+  if (node.node_type === 'folder') return;
+
+  if (node.node_type === 'doc') prepareDocEditor();
+  else if (!selectedDetail.value && canPreviewWithoutDetail(node.ext)) {
+    selectedDetail.value = { ...node, content_json: null, content_md: null };
   }
+  void loadNodeDetail(node.id);
 }
 
 function selectBreadcrumb(id: string | null) {
@@ -543,7 +581,7 @@ function endSplitDrag() {
 
 watch(() => props.projectId, () => {
   selectedNodeId.value = null;
-  selectedDetail.value = null;
+  clearNodeDetail();
   searchScopeFolderId.value = null;
   rightView.value = 'browse';
   loading.value = true;
@@ -691,7 +729,7 @@ onUnmounted(() => {
       </div>
 
       <div v-if="!mineruEnabled && rightView === 'browse'" class="kb-banner-info">
-        <span>未配置 MinerU。PDF、Word、PPT{{ imageEmbedding ? '' : '和图片' }}的文字提取需要 MinerU。</span>
+        <span>未配置 MinerU。{{ imageEmbedding ? 'PDF 解析' : 'PDF 解析和图片 OCR' }}需要 MinerU。</span>
       </div>
 
       <div class="kb-main-body">
@@ -725,10 +763,7 @@ onUnmounted(() => {
           @show-models="emit('show-models')"
         />
 
-        <div v-else-if="loading || loadingDetail" class="kb-preview-empty">
-          <LoaderCircle :size="24" class="spin" />
-          <p>正在加载知识库内容…</p>
-        </div>
+        <KnowledgeViewStatus v-else-if="loading || (loadingDetail && !selectedDetail)" />
 
         <KnowledgeDocEditor
           v-else-if="selectedDetail && selectedDetail.node_type === 'doc'"
@@ -746,6 +781,7 @@ onUnmounted(() => {
           :key="selectedDetail.id"
           :project-id="projectId"
           :node="selectedDetail"
+          :loading-detail="loadingDetail"
           :highlight-text="highlightText"
           :source-excerpt="sourceExcerpt"
           @reindex="reindexNode"

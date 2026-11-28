@@ -67,7 +67,7 @@ export class Guest {
   }
 }
 
-export function makePreviews(directory, { launcher, max, idleMs, log }) {
+export function makePreviews(directory, { launcher, max, idleMs, log, onStatusChange }) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const running = new Map();
   const locks = new Map();
@@ -94,6 +94,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
   function clear(projectId) {
     const guest = running.get(projectId)?.guest;
     running.delete(projectId);
+    if (guest) onStatusChange?.(projectId);
     return guest?.stop();
   }
 
@@ -131,6 +132,10 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
   function install(project, id, guest) {
     clear(project.id);
     running.set(project.id, { owner: project.user_id, id, guest, touched: Date.now() });
+    onStatusChange?.(project.id);
+    if (onStatusChange) void guest.closed.then(() => {
+      if (running.get(project.id)?.guest === guest) onStatusChange(project.id);
+    });
   }
 
   const timer = setInterval(() => {
@@ -159,6 +164,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
           startAutomatically = false;
         }
         reserved.set(project.id, { owner: project.user_id });
+        onStatusChange?.(project.id);
         let guest;
         try {
           if (reserved.size > max + 1) throw new PublicError(503, '预览环境繁忙，请稍后重试生成。');
@@ -176,6 +182,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
           throw error;
         } finally {
           reserved.delete(project.id);
+          onStatusChange?.(project.id);
         }
       });
     },
@@ -186,6 +193,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
         if (running.get(project.id)?.id === project.active_revision && !running.get(project.id).guest.dead) return;
         capacity(project);
         reserved.set(project.id, { owner: project.user_id });
+        onStatusChange?.(project.id);
         let guest;
         try {
           guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id, JSON.parse(revision.files), Boolean(initialize), signal);
@@ -197,6 +205,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log }) {
           throw error;
         } finally {
           reserved.delete(project.id);
+          onStatusChange?.(project.id);
         }
       });
     },

@@ -29,6 +29,7 @@ import { runKnowledgeAgent } from './knowledge-agent.mjs';
 import { registerKnowledgeRoutes } from './knowledge-routes.mjs';
 import { makeDocumentParser } from './document-parser.mjs';
 import { registerAttachmentRoutes } from './attachments.mjs';
+import { makeWorkspaceEvents } from './workspace-events.mjs';
 
 const id = () => randomUUID().replaceAll('-', '');
 const dayKey = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
@@ -71,8 +72,16 @@ export async function createApp(config) {
     logController: new LogController({ disableRequestLogging: true })
   });
   const store = openStore(config.data, config.encryptionKey);
+  const workspaceEvents = makeWorkspaceEvents(app.log);
   const preview = makePreviews(join(config.data, 'previews'), {
-    launcher: config.launcher, max: config.maxPreviews ?? 2, idleMs: config.idleMs ?? 900000, log: app.log
+    launcher: config.launcher, max: config.maxPreviews ?? 2, idleMs: config.idleMs ?? 900000, log: app.log,
+    onStatusChange(key) {
+      if (!key.startsWith('draft:')) workspaceEvents.notify(key);
+      else {
+        const message = store.get('SELECT project_id FROM messages WHERE id = ?', key.slice(6));
+        if (message) workspaceEvents.notify(message.project_id);
+      }
+    }
   });
   const sharedPreview = makePreviews(join(config.data, 'previews'), {
     launcher: config.launcher, max: config.maxSharedPreviews ?? 2, idleMs: config.idleMs ?? 900000, log: app.log
@@ -354,23 +363,24 @@ export async function createApp(config) {
     });
     return reply.code(201).send(projectView(item));
   });
-  route('GET', '/projects/:id', async (request) => {
-    const item = ownedProject(request);
-    const chat = projectChat(item.id, request.query.chat);
+  function readWorkspace(item, chat, messageIds) {
     const chats = store.all("SELECT id, coalesce(title, '新对话') AS title FROM project_chats WHERE project_id = ? ORDER BY created DESC, rowid DESC", item.id);
     const activeGeneration = store.get("SELECT id, chat_id, agent_progress FROM messages WHERE project_id = ? AND state = 'running'", item.id) ?? null;
-    const records = store.all(`SELECT messages.id, prompt, model_id, model_name, state, response, created, result_type, agent_progress, agent_events,
+    const placeholders = messageIds?.map(() => '?').join(', ');
+    const filter = placeholders ? ' AND messages.id IN (' + placeholders + ')' : '';
+    const records = messageIds?.length === 0 ? [] : store.all(`SELECT messages.id, prompt, model_id, model_name, state, response, created, result_type, agent_progress, agent_events,
       agent_started_at, agent_elapsed_ms,
       message_reasoning.message_id IS NOT NULL AS has_reasoning,
       EXISTS (SELECT 1 FROM generation_runs r
         WHERE r.message_id = messages.id AND r.base_revision IS ? AND r.draft_files IS NOT NULL) AS has_checkpoint FROM messages
       LEFT JOIN message_reasoning ON message_reasoning.message_id = messages.id
-      WHERE project_id = ? AND chat_id IS ? ORDER BY created, messages.rowid`, item.active_revision, item.id, chat);
-    const attachedRows = item.kind === 'knowledge' ? [] : store.all(
+      WHERE project_id = ? AND chat_id IS ?${filter} ORDER BY created, messages.rowid`, item.active_revision, item.id, chat, ...(messageIds ?? []));
+    const attachedRows = item.kind === 'knowledge' || !records.length ? [] : store.all(
       `SELECT id, message_id, name, size, created, state, error, thumbnail FROM chat_attachments
        WHERE project_id = ? AND chat_id IS ? AND message_id IS NOT NULL
+       ${placeholders ? 'AND message_id IN (' + placeholders + ')' : ''}
        ORDER BY created ASC, rowid ASC`,
-      item.id, chat
+      item.id, chat, ...(messageIds ?? [])
     );
     const attachmentsByMessage = new Map();
     for (const row of attachedRows) {
@@ -386,11 +396,32 @@ export async function createApp(config) {
       attachments: attachmentsByMessage.get(record.id) ?? [],
       agent_elapsed_ms: record.state === 'running' && agent_started_at !== null ? Math.max(0, now - agent_started_at) : agent_elapsed_ms
     })) };
+  }
+  route('GET', '/projects/:id', async (request) => {
+    const item = ownedProject(request);
+    return readWorkspace(item, projectChat(item.id, request.query.chat));
+  });
+  app.get(prefix + '/api/projects/:id/events', { exposeHeadRoute: false }, (request, reply) => {
+    const item = ownedProject(request);
+    const chat = projectChat(item.id, request.query.chat);
+    const session = sessionKey(request);
+    reply.header('Content-Type', 'text/event-stream; charset=utf-8');
+    reply.header('Content-Encoding', 'identity');
+    reply.header('Cache-Control', 'no-store, no-transform');
+    reply.hijack();
+    reply.raw.writeHead(200, reply.getHeaders());
+    workspaceEvents.subscribe(item.id, reply.raw, {
+      authorized: () => store.session(session)?.id === item.user_id,
+      snapshot: () => readWorkspace(item, chat),
+      update: (messages) => readWorkspace(project(item.id, item.user_id), chat,
+        [...messages].filter(([, messageChat]) => messageChat === chat).map(([messageId]) => messageId))
+    });
   });
   route('POST', '/projects/:id/chats', async (request, reply) => {
     const item = ownedProject(request);
     const chat = { id: id(), title: '新对话' };
     store.run('INSERT INTO project_chats (id, project_id, created) VALUES (?, ?, ?)', chat.id, item.id, Date.now());
+    workspaceEvents.notify(item.id);
     return reply.code(201).send(chat);
   });
   route('GET', '/projects/:id/messages/:messageId/reasoning', async (request) => {
@@ -404,6 +435,7 @@ export async function createApp(config) {
   route('PATCH', '/projects/:id', async (request) => {
     const item = ownedProject(request);
     store.run('UPDATE projects SET name = ?, updated = ? WHERE id = ?', field(request.body?.name, '项目名称', 60), Date.now(), item.id);
+    workspaceEvents.notify(item.id);
     return projectView(ownedProject(request));
   });
   route('DELETE', '/projects/:id', async (request) => {
@@ -426,6 +458,7 @@ export async function createApp(config) {
         WHERE messages.project_id = ? AND draft_id IS NOT NULL`, item.id, item.id);
       shared = store.get('SELECT id FROM shares WHERE project_id = ?', item.id);
       store.run('DELETE FROM projects WHERE id = ?', item.id);
+      workspaceEvents.notify(item.id);
       return revisions;
     });
     if (shared) await retireShare(shared);
@@ -619,22 +652,31 @@ export async function createApp(config) {
         [...prompt.replace(/\s+/gu, ' ')].slice(0, 32).join(''), chat);
       store.run('UPDATE projects SET updated = ? WHERE id = ?', startedAt, item.id);
     });
+    const notify = () => workspaceEvents.notify(item.id, messageId, chat);
+    notify();
     const attachments = knowledge ? [] : store.all(
       "SELECT id, message_id, name, size, text FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state = 'ready' ORDER BY created ASC, rowid ASC",
       item.id, chat
     ).map((row) => ({ ...row, currentTurn: row.message_id === messageId }));
     const controller = new AbortController();
     const { signal } = controller;
+    function setProgress(stage) {
+      if (signal.aborted) return;
+      store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage || null, messageId);
+      notify();
+    }
     const task = (async () => {
       const events = [];
       function recordEvent(event) {
         if (signal.aborted || events.length >= 100) return;
         const index = events.push({ ...event, elapsedMs: elapsed() }) - 1;
         store.run('UPDATE messages SET agent_events = ? WHERE id = ?', JSON.stringify(events), messageId);
+        notify();
         return (details) => {
           if (signal.aborted || !details) return;
           events[index].details = details.slice(0, 6000);
           store.run('UPDATE messages SET agent_events = ? WHERE id = ?', JSON.stringify(events), messageId);
+          notify();
         };
       }
       const onActivity = (detail, decision) => recordEvent({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
@@ -668,6 +710,7 @@ export async function createApp(config) {
           ON CONFLICT(message_id) DO UPDATE SET body = excluded.body`, value, messageId);
         savedReasoning = value;
         lastReasoningWrite = Date.now();
+        notify();
       };
       try {
         if (knowledge) {
@@ -686,7 +729,7 @@ export async function createApp(config) {
             signal,
             complete: completeText(model),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options),
-            onProgress: (text) => store.run('UPDATE messages SET agent_progress = ? WHERE id = ?', text, messageId)
+            onProgress: setProgress
           });
           signal.throwIfAborted();
           store.transaction(() => {
@@ -703,13 +746,10 @@ export async function createApp(config) {
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
-          const onProgress = (stage) => {
-            if (!signal.aborted) store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage, messageId);
-          };
-          onProgress('正在理解请求…');
+          setProgress('正在理解请求…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runResearchTurn({
             prompt, previous: previous?.html.slice(0, 24000), recent, attachments, search, read,
-            fetchCodePage: config.fetchResearchCodePage, signal, onProgress, onActivity,
+            fetchCodePage: config.fetchResearchCodePage, signal, onProgress: setProgress, onActivity,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -729,9 +769,6 @@ export async function createApp(config) {
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
-          const onProgress = (stage) => {
-            if (!signal.aborted) store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage, messageId);
-          };
           const onReasoning = (chunk) => {
             if (signal.aborted || !chunk || reasoningTruncated) return;
             const remain = reasoningLimit - reasoning.length;
@@ -743,9 +780,9 @@ export async function createApp(config) {
             }
             if (reasoningTruncated || Date.now() - lastReasoningWrite >= 400) flushReasoning();
           };
-          onProgress('正在规划 PPT 结构与视觉主题…');
+          setProgress('正在规划 PPT 结构与视觉主题…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runPptTurn({
-            prompt, previousDeck, recent, attachments, search, read, signal, onProgress, onActivity, onReasoning,
+            prompt, previousDeck, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -766,9 +803,6 @@ export async function createApp(config) {
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
-          const onProgress = (stage) => {
-            if (!signal.aborted) store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage, messageId);
-          };
           const onReasoning = (chunk) => {
             if (signal.aborted || !chunk || reasoningTruncated) return;
             const remain = reasoningLimit - reasoning.length;
@@ -780,9 +814,9 @@ export async function createApp(config) {
             }
             if (reasoningTruncated || Date.now() - lastReasoningWrite >= 400) flushReasoning();
           };
-          onProgress('正在规划 Word 文档结构与样式…');
+          setProgress('正在规划 Word 文档结构与样式…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runWordTurn({
-            prompt, previousDoc, recent, attachments, search, read, signal, onProgress, onActivity, onReasoning,
+            prompt, previousDoc, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -796,17 +830,13 @@ export async function createApp(config) {
           });
           return;
         }
-        const setBuildProgress = (stage) => {
-          if (signal.aborted) return;
-          store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage || null, messageId);
-        };
         const prior = item.active_revision ? revision(item) : undefined;
         const baseline = prior ? JSON.parse(prior.files) : undefined;
         const previousAttempt = resume ? { state: resume.state, response: resume.response } : modelId === 'demo' ? undefined : store.get(`
           SELECT state, substr(response, 1, 1200) AS response FROM messages
           WHERE project_id = ? AND chat_id IS ? AND prompt = ? AND state IN ('failed', 'stopped')
           ORDER BY created DESC LIMIT 1`, item.id, chat, prompt);
-        if (modelId !== 'demo') setBuildProgress('正在整理项目上下文…');
+        if (modelId !== 'demo') setProgress('正在整理项目上下文…');
         const memory = modelId === 'demo' ? undefined : await loadProjectMemory(store, item.id, model, completion, (error) => {
           app.log.warn({ project: item.id, name: error.name, code: error.code }, 'Could not update project memory');
         }, signal, chat);
@@ -819,11 +849,11 @@ export async function createApp(config) {
         let modelTurns = 0;
         const provider = modelId === 'demo' ? demoCompletion : (model, messages, maxTokens, options) => {
           const stage = ++modelTurns === 1 ? '正在等待模型返回首个结果…' : '正在等待模型返回下一步结果…';
-          setBuildProgress(stage);
+          setProgress(stage);
           if (modelTurns === 1) recordEvent({ kind: 'progress', detail: stage });
           return retryModelCompletion(completion, model, messages, maxTokens, options, (attempt, reason) => {
             const detail = `正在第 ${attempt} 次重试模型请求…`;
-            setBuildProgress(detail);
+            setProgress(detail);
             onActivity(detail, reason);
           });
         };
@@ -848,6 +878,7 @@ export async function createApp(config) {
               const candidate = { id: id(), message_id: messageId, files: JSON.stringify(files) };
               store.run('UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ? AND draft_files IS NOT ?',
                 candidate.id, candidate.files, messageId, candidate.files);
+              notify();
               if (previewClosed || item.active_revision || draftStart || activeDraft(item)) return;
               const saved = store.get('SELECT message_id, draft_id AS id, draft_files AS files FROM generation_runs WHERE message_id = ?', messageId);
               draftStart = startDraft(item, saved, draftSignal).then((value) => { draft = value; }).catch((error) => {
@@ -859,7 +890,7 @@ export async function createApp(config) {
               : (config.maxTokens ?? 10000),
             onProgress(stage) {
               if (signal.aborted) return;
-              setBuildProgress(stage);
+              setProgress(stage);
               if (stage) return recordEvent({ kind: 'progress', detail: stage });
             },
             onActivity({ detail, decision }) {
@@ -890,7 +921,7 @@ export async function createApp(config) {
         const active = project(item.id, item.user_id);
         if (active.active_revision !== item.active_revision) throw new PublicError(409, '项目版本已变化，请重新提交修改。');
         const next = id();
-        if (modelId !== 'demo') setBuildProgress('正在启用验收后的版本…');
+        if (modelId !== 'demo') setProgress('正在启用验收后的版本…');
         await preview.activate(active, next, output.files, () => store.transaction(() => {
           signal.throwIfAborted();
           if (project(item.id, item.user_id).active_revision !== item.active_revision) {
@@ -928,6 +959,7 @@ export async function createApp(config) {
         store.run("UPDATE messages SET state = 'failed', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
           response, elapsed(), messageId);
       } finally {
+        notify();
         await discardDraft();
       }
     })();
@@ -937,12 +969,13 @@ export async function createApp(config) {
   });
   route('POST', '/projects/:id/messages/:messageId/stop', async (request, reply) => {
     const item = ownedProject(request);
-    const row = store.get('SELECT id, state FROM messages WHERE project_id = ? AND id = ?', item.id, request.params.messageId);
+    const row = store.get('SELECT id, state, chat_id FROM messages WHERE project_id = ? AND id = ?', item.id, request.params.messageId);
     if (!row) throw new PublicError(404, '找不到该条对话。');
     if (row.state !== 'running') return { state: row.state };
     const job = tasks.get(row.id);
     if (!job) throw new PublicError(409, '这轮生成已结束，请刷新对话。');
     store.run("UPDATE messages SET agent_progress = ? WHERE id = ?", '正在停止生成…', row.id);
+    workspaceEvents.notify(item.id, row.id, row.chat_id);
     job.controller.abort();
     return reply.code(202).send({ state: 'running' });
   });
@@ -1087,6 +1120,7 @@ export async function createApp(config) {
       }
     });
   }
+  app.addHook('preClose', async () => workspaceEvents.close());
   app.addHook('onClose', async () => {
     closing = true;
     clearInterval(throttle);

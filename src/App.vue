@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Ellipsis, FileCode2, FileText, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
@@ -11,7 +11,13 @@ import AgentProgress from './AgentProgress.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
 import WordPane from './WordPane.vue';
-import KnowledgeWorkspace from './KnowledgeWorkspace.vue';
+import KnowledgeViewStatus from './knowledge/KnowledgeViewStatus.vue';
+
+const KnowledgeWorkspace = defineAsyncComponent({
+  loader: () => import('./KnowledgeWorkspace.vue'),
+  loadingComponent: KnowledgeViewStatus,
+  errorComponent: KnowledgeViewStatus
+});
 
 const conversationPane = ref<HTMLElement | null>(null);
 const conversationWidth = ref<number>();
@@ -112,7 +118,7 @@ const preview = ref<Revision | null>(null);
 const previewReload = ref(0);
 const previewError = ref('');
 const workspaceError = ref('');
-const pollError = ref('');
+const streamError = ref('');
 const pageError = ref('');
 const busy = ref(false);
 const starting = ref(false);
@@ -166,10 +172,13 @@ const sharedPage = ref<SharedRevision | null>(null);
 const sharedError = ref('');
 const shareLink = ref<ShareLink | null>(null);
 const shareFeedback = ref('');
-let poll: ReturnType<typeof setInterval> | undefined;
+let workspaceStream: EventSource | undefined;
+let workspaceReconnect: ReturnType<typeof setTimeout> | undefined;
+let streamRetries = 0;
+let workspaceRequest: symbol | undefined;
+let streamRevision = 0;
 let elapsedObservedAt = 0;
 const elapsedNow = ref(0);
-let polling: symbol | undefined;
 let viewToken = 0;
 let renderToken = 0;
 
@@ -189,6 +198,11 @@ const supportsAttachments = computed(() => Boolean(current.value && current.valu
 const attachmentAccept = computed(() => attachmentMineru.value ? localAttachmentAccept + ',' + mineruAttachmentAccept : localAttachmentAccept);
 const pendingAttachmentCount = computed(() => attachments.value.filter((item) => item.state === 'uploading' || item.state === 'parsing').length);
 const hasPendingAttachments = computed(() => attachmentUploading.value || pendingAttachmentCount.value > 0);
+watch(() => supportsAttachments.value && pendingAttachmentCount.value > 0, (pending, _, onCleanup) => {
+  if (!pending) return;
+  const timer = setInterval(() => { void loadAttachments(); }, 1500);
+  onCleanup(() => clearInterval(timer));
+});
 const projectCategories = [
   { kind: 'website', title: '网站项目', icon: Globe2, createLabel: '新建项目', emptyLabel: '还没有网站项目' },
   { kind: 'research', title: '调研报告', icon: FileText, createLabel: '新建调研', emptyLabel: '还没有调研报告' },
@@ -251,6 +265,7 @@ function openReport(id: string) {
   void nextTick(() => document.getElementById(ppt.value ? 'ppt-pane-heading' : word.value ? 'word-pane-heading' : 'report-pane-heading')?.focus());
 }
 function resetWorkspace() {
+  closeWorkspaceStream();
   viewToken++;
   renderToken++;
   attachmentToken++;
@@ -278,7 +293,6 @@ function resetWorkspace() {
   preview.value = null;
   previewError.value = '';
   workspaceError.value = '';
-  pollError.value = '';
   prompt.value = '';
   starting.value = false;
   sending.value = false;
@@ -614,8 +628,10 @@ function workspaceData(id: string, chat: string) {
   return api<ProjectWorkspace>('projects/' + id + (chat ? '?chat=' + encodeURIComponent(chat) : ''));
 }
 function updateWorkspace(result: ProjectWorkspace) {
-  elapsedObservedAt = performance.now();
-  elapsedNow.value = elapsedObservedAt;
+  if (result.messages !== history.value) {
+    elapsedObservedAt = performance.now();
+    elapsedNow.value = elapsedObservedAt;
+  }
   current.value = result.project;
   researchSearchAvailable.value = result.researchSearchAvailable;
   chats.value = result.chats;
@@ -644,6 +660,7 @@ async function openProject(id: string, updateUrl = true, chat = '', report = '')
     if (result.project.kind !== 'website' && selectedModel.value === 'demo') selectedModel.value = 'platform';
     showLinkedReport(report);
     setUrl(id, !updateUrl, chat, reportId.value);
+    connectWorkspaceStream();
     if (result.project.kind !== 'knowledge') void loadAttachments(true);
     if (result.project.preview === 'running' || result.project.draftRevision) await loadPreview();
     scrollThread();
@@ -656,6 +673,8 @@ async function openProject(id: string, updateUrl = true, chat = '', report = '')
 async function selectChat(chat: string, updateUrl = true) {
   const id = current.value?.id;
   if (!id || selectedChat.value === chat) return;
+  closeWorkspaceStream();
+  const token = viewToken;
   chatDrafts.set(selectedChat.value, prompt.value);
   selectedChat.value = chat;
   reportId.value = '';
@@ -670,7 +689,8 @@ async function selectChat(chat: string, updateUrl = true) {
   loadingChat.value = true;
   if (updateUrl) setUrl(id, false, chat);
   void loadAttachments(true);
-  await refreshWorkspace(true);
+  await refreshWorkspace();
+  if (token === viewToken && selectedChat.value === chat && !workspaceStream) connectWorkspaceStream();
 }
 async function createChat() {
   const id = current.value?.id;
@@ -694,54 +714,114 @@ async function back() {
   setUrl();
   try { await loadProjects(); } catch (error) { pageError.value = message(error); }
 }
-async function refreshWorkspace(force = false) {
+function closeWorkspaceStream() {
+  workspaceStream?.close();
+  clearTimeout(workspaceReconnect);
+  workspaceStream = undefined;
+  workspaceRequest = undefined;
+  streamRetries = 0;
+  streamError.value = '';
+}
+
+function connectWorkspaceStream() {
   const id = current.value?.id;
-  if (!id || (polling && !force)) return;
+  if (!id) return;
+  const chat = selectedChat.value;
+  const path = './api/projects/' + id + '/events' + (chat ? '?chat=' + encodeURIComponent(chat) : '');
+  const stream = new EventSource(new URL(path, location.href));
+  workspaceStream = stream;
+  const receive = (event: MessageEvent<string>, partial: boolean) => {
+    if (workspaceStream !== stream) return;
+    const result: ProjectWorkspace = JSON.parse(event.data);
+    streamRevision++;
+    streamRetries = 0;
+    streamError.value = '';
+    applyWorkspaceUpdate(result, id, chat, partial);
+  };
+  stream.addEventListener('snapshot', (event: MessageEvent<string>) => receive(event, false));
+  stream.addEventListener('update', (event: MessageEvent<string>) => receive(event, true));
+  stream.addEventListener('unavailable', (event: MessageEvent<string>) => {
+    if (workspaceStream !== stream) return;
+    stream.close();
+    streamError.value = JSON.parse(event.data).error;
+  });
+  stream.onerror = () => {
+    if (workspaceStream !== stream) return;
+    if (stream.readyState === EventSource.CLOSED) {
+      if (streamRetries >= 5) {
+        streamError.value = '无法连接对话更新，请刷新页面后重试。';
+        return;
+      }
+      workspaceReconnect = setTimeout(() => {
+        if (workspaceStream === stream) connectWorkspaceStream();
+      }, 1500 * 2 ** streamRetries++);
+    }
+    streamError.value = '对话更新已断开，正在自动重连。';
+  };
+}
+
+async function refreshWorkspace() {
+  const id = current.value?.id;
+  if (!id) return;
   const token = viewToken;
   const chat = selectedChat.value;
+  const observedRevision = streamRevision;
   const request = Symbol();
-  polling = request;
+  workspaceRequest = request;
   try {
     const result = await workspaceData(id, chat);
-    if (token !== viewToken || polling !== request) return;
-    pollError.value = '';
-    const changed = result.project.revision !== current.value?.revision;
-    const changedDraft = result.project.draftRevision !== current.value?.draftRevision;
-    const differentStatus = result.project.preview !== current.value?.preview;
-    const changedHistory = result.messages.length !== history.value.length || result.messages.at(-1)?.state !== history.value.at(-1)?.state;
-    const changedAgentEvents = result.messages.at(-1)?.agent_events?.length !== history.value.at(-1)?.agent_events?.length;
-    const atBottom = thread.value && thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight < 36;
-    const previousLastDoc = (ppt.value || word.value)
-      ? history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
-      : '';
-    updateWorkspace(result);
-    if (research.value && !reportId.value) {
-      showLinkedReport('');
-      if (reportId.value) setUrl(id, true, chat, reportId.value);
-    }
-    if (ppt.value || word.value) {
-      const latestDoc = history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id ?? '';
-      if (latestDoc && (!reportId.value || latestDoc !== previousLastDoc)) {
-        reportId.value = latestDoc;
-        setUrl(id, true, chat, latestDoc);
-      }
-    }
-    if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
-    if (changed || differentStatus || changedDraft) {
-      if (result.project.preview === 'running' || result.project.draftRevision) await loadPreview();
-      else preview.value = null;
-      if (changed && tab.value === 'source') await loadSource();
+    if (token === viewToken && workspaceRequest === request && streamRevision === observedRevision) {
+      applyWorkspaceUpdate(result, id, chat, false);
     }
   } catch (error) {
-    if (token === viewToken && polling === request) {
-      pollError.value = error instanceof ApiError && error.status === 0
-        ? '暂时无法刷新对话，正在自动重连。' : message(error);
-    }
+    if (token === viewToken && workspaceRequest === request && streamRevision === observedRevision) workspaceError.value = message(error);
   } finally {
-    if (polling === request) {
-      polling = undefined;
+    if (workspaceRequest === request) {
+      workspaceRequest = undefined;
       if (token === viewToken) loadingChat.value = false;
     }
+  }
+}
+
+function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string, partial: boolean) {
+  const changed = result.project.revision !== current.value?.revision;
+  const changedDraft = result.project.draftRevision !== current.value?.draftRevision;
+  const differentStatus = result.project.preview !== current.value?.preview;
+  if (partial) {
+    if (!result.messages.length && !changed) result.messages = history.value;
+    else {
+      const messages = new Map<string, Conversation>(history.value.map(item => [
+        item.id, changed && item.has_checkpoint ? { ...item, has_checkpoint: 0 } : item
+      ]));
+      for (const item of result.messages) messages.set(item.id, item);
+      result.messages = [...messages.values()];
+    }
+  }
+  const latest = result.messages.at(-1);
+  const previous = history.value.at(-1);
+  const changedHistory = result.messages.length !== history.value.length || latest?.state !== previous?.state;
+  const changedAgentEvents = latest?.agent_events?.length !== previous?.agent_events?.length;
+  const atBottom = thread.value && thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight < 36;
+  const previousLastDoc = (ppt.value || word.value)
+    ? history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
+    : '';
+  updateWorkspace(result);
+  if (research.value && !reportId.value) {
+    showLinkedReport('');
+    if (reportId.value) setUrl(id, true, chat, reportId.value);
+  }
+  if (ppt.value || word.value) {
+    const latestDoc = history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id ?? '';
+    if (latestDoc && (!reportId.value || latestDoc !== previousLastDoc)) {
+      reportId.value = latestDoc;
+      setUrl(id, true, chat, latestDoc);
+    }
+  }
+  if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
+  if (changed || differentStatus || changedDraft) {
+    if (result.project.preview === 'running' || result.project.draftRevision) void loadPreview();
+    else { renderToken++; preview.value = null; }
+    if (changed && tab.value === 'source') void loadSource();
   }
 }
 async function loadPreview() {
@@ -825,7 +905,7 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
         }
       }
     }
-    await refreshWorkspace(true);
+    await refreshWorkspace();
   } catch (error) {
     if (token === viewToken) workspaceError.value = message(error);
   } finally {
@@ -840,7 +920,7 @@ async function stopGeneration() {
   workspaceError.value = '';
   try {
     await api('projects/' + current.value.id + '/messages/' + item.id + '/stop', 'POST', {});
-    if (token === viewToken) await refreshWorkspace(true);
+    if (token === viewToken) await refreshWorkspace();
   } catch (error) {
     if (token === viewToken) workspaceError.value = message(error);
   } finally {
@@ -936,14 +1016,10 @@ onMounted(() => {
     return;
   }
   void initialize();
-  poll = setInterval(() => {
-    void refreshWorkspace();
-    if (supportsAttachments.value && pendingAttachmentCount.value > 0) void loadAttachments();
-  }, 1500);
   window.addEventListener('popstate', routeChanged);
 });
 onUnmounted(() => {
-  clearInterval(poll);
+  closeWorkspaceStream();
   window.removeEventListener('popstate', routeChanged);
 });
 </script>
@@ -1069,7 +1145,7 @@ onUnmounted(() => {
       :stopping="stopping"
       :creating-chat="creatingChat"
       :active-generation="activeGeneration"
-      :workspace-error="workspaceError || pollError"
+      :workspace-error="workspaceError || streamError"
       @update:selected-model="selectedModel = $event"
       @select-chat="selectChat($event)"
       @create-chat="createChat"
@@ -1150,7 +1226,7 @@ onUnmounted(() => {
           <div v-else-if="research && !researchSearchAvailable" class="model-note">
             <CircleAlert :size="15" /><span>网页搜索尚未配置，可提供公开 HTTPS 链接或 API 地址。</span>
           </div>
-          <p v-if="workspaceError || pollError" class="error" role="alert">{{ workspaceError || pollError }}</p>
+          <p v-if="workspaceError || streamError" class="error" role="alert">{{ workspaceError || streamError }}</p>
           <p v-if="supportsAttachments && attachmentError" class="error notice" role="alert">{{ attachmentError }}</p>
           <p v-if="supportsAttachments && hasPendingAttachments" class="meta attachment-status-tip">
             <LoaderCircle class="spin" :size="14" /> 附件正在上传或经 MinerU 解析，完成后可发送…

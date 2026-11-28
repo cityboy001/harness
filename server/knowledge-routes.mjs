@@ -482,7 +482,7 @@ export function registerKnowledgeRoutes(app, {
           return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
         }
 
-        // 纯文本与 XLSX 已即时提取正文：写入正文并立即尝试向量化入库
+        // 写入本地提取的正文并尝试向量化入库
         store.run(
           "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', updated = ? WHERE id = ?",
           text, Date.now(), id

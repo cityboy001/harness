@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import {
-  CircleAlert, Download, Eye, FileText, LoaderCircle, RefreshCw, ZoomIn, ZoomOut
+  CircleAlert, Download, Eye, FileText, LoaderCircle, RefreshCw
 } from 'lucide-vue-next';
-import { renderAsync } from 'docx-preview';
-import JSZip from 'jszip';
-import { init as initPptxPreview } from 'pptx-preview';
+import KnowledgeImagePreview from './KnowledgeImagePreview.vue';
+import { isImagePreview } from './preview-format';
 import { clearSourceMark, findSourceText, markSourceText, sourceAnchors } from './source-location';
 import { api, message, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeSheetPreview } from '../api';
 
 const props = defineProps<{
   projectId: string;
   node: KnowledgeNodeDetail;
+  loadingDetail: boolean;
   highlightText?: string;
   sourceExcerpt?: string;
 }>();
@@ -25,7 +25,7 @@ const isPdf = computed(() => ext.value === '.pdf');
 const isDocx = computed(() => ext.value === '.docx');
 const isPptx = computed(() => ext.value === '.pptx');
 const isXlsx = computed(() => ext.value === '.xlsx');
-const isImage = computed(() => ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes(ext.value));
+const isImage = computed(() => isImagePreview(ext.value));
 const isText = computed(() => ['.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.log'].includes(ext.value));
 
 const sourceMiss = ref(false);
@@ -33,7 +33,6 @@ const viewMode = ref<'original' | 'extracted'>('original');
 const extractedMark = ref<HTMLElement>();
 const loading = ref(false);
 const renderError = ref('');
-const zoom = ref(100);
 const sheetData = ref<KnowledgeSheetPreview | null>(null);
 const activeSheetIndex = ref(0);
 const sheetTable = ref<HTMLElement>();
@@ -142,7 +141,8 @@ async function fetchRawBuffer(): Promise<ArrayBuffer> {
   return response.arrayBuffer();
 }
 
-async function preparePptxPreview(buffer: ArrayBuffer): Promise<ArrayBuffer> {
+async function preparePptxPreview(): Promise<ArrayBuffer> {
+  const [{ default: JSZip }, buffer] = await Promise.all([import('jszip'), fetchRawBuffer()]);
   const zip = await JSZip.loadAsync(buffer);
   const manifestPath = '[Content_Types].xml';
   const manifest = zip.file(manifestPath);
@@ -194,7 +194,7 @@ async function renderOriginal(locate = false) {
     }
 
     if (isDocx.value) {
-      const buffer = await fetchRawBuffer();
+      const [{ renderAsync }, buffer] = await Promise.all([import('docx-preview'), fetchRawBuffer()]);
       if (seq !== loadSeq) return;
       await nextTick();
       const host = docxContainer.value;
@@ -217,7 +217,7 @@ async function renderOriginal(locate = false) {
     }
 
     if (isPptx.value) {
-      const buffer = await preparePptxPreview(await fetchRawBuffer());
+      const [{ init: initPptxPreview }, buffer] = await Promise.all([import('pptx-preview'), preparePptxPreview()]);
       await nextTick();
       if (seq !== loadSeq) return;
       const host = pptxContainer.value;
@@ -289,7 +289,6 @@ watch(
   [() => props.node.id, () => props.highlightText, () => props.sourceExcerpt],
   ([, highlight, excerpt]) => {
     viewMode.value = 'original';
-    zoom.value = 100;
     sheetData.value = null;
     sourceMiss.value = false;
     void renderOriginal(Boolean(highlight || excerpt));
@@ -346,16 +345,6 @@ function isSourceCell(rowIndex: number, columnIndex: number) {
             <FileText :size="14" /> 提取正文
           </button>
         </div>
-        <template v-if="isImage && viewMode === 'original'">
-          <button type="button" class="icon" title="缩小" aria-label="缩小" @click="zoom = Math.max(25, zoom - 25)">
-            <ZoomOut :size="15" />
-          </button>
-          <span class="meta">{{ zoom }}%</span>
-          <button type="button" class="icon" title="放大" aria-label="放大" @click="zoom = Math.min(300, zoom + 25)">
-            <ZoomIn :size="15" />
-          </button>
-        </template>
-
         <button
           v-if="node.state === 'failed' || node.state === 'ready'"
           type="button"
@@ -401,9 +390,7 @@ function isSourceCell(rowIndex: number, columnIndex: number) {
         class="kb-pdf-frame"
       ></iframe>
 
-      <div v-else-if="isImage" class="kb-image-stage">
-        <img :src="rawUrl" :alt="node.name" :style="{ width: zoom + '%' }">
-      </div>
+      <KnowledgeImagePreview v-else-if="isImage" :key="rawUrl" :src="rawUrl" :name="node.name" />
 
       <div v-else-if="isXlsx && sheetData" class="kb-xlsx-stage">
         <div class="kb-sheet-tabs" role="tablist">
@@ -465,6 +452,10 @@ function isSourceCell(rowIndex: number, columnIndex: number) {
     <div v-if="viewMode === 'extracted'" class="kb-text-original">
       <pre v-if="extractedMatch">{{ extractedMatch.before }}<mark ref="extractedMark">{{ extractedMatch.hit }}</mark>{{ extractedMatch.after }}</pre>
       <pre v-else-if="node.content_md">{{ node.content_md }}</pre>
+      <div v-else-if="loadingDetail" class="kb-preview-empty" role="status">
+        <LoaderCircle :size="24" class="spin" />
+        <p>正在加载提取正文…</p>
+      </div>
       <div v-else class="kb-preview-empty">
         <p>{{ node.state === 'parsing' ? '正在提取文件中的文字…' : '暂无提取正文。' }}</p>
       </div>

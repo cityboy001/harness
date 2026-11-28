@@ -11,6 +11,52 @@ import { createCanvas } from '@napi-rs/canvas';
 import { imageSize } from 'image-size';
 import { makeKnowledgeParser } from '../server/knowledge.mjs';
 
+test('knowledge extracts Office text locally and follows PowerPoint slide order', async () => {
+  const parser = makeKnowledgeParser('configured-mineru', async () => {
+    assert.fail('Office uploads must not call MinerU');
+  });
+
+  const word = new JSZip();
+  word.file('word/document.xml', `
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>合同条款</w:t></w:r></w:p>
+        <w:p><w:r><w:t>采购</w:t></w:r><w:r><w:t>设备 &amp; 配件</w:t></w:r></w:p>
+        <w:tbl><w:tr>
+          <w:tc><w:p><w:r><w:t>单价</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>120 元</w:t></w:r></w:p></w:tc>
+        </w:tr></w:tbl>
+      </w:body>
+    </w:document>`);
+  assert.deepEqual(await parser.submit('合同.docx', await word.generateAsync({ type: 'nodebuffer' })), {
+    text: '# 合同条款\n\n采购设备 & 配件\n\n| 单价 | 120 元 |'
+  });
+
+  const deck = new JSZip();
+  deck.file('ppt/presentation.xml', `
+    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst>
+    </p:presentation>`);
+  const slideType = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide';
+  deck.file('ppt/_rels/presentation.xml.rels', `
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="${slideType}" Target="slides/slide1.xml"/>
+      <Relationship Id="rId2" Type="${slideType}" Target="slides/slide2.xml"/>
+    </Relationships>`);
+  for (const [file, text] of [['slide1.xml', '结果'], ['slide2.xml', '项目介绍']]) {
+    deck.file('ppt/slides/' + file, `
+      <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p>
+        </p:txBody></p:sp></p:spTree></p:cSld>
+      </p:sld>`);
+  }
+  assert.deepEqual(await parser.submit('汇报.pptx', await deck.generateAsync({ type: 'nodebuffer' })), {
+    text: '## 第 1 页\n\n项目介绍\n\n## 第 2 页\n\n结果'
+  });
+});
+
 test('MinerU upload prefers accelerated OSS and retries the original signed URL on failure', async () => {
   const signed = 'https://mineru.oss-cn-shanghai.aliyuncs.com/api-upload/image.png?Signature=fixture%2Bsignature';
   const png = Buffer.from('fixture image');
@@ -350,8 +396,8 @@ test('multimodal knowledge indexes a compressed image without MinerU and reranks
   assert.equal(upload.json().state, 'ready');
   assert.equal(upload.json().chunk_count, 1);
   const compressed = Buffer.from(submittedImage.split(',')[1], 'base64');
-  assert.equal(imageSize(compressed).width, 768);
-  assert.ok(compressed.length <= 200 * 1024);
+  assert.equal(imageSize(compressed).width, 1024);
+  assert.ok(compressed.length <= 500 * 1024);
   const result = await request('POST', base + '/search', { query: '蓝色背景上的红色方块' }, cookie);
   assert.equal(result.statusCode, 200, result.body);
   assert.equal(result.json().results[0].nodeId, upload.json().id);

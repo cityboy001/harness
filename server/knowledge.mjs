@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { PublicError } from './models.mjs';
+import { extractOfficeText } from './knowledge-office.mjs';
 import { imageExtensions } from './knowledge-image.mjs';
 export { imageExtensions } from './knowledge-image.mjs';
 import { buildEmbeddingInput, chunkDocumentText } from './knowledge-vector.mjs';
@@ -23,8 +24,7 @@ export const textExtensions = new Set([
 // 表格格式在站内通过 ExcelJS 解析（提取文字与渲染预览共用）
 export const spreadsheetExtensions = new Set(['.xlsx']);
 
-// 现代文档与图片格式提交 MinerU 解析文字/OCR，原文件落盘供前端高保真预览
-export const mineruDocExtensions = new Set(['.docx', '.pptx', '.pdf']);
+const officeDocumentExtensions = new Set(['.docx', '.pptx']);
 
 const legacyOfficeExtensions = new Set(['.doc', '.xls', '.ppt']);
 
@@ -59,7 +59,7 @@ export function knowledgeFileType(name) {
     throw new PublicError(400, `暂不支持旧版 ${type} 格式，请另存为 ${type}x 后上传，以确保可原样预览与精准检索。`);
   }
   const supported = textExtensions.has(type) || spreadsheetExtensions.has(type) ||
-    mineruDocExtensions.has(type) || imageExtensions.has(type);
+    officeDocumentExtensions.has(type) || type === '.pdf' || imageExtensions.has(type);
   if (!supported) {
     throw new PublicError(400, '请选择 DOCX、XLSX、PPTX、PDF、图片或常见文本文件。');
   }
@@ -288,7 +288,7 @@ function mapMineruError(code, msg) {
 }
 
 /**
- * 创建个人知识库文件解析器：纯文本与 XLSX 站内即时提取，DOCX/PPTX/PDF/图片交由 MinerU V4 解析。
+ * 纯文本和 Office 文件在站内提取，PDF 和图片 OCR 使用 MinerU。
  */
 export function makeKnowledgeParser(key, request = fetch) {
   const fetchTimed = (url, options) =>
@@ -321,7 +321,7 @@ export function makeKnowledgeParser(key, request = fetch) {
   }
 
   async function mineru(path, body) {
-    if (!key) throw new PublicError(503, '平台尚未配置 MINERU_API_KEY，当前只能解析文本与 Excel 文件。');
+    if (!key) throw new PublicError(503, 'PDF 和图片 OCR 需要配置 MINERU_API_KEY。');
     const response = await fetchTimed('https://mineru.net/api/v4/' + path, {
       method: body ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
@@ -344,10 +344,12 @@ export function makeKnowledgeParser(key, request = fetch) {
       if (spreadsheetExtensions.has(type)) {
         return { text: await extractXlsxText(bytes) };
       }
+      if (officeDocumentExtensions.has(type)) {
+        return { text: normalizeDocumentText(await extractOfficeText(type, bytes, textLimit)) };
+      }
       const isImage = imageExtensions.has(type);
-      const isOcr = type === '.pdf' || isImage;
       const data = await mineru('file-urls/batch', {
-        files: [{ name, is_ocr: isOcr }],
+        files: [{ name, is_ocr: true }],
         model_version: isImage ? 'vlm' : 'pipeline'
       });
       if (typeof data.batch_id !== 'string' || !/^[\da-z-]{1,100}$/i.test(data.batch_id) || !data.file_urls?.[0]) {

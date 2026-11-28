@@ -6,8 +6,8 @@ import { PublicError } from './models.mjs';
 
 export const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const maxInputPixels = 25_000_000;
-const maxLongEdge = 768;
-const maxModelBytes = 200 * 1024;
+const maxLongEdge = 1024;
+const maxModelBytes = 500 * 1024;
 
 export function isVisualKnowledgeChunk(ext, content) {
   return imageExtensions.has(ext) && content === '';

@@ -25,8 +25,6 @@ const dirty = ref(false);
 const saveError = ref('');
 const lastSavedAt = ref(props.node.updated);
 const sourceMiss = ref(false);
-let latestJson: Record<string, unknown> = parseInitialJson(props.node.content_json);
-let latestMd = props.node.content_md ?? '';
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let editorInstance: Editor | null = null;
 
@@ -41,10 +39,10 @@ function parseInitialJson(raw: string | null): Record<string, unknown> {
   return { type: 'doc', content: [{ type: 'paragraph' }] };
 }
 
-const initialContent = ref<Record<string, unknown>>(parseInitialJson(props.node.content_json));
+const initialContent = parseInitialJson(props.node.content_json);
 
 const editorOptions = computed(() => ({
-  content: initialContent.value,
+  content: initialContent,
   locale: 'zh-Hans',
   editable: true,
   showMainMenu: true,
@@ -99,15 +97,11 @@ async function locateEditorHit() {
 
 function onEditorCreate(editor: Editor) {
   editorInstance = editor;
-  latestJson = editor.getJSON() as Record<string, unknown>;
-  latestMd = extractMarkdown(editor);
   void locateEditorHit();
 }
 
 function onEditorUpdate({ editor }: { editor: Editor }) {
   editorInstance = editor;
-  latestJson = editor.getJSON() as Record<string, unknown>;
-  latestMd = extractMarkdown(editor);
   scheduleSave();
 }
 
@@ -121,10 +115,6 @@ async function persistNow() {
     saveTimer = undefined;
   }
   const cleanTitle = title.value.trim() || '未命名文档';
-  if (editorInstance) {
-    latestJson = editorInstance.getJSON() as Record<string, unknown>;
-    latestMd = extractMarkdown(editorInstance);
-  }
   saving.value = true;
   saveError.value = '';
   try {
@@ -133,8 +123,8 @@ async function persistNow() {
       'PUT',
       {
         name: cleanTitle,
-        contentJson: latestJson,
-        contentMd: latestMd
+        contentJson: editorInstance?.getJSON() ?? initialContent,
+        contentMd: editorInstance ? extractMarkdown(editorInstance) : props.node.content_md ?? ''
       }
     );
     dirty.value = false;
