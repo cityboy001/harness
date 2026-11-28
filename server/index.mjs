@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { createApp } from './app.mjs';
 
 const env = process.env;
-function number(name, fallback, minimum = 1) {
+function number(name, fallback, minimum = 1, maximum = Number.MAX_SAFE_INTEGER) {
   const raw = env[name];
   const value = Number(raw ?? fallback);
-  if (raw?.trim() === '' || !Number.isSafeInteger(value) || value < minimum) throw new Error('Invalid setting: ' + name);
+  if (raw?.trim() === '' || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error('Invalid setting: ' + name);
   return value;
 }
 const port = number('PORT', 3000);
@@ -20,6 +20,11 @@ const app = await createApp({
   assets: fileURLToPath(new URL('../dist/', import.meta.url)),
   logger: true,
   deepseekKey: env.DEEPSEEK_API_KEY?.trim(),
+  mineruKey: env.MINERU_API_KEY?.trim(),
+  embeddingBaseUrl: env.EMBEDDING_BASE_URL?.trim(),
+  embeddingApiKey: env.EMBEDDING_API_KEY?.trim(),
+  embeddingModel: env.EMBEDDING_MODEL?.trim(),
+  rerankModel: env.RERANK_MODEL?.trim(),
   deepseekModel: env.DEEPSEEK_MODEL?.trim(),
   encryptionKey: env.CREDENTIAL_KEY,
   launcher: env.PREVIEW_LAUNCHER,
@@ -28,6 +33,7 @@ const app = await createApp({
   demo: env.BUILDER_DEMO === '1',
   maxTokens: number('MODEL_MAX_TOKENS', 10000),
   deepseekMaxTokens: number('DEEPSEEK_MAX_TOKENS', 64000),
+  generationTimeoutMs: number('GENERATION_TIMEOUT_MS', 0, 0, 2147483647),
   dailyUser: number('PLATFORM_USER_DAILY_LIMIT', 5, 0),
   dailyGlobal: number('PLATFORM_DAILY_LIMIT', 100, 0),
   dailyCustom: number('CUSTOM_USER_DAILY_LIMIT', 30, 0),

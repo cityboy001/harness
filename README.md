@@ -1,38 +1,105 @@
 # 建站工作台
 
-用 Vue 3、Fastify、Node.js 24 和 SQLite 实现的对话式在线建站工具。工作区提供私有全栈预览和只读源码。
+一个基于 Vue 3、Fastify、Node.js 和 SQLite 的对话式工作台。选择项目类型后，可以通过对话生成网站、Word 文档、PPT 演示文稿或调研报告，也可以继续修改已有成果。
 
-## 本地运行
+[在线体验](https://aitishici.site/builder/)
 
-需要 Node.js 24.15 或更新的 Node.js 24 LTS。
+## 功能一览
 
-1. 运行 `npm ci`。
-2. 复制 `.env.example` 为 `.env`，填入 `DEEPSEEK_API_KEY`。也可以登录后在模型设置中保存自己的兼容接口。将 `BUILDER_DEMO=1` 写入 `.env` 后，可以选用固定的待办演示测试流程。
-3. 运行 `npm run dev` 并打开 [本地工作台](http://localhost:3000/)。
-4. 运行 `npm test` 验证构建后的 API 和预览工作流。前端类型检查使用 `npx vue-tsc --noEmit`。
+| 项目类型 | 可以做什么 | 交付方式 |
+| --- | --- | --- |
+| 在线建站 | 用自然语言生成或修改网站，查看源码和版本，运行交互预览和浏览器验收 | 在线预览、版本回退、限时分享链接 |
+| Word 文档 | 按用途、主题和章节生成 A4 文档，在线编辑正文，可设置封面、目录和页眉页脚 | DOCX、PDF |
+| PPT 演示文稿 | 按受众、主题和页数生成幻灯片，在线编辑文字、演讲备注和切页效果，支持放映 | PPTX、PDF |
+| 调研报告 | 搜集公开资料，整理数据和结论，生成带来源链接的报告，支持在线编辑 | HTML |
 
-首次生成返回完整站点，后续修改先向模型提供文件清单，再按需提供它请求的源码。平台校验新增、替换和删除的文件，合并成候选版本后交给沙箱。对话区可展开查看 DeepSeek 返回的思考文字，生成期间会持续更新。
+## 在线建站
 
-请求直接交给模型。DeepSeek 使用 LangChain createAgent 的单 Agent 工具循环来执行多步任务，可记录简短计划、读取源码、运行沙箱代码、保存候选和检查预览。模型根据结果修正候选或直接回答。可以在对话中要求模型打开或关闭工作台预览。候选通过已配置的浏览器检查后激活。失败时可以继续修改已保存的候选。
+建站 Agent 读取现有源码和项目上下文，生成或更新候选版本。复杂任务可委派给最多三个并行子 Agent，主 Agent 检查并合并补丁，再执行浏览器验收。通过验收的候选成为可预览的版本，用户可查看源码、回退版本或创建 24 小时有效的分享链接。访客预览使用独立数据。
 
-每个项目的原始对话保存在 `messages`，移出最近四轮的内容会分批提炼到 `project_memory` 滚动摘要。主控 Agent 可以按短语或对话 ID 查同项目的原始记录。主 Agent 可用 delegate_tasks 并行委派调查和修改。编辑任务使用互不重叠的 writePaths。子 Agent 从同一快照读取文件，通过 submit_patch 提交补丁，也可使用浏览器或代码工具。主 Agent 用 merge_delegated_changes 合并到最新候选，检查并发布。主 Agent 和子 Agent 共用整次输出预算。
+```mermaid
+flowchart TD
+    U["建站需求或修改指令"] --> A["Vue 工作台 → Fastify"]
+    A --> B["建站 Agent · ReAct"]
+    S[("SQLite · 对话、滚动摘要、版本")] --> B
+    B -->|复杂任务| C["子 Agent 调查或提交补丁"]
+    C --> D["合并补丁并校验候选文件"]
+    B -->|直接修改| D
+    D --> E["隔离预览与浏览器验收"]
+    E -->|验收未通过| B
+    E -->|验收通过| F["发布项目版本"]
+    F --> S
+    F --> G["在线预览、源码查看与限时分享"]
+```
 
-本地预览在独立 Node 子进程的 QuickJS WebAssembly 沙箱中执行，应用数据默认放在 `.builder-data`。生成的网页在无同源权限的 iframe 中渲染，项目 API 经工作区转发并检查会话和项目归属。
+## Word 文档
 
-生成网站后可以通过「分享预览」创建 24 小时有效的访客链接。链接固定展示创建时的版本，创建新版链接会替换旧链接，也可以手动撤销。访客沙箱使用独立的 SQLite 数据，链接不会暴露工作区、后端源码或项目原有的数据库记录。
+描述文档用途、受众和章节结构后，Word Agent 按章节起草或修改内容，在浏览器中完成全量 A4 排版检查后交付。打开对话中的成果可预览、编辑正文并保存，再导出可继续编辑的 DOCX 或便于分发的 PDF。
 
-## Linux 部署
+```mermaid
+flowchart TD
+    U["文档主题、用途与章节要求"] --> A["Vue 工作台 → Fastify"]
+    A --> B["Word Agent · ReAct"]
+    B --> C["文档主题、章节与 A4 排版草稿"]
+    C --> D["Playwright / Chromium 全量排版检查"]
+    D -->|发现排版问题| B
+    D -->|检查通过| S[("SQLite · 按对话轮次保存文档")]
+    S -->|读取已保存版本| E["WordPane 在线预览与编辑"]
+    E -->|保存编辑| S
+    S --> F["docx 库生成 DOCX"]
+    S --> G["Chromium 打印为 PDF"]
+```
 
-服务器部署目录为 `/srv/ai-site-builder`。HTTPS 模式要求配置 gVisor 启动器。使用 `deploy/` 里的固定镜像、启动器、sudoers 和 systemd 单元。应用监听回环地址，由现有 HTTPS 网关代理到应用的 `BASE_PATH`。项目数据保存在 `DATA_DIR` 下。生成的项目后端运行于禁网的 gVisor 容器，每个运行版本仅挂载它自己的 SQLite 目录。
+## PPT 演示文稿
 
-腾讯云部署入口为 [线上工作台](https://aitishici.site/builder/)。环境配置在 `/etc/ai-site-builder/app.env`。用 `sudo systemctl restart ai-site-builder` 加载修改后的环境。
+描述主题、受众、页数和风格后，PPT Agent 逐页编排内容，并在浏览器中检查整套幻灯片的布局。在线预览支持翻页、放映和重播动画，也可编辑文字、切页效果和演讲备注。PPTX 导出会保留演讲备注。
 
-将 `PLATFORM_USER_DAILY_LIMIT`、`PLATFORM_DAILY_LIMIT` 或 `CUSTOM_USER_DAILY_LIMIT` 设为 0，可以关闭对应的每日次数限制。
+```mermaid
+flowchart TD
+    U["主题、受众、页数与风格要求"] --> A["Vue 工作台 → Fastify"]
+    A --> B["PPT Agent · ReAct"]
+    B --> C["主题、逐页内容、动画与备注"]
+    C --> D["Playwright / Chromium 全量排版检查"]
+    D -->|发现排版问题| B
+    D -->|检查通过| S[("SQLite · 按对话轮次保存演示文稿")]
+    S -->|读取已保存版本| E["PptPane 在线预览、编辑与放映"]
+    E -->|保存编辑| S
+    S --> F["PptxGenJS 生成 PPTX"]
+    S --> G["Chromium 打印为 PDF"]
+```
 
-DeepSeek 的单个生成任务默认使用 `DEEPSEEK_MAX_TOKENS=64000`，思考、工具调用和最终输出共用这个预算。其他兼容接口使用 `MODEL_MAX_TOKENS`。
+## 调研报告
 
-设置 `BROWSER_TEST_LAUNCHER=/usr/local/sbin/ai-site-builder-browser-test` 可启用 DeepSeek 的浏览器测试工具。先用 `deploy/Dockerfile.browser` 构建 `ai-site-builder-browser:1`，再安装启动脚本和对应 sudoers 规则。每次测试都在禁网的临时 Chromium 容器中运行，使用独立的测试数据库。
+可直接提问，也可要求围绕一个主题生成或更新报告。调研 Agent 按需搜索和读取公开网页，通过 QuickJS 沙箱获取公开数据或执行计算，在生成报告时核对引用来源并清洗 HTML。打开对话中的报告可查看图表、编辑正文，并下载保存后的 HTML。
 
-`ai-site-builder-backup.timer` 每天在 `/var/backups/ai-site-builder` 保存平台库、活动项目库和本地 Key 加密密钥的一致性备份，保留七天。恢复时先停止服务，并将选定快照恢复为 `/var/lib/ai-site-builder` 中的对应文件，设置所属用户为 `ai-site-builder`。如果用环境变量 `CREDENTIAL_KEY` 加密，恢复时应保留该环境变量。腾讯云 COS 异地备份需要另行配置。
+```mermaid
+flowchart TD
+    U["调研问题或报告需求"] --> A["Vue 工作台 → Fastify"]
+    A --> B["调研 Agent · ReAct"]
+    B -->|普通问答| C["对话回复"]
+    B -->|需要外部资料| D["网页搜索与正文读取"]
+    B -->|需要公开数据或计算| E["QuickJS 沙箱"]
+    D --> B
+    E --> B
+    B -->|交付报告| F["来源核验与 HTML 清洗"]
+    F --> S[("SQLite · 按对话轮次保存报告")]
+    S -->|读取已保存版本| G["ReportPane 预览、图表与编辑"]
+    G -->|保存编辑| S
+    S --> H["导出独立 HTML 文件"]
+```
 
-代码执行工具使用部署机已有的 ai-site-builder-preview:1 镜像。在 Linux 上以 root 安装 deploy/code-launcher 为 /usr/local/sbin/ai-site-builder-code（权限 0755），更新 deploy/sudoers 对应规则，在服务环境设置 CODE_LAUNCHER=/usr/local/sbin/ai-site-builder-code 并重启服务。工具在临时、禁网的 gVisor 容器中运行 JavaScript，通过标准输出返回结果。
+## 项目结构与本地运行
+
+- `src/` 包含 Vue 工作台、网站预览和三种成果的编辑面板。
+- `server/` 包含 Fastify API、共享 ReAct 执行循环、四项功能的生成逻辑、存储与导出服务。
+- `deploy/` 包含 Linux 部署使用的 systemd 服务、容器镜像和沙箱启动器配置。
+- `test/` 包含生成流程、API、预览和调研报告测试。
+
+需要 Node.js 24.15.0 或更高版本。将 `.env.example` 复制为 `.env` 并配置 `DEEPSEEK_API_KEY` 后运行以下命令。Word 和 PPT 的排版检查及导出需要 Chrome 或 Chromium，可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定可执行文件。
+
+```sh
+npm ci
+npm run dev
+```
+
+默认访问 `http://localhost:3000`。运行 `npm test` 执行测试，可通过 `BUILDER_TEST_CHROMIUM` 指定浏览器以启用 Chromium 集成用例。

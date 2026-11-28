@@ -1,0 +1,556 @@
+import { createReadStream } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { PublicError } from './models.mjs';
+import {
+  imageExtensions,
+  indexKnowledgeNode,
+  knowledgeConcurrentParseLimit,
+  knowledgeFileType,
+  knowledgeMimeType,
+  knowledgeNodeLimit,
+  knowledgeUploadLimit,
+  parseXlsxPreview,
+  supplementPdfText
+} from './knowledge.mjs';
+import { prepareKnowledgeImage } from './knowledge-image.mjs';
+import { quickSearchKnowledgeNodes, searchKnowledgeFiles } from './knowledge-rag.mjs';
+
+const nodeColumns = 'id, parent_id, node_type, name, ext, mime, size, state, chunk_count, error, created, updated';
+const defaultDocJson = JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] });
+
+function validateNodeName(value, label = '名称', max = 180) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > max) throw new PublicError(400, `${label}长度应为 1–${max} 个字符。`);
+  if (/[/\\\u0000-\u001f\u007f]/u.test(name)) throw new PublicError(400, `${label}不能包含斜杠或控制字符。`);
+  return name;
+}
+
+function safeBlobPath(blobRoot, relativePath) {
+  const root = resolve(blobRoot);
+  const full = resolve(blobRoot, relativePath);
+  if (!full.startsWith(root + sep)) {
+    throw new PublicError(400, '文件路径无效。');
+  }
+  return full;
+}
+
+export function registerKnowledgeRoutes(app, {
+  root, store, ownedProject, newId, parser, embedder, reranker, vectorStore, blobRoot, loadImage, limit, modelConfig, completeText
+}) {
+  const basePath = root + '/projects/:id/knowledge';
+  const activeChecks = new Set();
+  const activeIndexes = new Set();
+
+  function library(request) {
+    const item = ownedProject(request);
+    if (item.kind !== 'knowledge') throw new PublicError(404, '知识库不存在。');
+    return item;
+  }
+
+  function assertFolderParent(projectId, parentId) {
+    if (parentId == null || parentId === '') return null;
+    if (typeof parentId !== 'string') throw new PublicError(400, '父目录标识无效。');
+    const folder = store.get(
+      'SELECT id, node_type FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      parentId, projectId
+    );
+    if (!folder || folder.node_type !== 'folder') {
+      throw new PublicError(404, '目标文件夹不存在。');
+    }
+    return folder.id;
+  }
+
+  function assertNotDescendant(projectId, nodeId, targetParentId) {
+    if (!targetParentId) return;
+    if (targetParentId === nodeId) throw new PublicError(400, '不能将文件夹移动到自身下面。');
+    const rows = store.all('SELECT id, parent_id FROM knowledge_nodes WHERE project_id = ?', projectId);
+    const parentById = new Map(rows.map((r) => [r.id, r.parent_id]));
+    const seen = new Set();
+    let cur = targetParentId;
+    while (cur && !seen.has(cur)) {
+      if (cur === nodeId) throw new PublicError(400, '不能将文件夹移动到自己的子目录下面。');
+      seen.add(cur);
+      cur = parentById.get(cur);
+    }
+  }
+
+  function collectSubtree(projectId, rootNodeId) {
+    const rows = store.all(
+      'SELECT id, parent_id, blob_path FROM knowledge_nodes WHERE project_id = ?',
+      projectId
+    );
+    const childrenMap = new Map();
+    const byId = new Map();
+    for (const row of rows) {
+      byId.set(row.id, row);
+      if (!row.parent_id) continue;
+      const list = childrenMap.get(row.parent_id);
+      if (list) list.push(row.id);
+      else childrenMap.set(row.parent_id, [row.id]);
+    }
+    const collected = [];
+    const queue = [rootNodeId];
+    const visited = new Set([rootNodeId]);
+    while (queue.length) {
+      const id = queue.shift();
+      const node = byId.get(id);
+      if (node) collected.push(node);
+      for (const childId of childrenMap.get(id) ?? []) {
+        if (!visited.has(childId)) {
+          visited.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+    return collected;
+  }
+
+  function scheduleIndex({ projectId, nodeId, name, text, image, expectedVersion }) {
+    const key = `${nodeId}:${expectedVersion}`;
+    if (activeIndexes.has(key)) return;
+    activeIndexes.add(key);
+    void indexKnowledgeNode({
+      store, vectorStore, embedder, newId, projectId, nodeId, name, text, image, expectedVersion
+    }).catch((error) => {
+      const current = store.get('SELECT index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?', nodeId, projectId);
+      if (!current || current.index_version !== expectedVersion) return;
+      const msg = error instanceof PublicError ? error.message : '向量化索引失败，请检查向量模型配置后点击重试。';
+      store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?", msg, Date.now(), nodeId);
+    }).finally(() => {
+      activeIndexes.delete(key);
+    });
+  }
+
+  async function withPdfText(node, text) {
+    if (node.ext !== '.pdf' || !node.blob_path) return text;
+    const bytes = await readFile(safeBlobPath(blobRoot, node.blob_path)).catch(() => null);
+    return bytes ? supplementPdfText(text, bytes) : text;
+  }
+
+  async function pollParsingNode(node, projectId) {
+    const { id, name, batch, created, index_version: version } = node;
+    if (activeChecks.has(id)) return;
+    const now = Date.now();
+    const changed = store.run(
+      "UPDATE knowledge_nodes SET checked = ? WHERE id = ? AND state = 'parsing' AND checked <= ?",
+      now, id, now - 5000
+    ).changes;
+    if (!changed) return;
+    activeChecks.add(id);
+    try {
+      if (now - created > 24 * 3600000) throw new PublicError(422, '解析任务已超时，请重新上传。');
+      const parsed = await parser.check(batch, { allowEmptyText: imageExtensions.has(node.ext) });
+      if (parsed !== null) {
+        const text = await withPdfText(node, parsed);
+        const nextVersion = version + 1;
+        const { changes } = store.run(
+          "UPDATE knowledge_nodes SET content_md = ?, state = ?, batch = NULL, error = NULL, index_version = ?, updated = ? WHERE id = ? AND index_version = ? AND state = 'parsing'",
+          text, text ? 'indexing' : 'ready', nextVersion, Date.now(), id, version
+        );
+        if (changes && text) scheduleIndex({ projectId, nodeId: id, name, text, expectedVersion: nextVersion });
+      }
+    } catch (error) {
+      if (error instanceof PublicError && error.statusCode < 500) {
+        store.run(
+          "UPDATE knowledge_nodes SET state = 'failed', error = ?, batch = NULL, updated = ? WHERE id = ?",
+          error.message, Date.now(), id
+        );
+      }
+    } finally {
+      activeChecks.delete(id);
+    }
+  }
+
+  // 获取完整目录树与文件列表，同时推进解析中的 MinerU 任务
+  app.get(basePath + '/tree', async (request) => {
+    const project = library(request);
+    const pending = store.all(
+      "SELECT id, name, batch, created, index_version, ext, blob_path FROM knowledge_nodes WHERE project_id = ? AND state = 'parsing'",
+      project.id
+    );
+    await Promise.all(pending.map((row) => pollParsingNode(row, project.id)));
+    const nodes = store.all(
+      `SELECT ${nodeColumns} FROM knowledge_nodes
+       WHERE project_id = ?
+       ORDER BY CASE WHEN node_type = 'folder' THEN 0 ELSE 1 END, updated DESC, created DESC`,
+      project.id
+    );
+    return {
+      mineru: parser.enabled,
+      embedding: embedder.enabled,
+      imageEmbedding: embedder.multimodal,
+      rerank: Boolean(reranker),
+      nodes
+    };
+  });
+
+  // 新建文件夹
+  app.post(basePath + '/folders', async (request, reply) => {
+    const project = library(request);
+    const name = validateNodeName(request.body?.name, '文件夹名称', 100);
+    const parentId = assertFolderParent(project.id, request.body?.parentId);
+    const total = store.get('SELECT count(*) AS total FROM knowledge_nodes WHERE project_id = ?', project.id).total;
+    if (total >= knowledgeNodeLimit) throw new PublicError(409, `单个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
+    const now = Date.now();
+    const id = newId();
+    store.run(
+      `INSERT INTO knowledge_nodes (id, project_id, parent_id, node_type, name, state, created, updated)
+       VALUES (?, ?, ?, 'folder', ?, 'ready', ?, ?)`,
+      id, project.id, parentId, name, now, now
+    );
+    store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+    return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
+  });
+
+  // 新建自建在线文档（Yiitap 编辑器可编辑）
+  app.post(basePath + '/docs', async (request, reply) => {
+    const project = library(request);
+    const name = validateNodeName(request.body?.name ?? '未命名文档', '文档标题', 180);
+    const parentId = assertFolderParent(project.id, request.body?.parentId);
+    const total = store.get('SELECT count(*) AS total FROM knowledge_nodes WHERE project_id = ?', project.id).total;
+    if (total >= knowledgeNodeLimit) throw new PublicError(409, `单个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
+    const now = Date.now();
+    const id = newId();
+    store.run(
+      `INSERT INTO knowledge_nodes (id, project_id, parent_id, node_type, name, content_json, content_md, state, created, updated)
+       VALUES (?, ?, ?, 'doc', ?, ?, '', 'ready', ?, ?)`,
+      id, project.id, parentId, name, defaultDocJson, now, now
+    );
+    store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+    return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
+  });
+
+  // 获取单个节点详情（文档返回 JSON+Markdown，文件返回解析正文）
+  app.get(basePath + '/items/:itemId', async (request) => {
+    const project = library(request);
+    const node = store.get(
+      `SELECT ${nodeColumns}, content_json, content_md FROM knowledge_nodes WHERE id = ? AND project_id = ?`,
+      request.params.itemId, project.id
+    );
+    if (!node) throw new PublicError(404, '找不到该知识库条目。');
+    return node;
+  });
+
+  // 重命名或移动目录位置
+  app.patch(basePath + '/items/:itemId', async (request) => {
+    const project = library(request);
+    const existing = store.get(
+      `SELECT ${nodeColumns}, content_md, index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?`,
+      request.params.itemId, project.id
+    );
+    if (!existing) throw new PublicError(404, '找不到该知识库条目。');
+
+    let nextName = existing.name;
+    let nameChanged = false;
+    if (request.body?.name !== undefined) {
+      nextName = validateNodeName(request.body.name, existing.node_type === 'folder' ? '文件夹名称' : '名称', 180);
+      nameChanged = nextName !== existing.name;
+    }
+
+    let nextParentId = existing.parent_id;
+    if (Object.hasOwn(request.body ?? {}, 'parentId')) {
+      nextParentId = assertFolderParent(project.id, request.body.parentId);
+      if (existing.node_type === 'folder') {
+        assertNotDescendant(project.id, existing.id, nextParentId);
+      }
+    }
+
+    const now = Date.now();
+    const shouldReindex = nameChanged && existing.node_type !== 'folder' && existing.content_md && existing.state === 'ready';
+    const nextVersion = shouldReindex ? existing.index_version + 1 : existing.index_version;
+    store.run(
+      'UPDATE knowledge_nodes SET name = ?, parent_id = ?, index_version = ?, state = ?, updated = ? WHERE id = ?',
+      nextName, nextParentId, nextVersion, shouldReindex ? 'indexing' : existing.state, now, existing.id
+    );
+    store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+
+    if (shouldReindex) {
+      scheduleIndex({
+        projectId: project.id,
+        nodeId: existing.id,
+        name: nextName,
+        text: existing.content_md,
+        expectedVersion: nextVersion
+      });
+    }
+
+    return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, existing.id);
+  });
+
+  // 保存自建文档内容并触发切片向量化更新
+  app.register(async (docScope) => {
+    docScope.put(basePath + '/items/:itemId/doc', {
+      bodyLimit: 4 * 1024 * 1024
+    }, async (request) => {
+      const project = library(request);
+      const existing = store.get(
+        'SELECT id, node_type, name, index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+        request.params.itemId, project.id
+      );
+      if (!existing || existing.node_type !== 'doc') {
+        throw new PublicError(404, '找不到可编辑的自建文档。');
+      }
+      const nextName = request.body?.name !== undefined
+        ? validateNodeName(request.body.name, '文档标题', 180)
+        : existing.name;
+      const contentJsonRaw = request.body?.contentJson;
+      if (!contentJsonRaw || typeof contentJsonRaw !== 'object') {
+        throw new PublicError(400, '文档结构数据无效。');
+      }
+      const contentJson = JSON.stringify(contentJsonRaw);
+      const contentMd = typeof request.body?.contentMd === 'string' ? request.body.contentMd : '';
+      const size = Buffer.byteLength(contentMd || contentJson, 'utf8');
+      const now = Date.now();
+      const nextVersion = existing.index_version + 1;
+      const nextState = contentMd.trim() ? 'indexing' : 'ready';
+
+      store.run(
+        `UPDATE knowledge_nodes
+         SET name = ?, content_json = ?, content_md = ?, size = ?, state = ?, error = NULL, index_version = ?, updated = ?
+         WHERE id = ?`,
+        nextName, contentJson, contentMd, size, nextState, nextVersion, now, existing.id
+      );
+      store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+
+      if (contentMd.trim()) {
+        scheduleIndex({
+          projectId: project.id,
+          nodeId: existing.id,
+          name: nextName,
+          text: contentMd,
+          expectedVersion: nextVersion
+        });
+      } else {
+        await indexKnowledgeNode({
+          store, vectorStore, embedder, newId,
+          projectId: project.id,
+          nodeId: existing.id,
+          name: nextName,
+          text: '',
+          expectedVersion: nextVersion
+        });
+      }
+
+      return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, existing.id);
+    });
+  });
+
+  // 手动重新触发某个文档或文件的向量化索引
+  app.post(basePath + '/items/:itemId/reindex', async (request) => {
+    const project = library(request);
+    const node = store.get(
+      'SELECT id, node_type, name, content_md, index_version, ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      request.params.itemId, project.id
+    );
+    if (!node || node.node_type === 'folder') throw new PublicError(404, '找不到可重建索引的文件或文档。');
+    const visual = embedder.multimodal && imageExtensions.has(node.ext);
+    if (!node.content_md?.trim() && !visual) {
+      throw new PublicError(409, '该条目还没有可索引的正文内容，请先等待解析完成或补充内容。');
+    }
+    const image = visual ? await loadImage(project.id, node.id) : null;
+    const text = await withPdfText(node, node.content_md ?? '');
+    const nextVersion = node.index_version + 1;
+    const { changes } = store.run(
+      "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', error = NULL, index_version = ?, updated = ? WHERE id = ? AND index_version = ?",
+      text, nextVersion, Date.now(), node.id, node.index_version
+    );
+    if (changes) scheduleIndex({
+      projectId: project.id,
+      nodeId: node.id,
+      name: node.name,
+      text,
+      image,
+      expectedVersion: nextVersion
+    });
+    const latest = store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, node.id);
+    if (!latest) throw new PublicError(404, '找不到可重建索引的文件或文档。');
+    return latest;
+  });
+
+  // 删除节点（若为文件夹则递归清理磁盘文件、SQLite 切片与 LanceDB 向量）
+  app.delete(basePath + '/items/:itemId', async (request) => {
+    const project = library(request);
+    const target = store.get(
+      'SELECT id FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      request.params.itemId, project.id
+    );
+    if (!target) throw new PublicError(404, '找不到要删除的条目。');
+    const subtree = collectSubtree(project.id, target.id);
+    const nodeIds = subtree.map((n) => n.id);
+    const blobPaths = subtree.map((n) => n.blob_path).filter(Boolean);
+
+    store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ?', target.id, project.id);
+    store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+
+    await vectorStore.deleteNodeVectors(nodeIds);
+    await Promise.all(blobPaths.map((rel) => rm(safeBlobPath(blobRoot, rel), { force: true })));
+    return { ok: true, deleted: nodeIds.length };
+  });
+
+  // 原始二进制文件流式预览与下载（PDF 同源 iframe 放行）
+  app.get(basePath + '/items/:itemId/raw', async (request, reply) => {
+    const project = library(request);
+    const node = store.get(
+      "SELECT id, name, ext, mime, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'file'",
+      request.params.itemId, project.id
+    );
+    if (!node || !node.blob_path) throw new PublicError(404, '找不到原始文件。');
+    const filePath = safeBlobPath(blobRoot, node.blob_path);
+    const download = request.query?.download === '1';
+    const disposition = download ? 'attachment' : 'inline';
+    reply
+      .header('Content-Type', node.mime || knowledgeMimeType(node.ext))
+      .header('Content-Disposition', `${disposition}; filename*=UTF-8''${encodeURIComponent(node.name)}`)
+      .header('Content-Security-Policy', "frame-ancestors 'self'; base-uri 'self'")
+      .header('Cache-Control', 'private, max-age=300');
+    return reply.send(createReadStream(filePath));
+  });
+
+  // XLSX 多工作表预览数据
+  app.get(basePath + '/items/:itemId/sheet-preview', async (request) => {
+    const project = library(request);
+    const node = store.get(
+      "SELECT id, name, ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'file'",
+      request.params.itemId, project.id
+    );
+    if (!node || !node.blob_path || node.ext !== '.xlsx') {
+      throw new PublicError(404, '找不到可预览的 Excel 文件。');
+    }
+    const bytes = await readFile(safeBlobPath(blobRoot, node.blob_path));
+    const anchors = [request.query.q].flat()
+      .filter((value) => typeof value === 'string')
+      .slice(0, 6)
+      .map((value) => value.trim().slice(0, 90));
+    return parseXlsxPreview(bytes, anchors);
+  });
+
+  // 上传原始文件到指定目录（支持拖拽直传）
+  app.register(async (upload) => {
+    upload.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
+    upload.post(basePath + '/files', {
+      bodyLimit: knowledgeUploadLimit,
+      onRequest: async (request) => {
+        const project = library(request);
+        limit('knowledge-upload:' + project.user_id, 60, 3600000);
+      }
+    }, async (request, reply) => {
+      const project = library(request);
+      const name = validateNodeName(request.query?.name, '文件名', 180);
+      const ext = knowledgeFileType(name);
+      const mime = knowledgeMimeType(ext);
+      const parentId = assertFolderParent(project.id, request.query?.parentId);
+      const bytes = request.body;
+      if (!Buffer.isBuffer(bytes) || !bytes.length) throw new PublicError(400, '请选择非空文件。');
+
+      const counts = store.get(
+        `SELECT count(*) AS total,
+         count(CASE WHEN state IN ('uploading', 'parsing') THEN 1 END) AS pending
+         FROM knowledge_nodes WHERE project_id = ?`,
+        project.id
+      );
+      if (counts.total >= knowledgeNodeLimit) {
+        throw new PublicError(409, `每个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
+      }
+      if (counts.pending >= knowledgeConcurrentParseLimit) {
+        throw new PublicError(409, `该知识库同时最多解析 ${knowledgeConcurrentParseLimit} 个文件，请等待已有任务完成。`);
+      }
+
+      const image = embedder.multimodal && imageExtensions.has(ext) ? await prepareKnowledgeImage(bytes) : null;
+      const id = newId();
+      const relPath = join(project.id, id + ext);
+      const fullPath = safeBlobPath(blobRoot, relPath);
+      const now = Date.now();
+
+      await mkdir(join(blobRoot, project.id), { recursive: true });
+      await writeFile(fullPath, bytes);
+
+      store.run(
+        `INSERT INTO knowledge_nodes (id, project_id, parent_id, node_type, name, ext, mime, size, blob_path, state, created, updated)
+         VALUES (?, ?, ?, 'file', ?, ?, ?, ?, ?, 'uploading', ?, ?)`,
+        id, project.id, parentId, name, ext, mime, bytes.length, relPath, now, now
+      );
+
+      try {
+        const { batch, text } = image ? { text: '' } : await parser.submit(name, bytes);
+        if (batch) {
+          store.run(
+            "UPDATE knowledge_nodes SET state = 'parsing', batch = ?, updated = ? WHERE id = ?",
+            batch, Date.now(), id
+          );
+          store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+          return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
+        }
+
+        // 纯文本与 XLSX 已即时提取正文：写入正文并立即尝试向量化入库
+        store.run(
+          "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', updated = ? WHERE id = ?",
+          text, Date.now(), id
+        );
+        try {
+          await indexKnowledgeNode({
+            store, vectorStore, embedder, newId,
+            projectId: project.id,
+            nodeId: id,
+            name,
+            text,
+            image,
+            expectedVersion: 1
+          });
+        } catch (indexError) {
+          const msg = indexError instanceof PublicError ? indexError.message : '向量化索引失败，请检查向量模型配置后重试。';
+          store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?", msg, Date.now(), id);
+        }
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+        return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
+      } catch (error) {
+        store.run('DELETE FROM knowledge_nodes WHERE id = ?', id);
+        await rm(fullPath, { force: true });
+        if (error instanceof PublicError) throw error;
+        throw new PublicError(502, '上传或解析服务暂时不可用，请重试。');
+      }
+    });
+  });
+
+  // 弹窗即时全文检索（按目录范围快速匹配文件名与正文摘录）
+  app.get(basePath + '/quick-search', async (request) => {
+    const project = library(request);
+    const query = typeof request.query?.q === 'string' ? request.query.q.trim().slice(0, 200) : '';
+    const folderId = request.query?.folderId ? assertFolderParent(project.id, request.query.folderId) : null;
+    return quickSearchKnowledgeNodes({
+      store,
+      projectId: project.id,
+      folderId,
+      query
+    });
+  });
+
+  // 智能搜索（指定目录范围 -> LanceDB 向量 + 字面混合召回 -> LLM 相关性过滤）
+  app.post(basePath + '/search', async (request) => {
+    const project = library(request);
+    limit('knowledge-search:' + project.user_id, 60, 600000);
+    const query = typeof request.body?.query === 'string' ? request.body.query.trim() : '';
+    if (!query || query.length > 500) {
+      throw new PublicError(400, '请输入 1–500 个字符的搜索内容。');
+    }
+    const folderId = request.body?.folderId ? assertFolderParent(project.id, request.body.folderId) : null;
+    const modelId = typeof request.body?.modelId === 'string' && request.body.modelId.trim()
+      ? request.body.modelId.trim()
+      : 'platform';
+    if (!reranker && modelId === 'demo') {
+      throw new PublicError(400, '请选择支持大模型推理的配置来执行智能过滤搜索。');
+    }
+    const complete = reranker ? undefined : completeText(modelConfig(modelId, project.user_id));
+    return searchKnowledgeFiles({
+      store,
+      vectorStore,
+      embedder,
+      projectId: project.id,
+      folderId,
+      query,
+      reranker,
+      loadImage,
+      complete
+    });
+  });
+}

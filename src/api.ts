@@ -6,15 +6,33 @@ export class ApiError extends Error {
 
 export async function api<T>(path: string, method = 'GET', body?: unknown, anonymous = false): Promise<T> {
   const url = new URL('./api/' + path, location.href);
+  const file = body instanceof Blob;
   const response = await fetch(url, {
     method,
     credentials: anonymous ? 'omit' : 'same-origin',
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body)
+    headers: body === undefined ? undefined : { 'Content-Type': file ? 'application/octet-stream' : 'application/json' },
+    body: body === undefined ? undefined : file ? body : JSON.stringify(body)
   }).catch(() => { throw new ApiError(0, '暂时无法连接服务器，请检查网络后重试。'); });
   const value = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(response.status, value?.error || '网络请求失败，请稍后重试。');
   return value as T;
+}
+
+export function uploadFile<T>(path: string, file: File, onProgress: (bytes: number, sent: boolean) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.upload.addEventListener('progress', (event) => onProgress(event.loaded, false));
+    request.upload.addEventListener('load', () => onProgress(file.size, true));
+    request.open('POST', new URL('./api/' + path, location.href));
+    request.responseType = 'json';
+    request.setRequestHeader('Content-Type', 'application/octet-stream');
+    request.addEventListener('load', () => {
+      if (request.status >= 200 && request.status < 300) resolve(request.response as T);
+      else reject(new ApiError(request.status, request.response?.error || '网络请求失败，请稍后重试。'));
+    });
+    request.addEventListener('error', () => reject(new ApiError(0, '暂时无法连接服务器，请检查网络后重试。')));
+    request.send(file);
+  });
 }
 
 export function message(error: unknown) {
@@ -22,7 +40,8 @@ export function message(error: unknown) {
 }
 
 export interface User { id: string; name: string }
-export interface Project { id: string; name: string; updated: number; revision: string | null; draftRevision?: string | null; hasSavedDraft?: boolean; preview: 'starting' | 'running' | 'stopped' }
+export type ProjectKind = 'website' | 'research' | 'ppt' | 'word' | 'knowledge';
+export interface Project { id: string; name: string; kind: ProjectKind; updated: number; revision: string | null; draftRevision?: string | null; hasSavedDraft?: boolean; preview: 'starting' | 'running' | 'stopped' }
 export interface Model { id: string; name: string; model: string; source: 'platform' | 'custom' | 'demo'; available: boolean; baseUrl?: string }
 export type AgentRole = 'central' | 'frontend' | 'backend' | 'browser' | 'direct' | 'analyze' | 'read_project' | 'edit_project';
 export type AgentState = 'waiting' | 'running' | 'done' | 'failed';
@@ -45,17 +64,180 @@ export type AgentEvent =
   | { kind: 'assign'; role: AgentRole; task: string; round: number; taskId?: string; title?: string; dependsOn?: string[] }
   | { kind: 'status'; role: AgentRole; state: AgentState; detail?: string; taskId?: string; title?: string }
   | { kind: 'check'; role: 'browser'; state: 'done' | 'failed'; round: number; step?: number; action?: string; selector?: string; expected?: string; detail?: string; diagnostic?: boolean }
-  | { kind: 'activity'; taskId?: string; detail: string; decision?: string; elapsedMs?: number }
-  | { kind: 'progress'; detail: string; elapsedMs: number; taskId?: never; decision?: never }
+  | { kind: 'activity'; taskId?: string; detail: string; decision?: string; details?: string; elapsedMs?: number }
+  | { kind: 'progress'; detail: string; details?: string; elapsedMs?: number; taskId?: never; decision?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
-export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null }
+export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; attachments?: ChatAttachment[] }
 export interface ProjectChat { id: string; title: string }
 export interface ProjectWorkspace {
   project: Project;
   chats: ProjectChat[];
   messages: Conversation[];
+  researchSearchAvailable: boolean;
   activeGeneration: { id: string; chat_id: string | null; agent_progress: string | null } | null;
+}
+export interface ResearchReport { html: string; version: number }
+export interface PptTheme {
+  name: string;
+  primary: string;
+  secondary: string;
+  surface: string;
+  accent: string;
+  text: string;
+  muted: string;
+  onPrimary: string;
+  fontFamily: string;
+}
+export type PptTransition = 'none' | 'fade' | 'push' | 'wipe' | 'zoom';
+export interface PptSlide {
+  index: number;
+  title: string;
+  layout: string;
+  tone: 'dark' | 'light';
+  transition?: PptTransition;
+  html: string;
+  notes: string;
+}
+export interface PptDeck {
+  templateId: string;
+  title: string;
+  theme: PptTheme;
+  slides: PptSlide[];
+}
+export interface PptDeckRecord { deck: PptDeck; version: number }
+export interface WordTheme {
+  name: string;
+  primary: string;
+  accent: string;
+  surface: string;
+  text: string;
+  muted: string;
+  border: string;
+  fontPreset?: 'sans' | 'serif' | 'fangsong' | 'kaiti';
+  fontSize?: number;
+  lineHeight?: number;
+  paragraphSpacing?: number;
+  pageMargin?: 'narrow' | 'normal' | 'wide';
+  headingStyle?: 'underline' | 'bar' | 'plain' | 'center';
+  firstLineIndent?: boolean;
+  tableDensity?: 'compact' | 'normal' | 'relaxed';
+  fontFamily: string;
+  headingFontFamily?: string;
+}
+export interface WordMeta {
+  author: string;
+  organization: string;
+  date: string;
+  docNo: string;
+  category: string;
+}
+export interface WordSection {
+  index: number;
+  title: string;
+  html: string;
+  pageBreakBefore: boolean;
+}
+export interface WordDoc {
+  templateId: string;
+  title: string;
+  subtitle: string;
+  headerText: string;
+  showCover: boolean;
+  showToc: boolean;
+  showHeaderFooter?: boolean;
+  meta: WordMeta;
+  theme: WordTheme;
+  sections: WordSection[];
+}
+export interface WordDocRecord { doc: WordDoc; version: number }
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  size: number;
+  created: number;
+  state: 'uploading' | 'parsing' | 'ready' | 'failed';
+  error: string | null;
+  thumbnail?: string | null;
 }
 export interface Revision { revision: string; version: number; files: Record<string, string> }
 export interface SharedRevision extends Revision { name: string }
 export interface ShareLink { url: string; expires: number; version: number; current: boolean }
+
+export type KnowledgeNodeType = 'folder' | 'doc' | 'file';
+export type KnowledgeNodeState = 'uploading' | 'parsing' | 'indexing' | 'ready' | 'failed';
+export interface KnowledgeNode {
+  id: string;
+  parent_id: string | null;
+  node_type: KnowledgeNodeType;
+  name: string;
+  ext: string | null;
+  mime: string | null;
+  size: number;
+  state: KnowledgeNodeState;
+  chunk_count: number;
+  error: string | null;
+  created: number;
+  updated: number;
+}
+export interface KnowledgeNodeDetail extends KnowledgeNode {
+  content_json: string | null;
+  content_md: string | null;
+}
+export interface KnowledgeTreeResponse {
+  mineru: boolean;
+  embedding: boolean;
+  rerank?: boolean;
+  imageEmbedding?: boolean;
+  nodes: KnowledgeNode[];
+}
+export interface KnowledgeSheetData {
+  name: string;
+  totalRows: number;
+  truncated: boolean;
+  rowStart?: number;
+  columnStart?: number;
+  rows: string[][];
+}
+export interface KnowledgeSheetPreview {
+  sheets: KnowledgeSheetData[];
+  location?: { sheetIndex: number; row: number; column: number };
+}
+export interface KnowledgeSearchMatch {
+  chunkId: string;
+  heading: string;
+  score: number;
+  reason: string;
+  highlight: string;
+  excerpt: string;
+}
+export interface KnowledgeSearchFileResult {
+  nodeId: string;
+  name: string;
+  nodeType: KnowledgeNodeType;
+  ext: string | null;
+  folderPath: string;
+  score: number;
+  matches: KnowledgeSearchMatch[];
+}
+export interface KnowledgeSearchResponse {
+  query: string;
+  scopedCount: number;
+  candidateCount: number;
+  results: KnowledgeSearchFileResult[];
+}
+export interface KnowledgeQuickSearchItem {
+  nodeId: string;
+  name: string;
+  nodeType: KnowledgeNodeType;
+  ext: string | null;
+  folderPath: string;
+  updated: number;
+  snippet: string;
+  highlight: string;
+  score: number;
+}
+export interface KnowledgeQuickSearchResponse {
+  query: string;
+  scopedCount: number;
+  results: KnowledgeQuickSearchItem[];
+}

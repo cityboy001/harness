@@ -2,13 +2,12 @@
 import { computed } from 'vue';
 import { Check, CircleAlert, LoaderCircle, Minus } from 'lucide-vue-next';
 import AgentAcceptance from './AgentAcceptance.vue';
+import AgentStep from './AgentStep.vue';
 import type { AgentEvent, AgentRole, AgentState, Conversation } from './api';
 
-const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; hasReasoning: boolean; reasoning?: string; reasoningError?: string }>();
-const emit = defineEmits<{ toggleProgress: [open: boolean] }>();
+const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number }>();
 const activities = computed(() => props.events.filter(event => event.kind === 'activity' || event.kind === 'progress'));
 const standaloneActivities = computed(() => activities.value.filter(event => !event.taskId));
-const showHistory = computed(() => props.hasReasoning && !activities.value.some(event => event.kind === 'activity'));
 
 function formatElapsed(ms: number) {
   const seconds = Math.floor(ms / 1000);
@@ -60,7 +59,7 @@ const checkpoints = computed(() => props.events.filter(
 </script>
 
 <template>
-  <details class="agent-progress" @toggle="emit('toggleProgress', ($event.currentTarget as HTMLDetailsElement).open)">
+  <details class="agent-progress">
     <summary>
       {{ tasks.length ? '任务清单' : 'Agent 进度' }}
       <span v-if="elapsedMs !== undefined" class="agent-tally">{{ state === 'running' ? '已用时' : '总用时' }} {{ formatElapsed(elapsedMs) }}</span>
@@ -70,20 +69,13 @@ const checkpoints = computed(() => props.events.filter(
     <div class="agent-progress-body">
       <ol v-if="standaloneActivities.length" class="agent-activity" aria-label="执行步骤">
         <li v-for="(event, index) in standaloneActivities" :key="index">
-          <strong>{{ event.detail }}</strong>
-          <span v-if="event.elapsedMs !== undefined" class="agent-tally">{{ formatElapsed(event.elapsedMs) }}</span>
-          <p v-if="event.decision" class="agent-event-detail">{{ event.decision }}</p>
+          <AgentStep :title="event.detail" :details="event.details ?? event.decision"
+            :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
         </li>
       </ol>
-      <p v-else-if="!jobs.length && !standaloneAcceptance && !checkpoints.length && !showHistory" class="meta">
+      <p v-else-if="!jobs.length && !standaloneAcceptance && !checkpoints.length" class="meta">
         {{ state === 'running' ? '正在等待执行步骤…' : '暂无执行步骤。' }}
       </p>
-      <div v-if="showHistory" class="agent-detail">
-        <p class="meta">历史处理记录</p>
-        <p v-if="reasoningError" class="error">{{ reasoningError }}</p>
-        <p v-else-if="reasoning" class="agent-history">{{ reasoning }}</p>
-        <p v-else class="meta">正在读取…</p>
-      </div>
       <ul v-if="phases.length" class="agent-jobs" aria-label="流程状态">
         <li v-for="job in phases" :key="job.key">
           <div class="agent-job-title">
@@ -112,9 +104,8 @@ const checkpoints = computed(() => props.events.filter(
             <div v-if="job.activity.length || job.acceptance.length" class="agent-task-log">
               <ol v-if="job.activity.length" class="agent-activity">
                 <li v-for="(event, index) in job.activity" :key="index">
-                  <strong>{{ event.detail }}</strong>
-                  <span v-if="event.elapsedMs !== undefined" class="agent-tally">{{ formatElapsed(event.elapsedMs) }}</span>
-                  <p v-if="event.decision" class="agent-event-detail">{{ event.decision }}</p>
+                  <AgentStep :title="event.detail" :details="event.details ?? event.decision"
+                    :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
                 </li>
               </ol>
               <AgentAcceptance v-for="(event, index) in job.acceptance" :key="index" :items="event.items" />

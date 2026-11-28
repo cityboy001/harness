@@ -70,6 +70,74 @@ export function openStore(root, encryptionKey) {
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
     );
+    CREATE TABLE IF NOT EXISTS research_projects (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS reports (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+      html TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS ppt_projects (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS ppt_decks (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+      deck TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS word_projects (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS word_docs (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+      doc TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS knowledge_projects (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+    );
+    DROP TABLE IF EXISTS knowledge_files;
+    CREATE TABLE IF NOT EXISTS knowledge_nodes (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES knowledge_projects(project_id) ON DELETE CASCADE,
+      parent_id TEXT REFERENCES knowledge_nodes(id) ON DELETE CASCADE,
+      node_type TEXT NOT NULL CHECK(node_type IN ('folder', 'doc', 'file')),
+      name TEXT NOT NULL,
+      ext TEXT,
+      mime TEXT,
+      size INTEGER NOT NULL DEFAULT 0,
+      blob_path TEXT,
+      content_json TEXT,
+      content_md TEXT,
+      state TEXT NOT NULL DEFAULT 'ready',
+      batch TEXT,
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      index_version INTEGER NOT NULL DEFAULT 1,
+      error TEXT,
+      checked INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL,
+      updated INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS knowledge_node_tree ON knowledge_nodes(project_id, parent_id, node_type, name);
+    CREATE INDEX IF NOT EXISTS knowledge_node_state ON knowledge_nodes(project_id, state);
+    CREATE TABLE IF NOT EXISTS knowledge_chunks (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES knowledge_projects(project_id) ON DELETE CASCADE,
+      node_id TEXT NOT NULL REFERENCES knowledge_nodes(id) ON DELETE CASCADE,
+      chunk_index INTEGER NOT NULL,
+      heading TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      char_start INTEGER NOT NULL DEFAULT 0,
+      char_end INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS knowledge_chunk_node ON knowledge_chunks(project_id, node_id, chunk_index);
+    CREATE TABLE IF NOT EXISTS chat_attachments (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE,
+      message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,
+      state TEXT NOT NULL, batch TEXT, text TEXT, error TEXT, thumbnail TEXT, checked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS chat_attachment_scope ON chat_attachments(project_id, chat_id, created);
     CREATE TABLE IF NOT EXISTS project_memory (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
       through_rowid INTEGER NOT NULL, summary TEXT NOT NULL, updated INTEGER NOT NULL
@@ -102,6 +170,17 @@ export function openStore(root, encryptionKey) {
   if (!messageColumns.has('agent_elapsed_ms')) db.exec('ALTER TABLE messages ADD COLUMN agent_elapsed_ms INTEGER');
   if (!messageColumns.has('chat_id')) db.exec('ALTER TABLE messages ADD COLUMN chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE');
   db.exec('CREATE INDEX IF NOT EXISTS chat_message_history ON messages(project_id, chat_id, created)');
+  const attachmentColumns = new Set(db.prepare('PRAGMA table_info(chat_attachments)').all().map(({ name }) => name));
+  if (!attachmentColumns.has('message_id')) {
+    db.exec('ALTER TABLE chat_attachments ADD COLUMN message_id TEXT REFERENCES messages(id) ON DELETE CASCADE');
+  }
+  if (!attachmentColumns.has('thumbnail')) {
+    db.exec('ALTER TABLE chat_attachments ADD COLUMN thumbnail TEXT');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS chat_attachment_message ON chat_attachments(message_id)');
+  db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '上传被中断，请重新上传。' WHERE state = 'uploading'");
+  db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '向量索引被重启中断，请重新索引。' WHERE state = 'indexing'");
+  db.exec("UPDATE chat_attachments SET state = 'failed', error = '上传被中断，请重新上传。' WHERE state = 'uploading'");
   db.prepare(`UPDATE messages SET state = 'failed', agent_progress = NULL, response = CASE WHEN EXISTS (
     SELECT 1 FROM generation_runs WHERE message_id = messages.id AND draft_files IS NOT NULL
   ) THEN ? ELSE ? END WHERE state = 'running'`).run('平台重启中断了生成，可继续修改候选。', '平台重启中断了生成，请重试。');

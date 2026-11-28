@@ -36,8 +36,8 @@ class BuilderChatModel extends BaseChatModel {
 }
 
 export async function runReAct({ messages, definitions, handlers, completion, signal, maxTokens, maxToolTurns,
-  onReasoning, progress, finishInstructions, finalize, correction, recoverVerifiedDraft, budget = { remaining: maxTokens },
-  readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
+  maxCallsPerTurn = 4, thinking = true, onReasoning, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
+  budget = { remaining: maxTokens }, readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
   let turns = 0;
   let stalled = 0;
   let toolProgress;
@@ -71,7 +71,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       response = await completion(history, budget.remaining, {
         tools: definitions.length ? definitions : undefined,
         toolChoice: finishOnly && definitions.length ? 'none' : undefined,
-        thinking: true, stream: true, signal, onReasoning: reportReasoning
+        thinking, stream: true, signal, onReasoning: reportReasoning
       });
     } catch (error) {
       if (error instanceof ModelOutputLimitError) {
@@ -88,10 +88,13 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     budget.remaining = Math.max(0, budget.remaining - cost);
 
     const calls = message.tool_calls ?? [];
-    if (!Array.isArray(calls) || calls.length > 4 ||
+    if (!Array.isArray(calls) ||
         new Set(calls.map(call => call?.id)).size !== calls.length ||
         calls.some(call => typeof call?.id !== 'string' || !call.id || !names.has(call.function?.name))) {
       throw new PublicError(422, '模型请求了无效的工具操作。');
+    }
+    if (calls.length > maxCallsPerTurn) {
+      throw new PublicError(422, `模型单轮请求了 ${calls.length} 个工具调用（上限 ${maxCallsPerTurn} 个），属于无效的工具操作。`);
     }
     if (finishOnly && calls.length) throw new PublicError(422, '模型在结束读文件和测试后仍未提交有效修改，请重试。');
     toolErrors.clear();
@@ -155,7 +158,8 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   }));
   const agent = createAgent({ model, tools, systemPrompt: messages[0].content, middleware: [middleware], version: 'v1' });
   try {
-    await agent.invoke({ messages: [new HumanMessage(messages[1].content)] }, {
+    await agent.invoke({ messages: messages.slice(1).map(({ role, content }) =>
+      role === 'assistant' ? new AIMessage(content) : new HumanMessage(content)) }, {
       signal, recursionLimit: (maxToolTurns + 5) * 4
     });
   } catch (error) {
