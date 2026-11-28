@@ -11,7 +11,7 @@ import AgentProgress from './AgentProgress.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
 import WordPane from './WordPane.vue';
-import KnowledgePane from './KnowledgePane.vue';
+import KnowledgeWorkspace from './KnowledgeWorkspace.vue';
 
 const conversationPane = ref<HTMLElement | null>(null);
 const conversationWidth = ref<number>();
@@ -187,7 +187,7 @@ const projectCategories = [
   { kind: 'research', title: '调研报告', icon: FileText, createLabel: '新建调研', emptyLabel: '还没有调研报告' },
   { kind: 'ppt', title: 'PPT 演示文稿', icon: Presentation, createLabel: '新建 PPT', emptyLabel: '还没有演示文稿' },
   { kind: 'word', title: 'Word 文档', icon: BookText, createLabel: '新建 Word 文档', emptyLabel: '还没有 Word 文档' },
-  { kind: 'knowledge', title: '知识库问答', icon: BookOpen, createLabel: '新建知识库', emptyLabel: '还没有知识库' }
+  { kind: 'knowledge', title: '个人知识库', icon: BookOpen, createLabel: '新建知识库', emptyLabel: '还没有个人知识库' }
 ] as const;
 const projectGroups = computed(() => projectCategories.map((category) => ({
   ...category, items: projects.value.filter((item) => item.kind === category.kind)
@@ -786,7 +786,7 @@ function sendOnEnter(event: KeyboardEvent) {
   if (!event.repeat && activeModel.value?.available && !hasPendingAttachments.value) void generate();
 }
 
-async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string) {
+async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null) {
   if (!current.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !value.trim()) return;
   const token = viewToken;
   const chatId = selectedChat.value;
@@ -794,7 +794,13 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
   workspaceError.value = '';
   const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
   try {
-    await api('projects/' + current.value.id + '/generate', 'POST', { prompt: value.trim(), modelId, chatId: chatId || null, resumeMessageId });
+    await api('projects/' + current.value.id + '/generate', 'POST', {
+      prompt: value.trim(),
+      modelId,
+      chatId: chatId || null,
+      resumeMessageId,
+      ...(folderId ? { folderId } : {})
+    });
     if (token !== viewToken) return;
     if (!retryModel) {
       chatDrafts.delete(chatId);
@@ -1035,7 +1041,31 @@ onUnmounted(() => {
       </div>
     </main>
 
-    <main v-else class="workspace" :class="{ 'resizing-workspace': draggingDivider, 'knowledge-workspace': knowledge }"
+    <KnowledgeWorkspace
+      v-else-if="knowledge"
+      :key="current.id"
+      :project-id="current.id"
+      :project-name="current.name"
+      :models="workspaceModels"
+      :selected-model="selectedModel"
+      :chats="chats"
+      :selected-chat="selectedChat"
+      :history="history"
+      :loading-chat="loadingChat"
+      :sending="sending"
+      :stopping="stopping"
+      :creating-chat="creatingChat"
+      :active-generation="activeGeneration"
+      :workspace-error="workspaceError || pollError"
+      @update:selected-model="selectedModel = $event"
+      @select-chat="selectChat($event)"
+      @create-chat="createChat"
+      @send-question="(q, fid, rm) => generate(q, rm, undefined, fid)"
+      @stop-generation="stopGeneration"
+      @show-models="showModels"
+    />
+
+    <main v-else class="workspace" :class="{ 'resizing-workspace': draggingDivider }"
       :style="{ '--conversation-width': conversationWidth === undefined ? undefined : conversationWidth + 'px' }">
       <aside id="conversation-pane" ref="conversationPane" class="conversation">
         <header class="pane-head chat-head">
@@ -1172,7 +1202,6 @@ onUnmounted(() => {
       <ReportPane v-if="research" :project-id="current.id" :report-id="reportId" />
       <PptPane v-else-if="ppt" :project-id="current.id" :deck-id="reportId" />
       <WordPane v-else-if="word" :project-id="current.id" :doc-id="reportId" />
-      <KnowledgePane v-else-if="knowledge" :key="current.id" :project-id="current.id" />
       <section v-else class="result">
         <header class="pane-head result-head">
           <div class="tabs" aria-label="结果视图">

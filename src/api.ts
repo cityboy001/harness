@@ -18,6 +18,23 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, anony
   return value as T;
 }
 
+export function uploadFile<T>(path: string, file: File, onProgress: (bytes: number, sent: boolean) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.upload.addEventListener('progress', (event) => onProgress(event.loaded, false));
+    request.upload.addEventListener('load', () => onProgress(file.size, true));
+    request.open('POST', new URL('./api/' + path, location.href));
+    request.responseType = 'json';
+    request.setRequestHeader('Content-Type', 'application/octet-stream');
+    request.addEventListener('load', () => {
+      if (request.status >= 200 && request.status < 300) resolve(request.response as T);
+      else reject(new ApiError(request.status, request.response?.error || '网络请求失败，请稍后重试。'));
+    });
+    request.addEventListener('error', () => reject(new ApiError(0, '暂时无法连接服务器，请检查网络后重试。')));
+    request.send(file);
+  });
+}
+
 export function message(error: unknown) {
   return error instanceof Error ? error.message : '操作失败，请稍后重试。';
 }
@@ -145,3 +162,82 @@ export interface ChatAttachment {
 export interface Revision { revision: string; version: number; files: Record<string, string> }
 export interface SharedRevision extends Revision { name: string }
 export interface ShareLink { url: string; expires: number; version: number; current: boolean }
+
+export type KnowledgeNodeType = 'folder' | 'doc' | 'file';
+export type KnowledgeNodeState = 'uploading' | 'parsing' | 'indexing' | 'ready' | 'failed';
+export interface KnowledgeNode {
+  id: string;
+  parent_id: string | null;
+  node_type: KnowledgeNodeType;
+  name: string;
+  ext: string | null;
+  mime: string | null;
+  size: number;
+  state: KnowledgeNodeState;
+  chunk_count: number;
+  error: string | null;
+  created: number;
+  updated: number;
+}
+export interface KnowledgeNodeDetail extends KnowledgeNode {
+  content_json: string | null;
+  content_md: string | null;
+}
+export interface KnowledgeTreeResponse {
+  mineru: boolean;
+  embedding: boolean;
+  rerank?: boolean;
+  imageEmbedding?: boolean;
+  nodes: KnowledgeNode[];
+}
+export interface KnowledgeSheetData {
+  name: string;
+  totalRows: number;
+  truncated: boolean;
+  rowStart?: number;
+  columnStart?: number;
+  rows: string[][];
+}
+export interface KnowledgeSheetPreview {
+  sheets: KnowledgeSheetData[];
+  location?: { sheetIndex: number; row: number; column: number };
+}
+export interface KnowledgeSearchMatch {
+  chunkId: string;
+  heading: string;
+  score: number;
+  reason: string;
+  highlight: string;
+  excerpt: string;
+}
+export interface KnowledgeSearchFileResult {
+  nodeId: string;
+  name: string;
+  nodeType: KnowledgeNodeType;
+  ext: string | null;
+  folderPath: string;
+  score: number;
+  matches: KnowledgeSearchMatch[];
+}
+export interface KnowledgeSearchResponse {
+  query: string;
+  scopedCount: number;
+  candidateCount: number;
+  results: KnowledgeSearchFileResult[];
+}
+export interface KnowledgeQuickSearchItem {
+  nodeId: string;
+  name: string;
+  nodeType: KnowledgeNodeType;
+  ext: string | null;
+  folderPath: string;
+  updated: number;
+  snippet: string;
+  highlight: string;
+  score: number;
+}
+export interface KnowledgeQuickSearchResponse {
+  query: string;
+  scopedCount: number;
+  results: KnowledgeQuickSearchItem[];
+}

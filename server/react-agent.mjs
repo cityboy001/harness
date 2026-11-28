@@ -36,7 +36,7 @@ class BuilderChatModel extends BaseChatModel {
 }
 
 export async function runReAct({ messages, definitions, handlers, completion, signal, maxTokens, maxToolTurns,
-  maxCallsPerTurn = 4, onReasoning, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
+  maxCallsPerTurn = 4, thinking = true, onReasoning, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
   budget = { remaining: maxTokens }, readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
   let turns = 0;
   let stalled = 0;
@@ -71,7 +71,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       response = await completion(history, budget.remaining, {
         tools: definitions.length ? definitions : undefined,
         toolChoice: finishOnly && definitions.length ? 'none' : undefined,
-        thinking: true, stream: true, signal, onReasoning: reportReasoning
+        thinking, stream: true, signal, onReasoning: reportReasoning
       });
     } catch (error) {
       if (error instanceof ModelOutputLimitError) budget.remaining = 0;
@@ -156,7 +156,8 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   }));
   const agent = createAgent({ model, tools, systemPrompt: messages[0].content, middleware: [middleware], version: 'v1' });
   try {
-    await agent.invoke({ messages: [new HumanMessage(messages[1].content)] }, {
+    await agent.invoke({ messages: messages.slice(1).map(({ role, content }) =>
+      role === 'assistant' ? new AIMessage(content) : new HumanMessage(content)) }, {
       signal, recursionLimit: (maxToolTurns + 5) * 4
     });
   } catch (error) {

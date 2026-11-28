@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import Fastify, { LogController } from 'fastify';
 import { chatCompletion, isDeepSeek, parseEndpoint, PublicError, retryModelCompletion } from './models.mjs';
@@ -21,7 +22,10 @@ import { quickPptReply, runPptTurn } from './ppt.mjs';
 import { normalizeWordDoc } from './word-doc.mjs';
 import { exportWordToDocx, exportWordToPdf } from './word-export.mjs';
 import { quickWordReply, runWordTurn } from './word.mjs';
-import { answerKnowledge, makeKnowledgeParser } from './knowledge.mjs';
+import { makeKnowledgeParser } from './knowledge.mjs';
+import { makeKnowledgeImageLoader } from './knowledge-image.mjs';
+import { makeEmbeddingClient, makeRerankClient, openKnowledgeVectorStore } from './knowledge-vector.mjs';
+import { runKnowledgeAgent } from './knowledge-agent.mjs';
 import { registerKnowledgeRoutes } from './knowledge-routes.mjs';
 import { makeDocumentParser } from './document-parser.mjs';
 import { registerAttachmentRoutes } from './attachments.mjs';
@@ -78,6 +82,25 @@ export async function createApp(config) {
   let closing = false;
   const draftPreviews = new Map();
   const completion = config.completion ?? chatCompletion;
+  const completeText = (model) => async (messages, maxTokens, options) => {
+    const res = await retryModelCompletion(completion, model, messages, maxTokens, options);
+    return typeof res === 'string' ? res : res?.message?.content ?? '';
+  };
+  const knowledgeBlobRoot = join(config.data, 'knowledge-blobs');
+  const loadKnowledgeImage = makeKnowledgeImageLoader(store, knowledgeBlobRoot);
+  const knowledgeVectorStore = openKnowledgeVectorStore(config.data, { model: config.embeddingModel });
+  const knowledgeEmbedder = makeEmbeddingClient({
+    baseUrl: config.embeddingBaseUrl,
+    apiKey: config.embeddingApiKey,
+    model: config.embeddingModel,
+    embedder: config.embedder
+  });
+  const knowledgeReranker = makeRerankClient({
+    baseUrl: config.embeddingBaseUrl,
+    apiKey: config.embeddingApiKey,
+    model: config.rerankModel,
+    request: config.rerankFetch
+  });
   const testBrowser = config.testBrowser ?? makeBrowserTester(config.browserLauncher);
   const prefix = config.basePath ?? '';
   const platform = { id: 'platform', name: 'DeepSeek', model: config.deepseekModel || 'deepseek-flash', source: 'platform', available: Boolean(config.deepseekKey) };
@@ -272,7 +295,14 @@ export async function createApp(config) {
   });
   registerKnowledgeRoutes(app, {
     root: prefix + '/api', store, ownedProject, newId: id, limit,
-    parser: makeKnowledgeParser(config.mineruKey, config.mineruFetch)
+    parser: makeKnowledgeParser(config.mineruKey, config.mineruFetch),
+    embedder: knowledgeEmbedder,
+    reranker: knowledgeReranker,
+    vectorStore: knowledgeVectorStore,
+    blobRoot: knowledgeBlobRoot,
+    loadImage: loadKnowledgeImage,
+    modelConfig,
+    completeText
   });
   registerAttachmentRoutes(app, {
     root: prefix + '/api', store, ownedProject, projectChat, newId: id, limit,
@@ -396,6 +426,12 @@ export async function createApp(config) {
       return revisions;
     });
     if (shared) await retireShare(shared);
+    if (item.kind === 'knowledge') {
+      await Promise.all([
+        knowledgeVectorStore.deleteProjectVectors(item.id),
+        rm(join(knowledgeBlobRoot, item.id), { recursive: true, force: true })
+      ]);
+    }
     return { ok: true };
   });
   route('GET', '/projects/:id/source', async (request) => {
@@ -534,9 +570,9 @@ export async function createApp(config) {
     const quickReply = research ? quickResearchReply(prompt) : ppt ? quickPptReply(prompt) : word ? quickWordReply(prompt) : undefined;
     const modelId = resume ? resume.model_id : field(request.body?.modelId ?? 'platform', '模型', 64);
     if (item.kind !== 'website' && modelId === 'demo') throw new PublicError(400, research ? '请选择支持联网调研的模型。' : '请选择支持对话生成的模型。');
-    if (knowledge && !store.get("SELECT id FROM knowledge_files WHERE project_id = ? AND state = 'ready' LIMIT 1", item.id)) {
-      throw new PublicError(409, '请先上传文件并等待解析完成。');
-    }
+    const knowledgeFolderId = knowledge && typeof request.body?.folderId === 'string' && request.body.folderId.trim()
+      ? field(request.body.folderId, '搜索目录', 64)
+      : null;
     if (!knowledge && !resume && store.get(
       "SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND state IN ('uploading', 'parsing') LIMIT 1",
       item.id, chat
@@ -629,12 +665,23 @@ export async function createApp(config) {
       };
       try {
         if (knowledge) {
-          const files = store.all("SELECT name, text FROM knowledge_files WHERE project_id = ? AND state = 'ready' ORDER BY created DESC", item.id);
           const recent = store.all(`SELECT substr(prompt, 1, 700) AS request, substr(response, 1, 900) AS answer FROM messages
             WHERE project_id = ? AND chat_id IS ? AND state = 'complete' ORDER BY created DESC, rowid DESC LIMIT 3`, item.id, chat).reverse();
-          store.run('UPDATE messages SET agent_progress = ? WHERE id = ?', '正在查找文件中的相关内容…', messageId);
-          const answer = await answerKnowledge({ files, prompt, recent, signal,
-            complete: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options) });
+          const answer = await runKnowledgeAgent({
+            store,
+            vectorStore: knowledgeVectorStore,
+            embedder: knowledgeEmbedder,
+            reranker: knowledgeReranker,
+            loadImage: loadKnowledgeImage,
+            projectId: item.id,
+            folderId: knowledgeFolderId,
+            prompt,
+            recent,
+            signal,
+            complete: completeText(model),
+            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options),
+            onProgress: (text) => store.run('UPDATE messages SET agent_progress = ? WHERE id = ?', text, messageId)
+          });
           signal.throwIfAborted();
           store.transaction(() => {
             store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL WHERE id = ?", answer, messageId);
@@ -851,7 +898,7 @@ export async function createApp(config) {
         if (signal.aborted) {
           store.run("UPDATE messages SET state = ?, agent_progress = NULL, response = ? WHERE id = ?",
             closing ? 'failed' : 'stopped', closing
-              ? (research ? '平台重启中断了调研，请重试。' : '平台重启中断了生成。可继续修改已保存的候选。')
+              ? (knowledge ? '平台重启中断了回答，请重试。' : research ? '平台重启中断了调研，请重试。' : '平台重启中断了生成。可继续修改已保存的候选。')
               : '已停止生成。', messageId);
           return;
         }
@@ -860,10 +907,10 @@ export async function createApp(config) {
         let response = unexpected ? '生成遇到平台内部错误，请稍后重试。' : error.message;
         if (timedOut || unexpected) {
           const stage = store.get('SELECT agent_progress FROM messages WHERE id = ?', messageId)?.agent_progress;
-          const candidate = !research && Boolean(store.get(
+          const candidate = !research && !knowledge && Boolean(store.get(
             'SELECT draft_id FROM generation_runs WHERE message_id = ? AND draft_files IS NOT NULL', messageId)?.draft_id);
           if (stage) response += '\n中断时，' + stage;
-          if (!research) response += candidate ? '\n已保存未发布的候选，可预览或继续修改。' : '\n本轮尚未保存候选文件。';
+          if (!research && !knowledge) response += candidate ? '\n已保存未发布的候选，可预览或继续修改。' : '\n本轮尚未保存候选文件。';
           const context = { project: item.id, messageId, stage, candidate, code: error.code, name: error.name };
           if (timedOut) app.log.warn(context, 'Generation timed out');
           else app.log.error(context, 'Generation failed');
@@ -1020,7 +1067,7 @@ export async function createApp(config) {
     app.get(prefix + '/assets/:file', async (request, reply) => {
       const name = request.params.file;
       const type = assetTypes[name.split('.').at(-1)];
-      if (!type || !/^[a-z\d_-]+\.[a-z]+$/i.test(name)) return reply.code(404).send();
+      if (!type || name.includes('..') || !/^[a-z\d_.-]+\.[a-z]+$/i.test(name)) return reply.code(404).send();
       try {
         return reply.type(type).header('Cache-Control', 'public, max-age=31536000, immutable').send(readFileSync(join(config.assets, 'assets', name)));
       } catch (error) {
@@ -1035,7 +1082,7 @@ export async function createApp(config) {
     clearInterval(expiryTimer);
     for (const { controller } of tasks.values()) controller.abort();
     await Promise.allSettled([...tasks.values()].map(({ task }) => task));
-    await Promise.all([preview.close(), sharedPreview.close(), closePptBrowser()]);
+    await Promise.all([preview.close(), sharedPreview.close(), closePptBrowser(), knowledgeVectorStore.close()]);
     store.db.close();
   });
   return app;
