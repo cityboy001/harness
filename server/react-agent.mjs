@@ -2,6 +2,7 @@ import { createAgent, createMiddleware } from 'langchain';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { DynamicStructuredTool } from '@langchain/core/tools';
+import { traceAgentTool } from './agent-trace.mjs';
 
 import { ModelOutputLimitError, PublicError, toolArgumentLimit } from './models.mjs';
 
@@ -36,7 +37,7 @@ class BuilderChatModel extends BaseChatModel {
 }
 
 export async function runReAct({ messages, definitions, handlers, completion, signal, maxTokens, maxToolTurns,
-  maxCallsPerTurn = 4, thinking = true, onReasoning, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
+  maxCallsPerTurn = 4, thinking = true, onReasoning, onToolEvent, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
   budget = { remaining: maxTokens }, readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
   let turns = 0;
   let stalled = 0;
@@ -47,6 +48,8 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   let result;
   const corrected = new Set();
   const toolErrors = new Map();
+  const toolArguments = new Map();
+  const seenCallIds = new Set();
   const names = new Set(definitions.map(tool => tool.function.name));
   let toolQueue = Promise.resolve();
 
@@ -103,7 +106,14 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     const parsed = [];
     if (calls.length) {
       additional.tool_calls = calls.map(call => {
+        // 有些兼容服务跨轮复用 call_0；保持首个 ID，后续调用分配唯一 ID，避免消息被合并。
+        let id = call.id;
+        let suffix = 0;
+        while (seenCallIds.has(id)) id = `${call.id}__${turns}_${++suffix}`;
+        seenCallIds.add(id);
+        if (id !== call.id) call = { ...call, id };
         const { name, arguments: raw } = call.function;
+        toolArguments.set(call.id, typeof raw === 'string' ? raw : JSON.stringify(raw));
         let args;
         if (call.argumentOverflow || (typeof raw === 'string' && bytes(raw) > toolArgumentLimit(name))) {
           toolErrors.set(call.id, '工具参数超过大小上限，本次调用未执行。请缩小参数后再提交。' +
@@ -125,13 +135,12 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     name: 'BuilderDelivery',
     wrapToolCall(request, handler) {
       // Candidate and preview tools share mutable project state. Execute a batch in model order.
-      const pending = toolQueue.then(() => {
-        signal.throwIfAborted();
-        const error = toolErrors.get(request.toolCall.id);
-        if (error) return new ToolMessage({ tool_call_id: request.toolCall.id,
-          name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) });
-        return handler(request);
-      });
+      const pending = toolQueue.then(() => traceAgentTool({ name: request.toolCall.name,
+        arguments: toolArguments.get(request.toolCall.id) ?? JSON.stringify(request.toolCall.args), signal, onToolEvent }, async () => {
+          const error = toolErrors.get(request.toolCall.id);
+          return error ? new ToolMessage({ tool_call_id: request.toolCall.id,
+            name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) }) : await handler(request);
+      }));
       toolQueue = pending.catch(() => {});
       return pending;
     },
@@ -167,6 +176,8 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     const verified = recoverVerifiedDraft?.();
     if (verified) return verified;
     throw error;
+  } finally {
+    await toolQueue;
   }
   signal.throwIfAborted();
   if (!result) throw new PublicError(422, '模型在结束读文件和测试后仍未提交有效修改，请重试。');

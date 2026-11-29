@@ -237,7 +237,7 @@ export async function hybridRecall({ store, vectorStore, embedder, projectId, fo
   let vectorHits = [];
   if (embedder.enabled !== false) {
     const [queryVector] = await embedder.embed([query], { signal });
-    vectorHits = await vectorStore.searchVectors({ projectId, nodeIds, queryVector, limit: 24 });
+    vectorHits = await vectorStore.searchVectors({ projectId, nodeIds, queryVector, limit: 30 });
   }
 
   // 2. 精确字面 + 关键词召回（保障人名、编号、PDF/图片 OCR 精准命中）
@@ -271,7 +271,7 @@ export async function hybridRecall({ store, vectorStore, embedder, projectId, fo
     if (score > 0) lexicalScored.push({ chunk: row, score });
   }
   lexicalScored.sort((a, b) => b.score - a.score || a.chunk.chunk_index - b.chunk.chunk_index);
-  const lexicalTop = lexicalScored.slice(0, 16);
+  const lexicalTop = lexicalScored.slice(0, 30);
 
   // 3. 融合去重
   const merged = new Map();
@@ -318,9 +318,9 @@ export async function hybridRecall({ store, vectorStore, embedder, projectId, fo
     }
   });
 
+  // 保留两路候选的完整并集，避免在重排模型评分前丢失单路命中。
   const candidates = [...merged.values()]
-    .sort((a, b) => b.rankScore - a.rankScore)
-    .slice(0, 26);
+    .sort((a, b) => b.rankScore - a.rankScore);
 
   return { scopedNodes, candidates };
 }
@@ -409,12 +409,10 @@ async function rankKnowledgeCandidates({ query, candidates, reranker, loadImage,
     return filterCandidatesWithLlm({ query, candidates: candidates.filter((item) => item.content), complete, signal });
   }
   const inputs = [];
-  let images = 0;
   for (const candidate of candidates) {
     signal?.throwIfAborted();
     if (isVisualKnowledgeChunk(candidate.ext, candidate.content)) {
-      if (!reranker.multimodal || !loadImage || images >= 6) continue;
-      images++;
+      if (!reranker.multimodal || !loadImage) continue;
       const image = await loadImage(candidate.nodeId).catch(() => null);
       if (image) inputs.push({ candidate, document: { image }, visual: true });
     } else {
@@ -423,8 +421,14 @@ async function rankKnowledgeCandidates({ query, candidates, reranker, loadImage,
     }
   }
   if (!inputs.length) return [];
-  const documents = inputs.map(({ document }) => document);
-  const scores = await reranker(query, documents, { signal });
+  // 控制单次请求的图片与文本数量，但让每个候选都获得重排评分。
+  const scores = [];
+  for (let offset = 0; offset < inputs.length; offset += 6) {
+    signal?.throwIfAborted();
+    const documents = inputs.slice(offset, offset + 6).map(({ document }) => document);
+    const batchScores = await reranker(query, documents, { signal });
+    scores.push(...batchScores.map((item) => ({ ...item, index: item.index + offset })));
+  }
   const literal = query.trim().toLowerCase();
   return [...scores]
     .sort((a, b) => b.relevance_score - a.relevance_score)

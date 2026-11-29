@@ -68,8 +68,18 @@ export type AgentEvent =
   | { kind: 'progress'; detail: string; details?: string; elapsedMs?: number; taskId?: never; decision?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
 export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; attachments?: ChatAttachment[] }
+export interface AgentToolCall {
+  id: string; name: string; arguments: string; result: string | null; error: string | null;
+  state: 'running' | 'complete' | 'failed' | 'stopped' | 'interrupted'; startedAt: number; elapsedMs: number | null;
+}
+export interface AgentTrace {
+  message: { id: string; prompt: string; state: Conversation['state']; agent_elapsed_ms: number | null };
+  context: Record<string, unknown> | null; reasoning: string; events: AgentEvent[]; tools: AgentToolCall[];
+}
 export interface ProjectChat { id: string; title: string }
+export interface ChatChange { projectId: string; chatId: string; kind: 'rename' | 'delete' | 'clear' }
 export interface ProjectWorkspace {
+  clearedChat?: string;
   project: Project;
   chats: ProjectChat[];
   messages: Conversation[];
@@ -182,6 +192,14 @@ export interface KnowledgeNode {
 export interface KnowledgeNodeDetail extends KnowledgeNode {
   content_json: string | null;
   content_md: string | null;
+}
+
+export interface KnowledgeDocumentSelection {
+  text: string;
+  from: number;
+  to: number;
+  startBlock: number;
+  endBlock: number;
 }
 export interface KnowledgeTreeResponse {
   mineru: boolean;

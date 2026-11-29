@@ -1,0 +1,74 @@
+import { randomUUID } from 'node:crypto';
+
+export async function traceAgentTool({ name, arguments: args, signal, onToolEvent }, execute) {
+  const entry = { id: randomUUID(), name, arguments: typeof args === 'string' ? args : JSON.stringify(args ?? {}), startedAt: Date.now() };
+  const started = performance.now();
+  onToolEvent?.({ ...entry, state: 'running' });
+  try {
+    signal?.throwIfAborted();
+    const result = await execute();
+    const content = typeof result === 'string' ? result : typeof result?.content === 'string' ? result.content : JSON.stringify(result?.content ?? result);
+    let error;
+    try { error = JSON.parse(content)?.error; } catch { /* Plain text results are valid. */ }
+    onToolEvent?.({ ...entry, state: result?.status === 'error' || error ? 'failed' : 'complete', result: content,
+      ...(error ? { error: typeof error === 'string' ? error : JSON.stringify(error) } : {}), elapsedMs: Math.round(performance.now() - started) });
+    return result;
+  } catch (error) {
+    onToolEvent?.({ ...entry, state: signal?.aborted ? 'stopped' : 'failed', error: error.stack ?? String(error), elapsedMs: Math.round(performance.now() - started) });
+    throw error;
+  }
+}
+
+const labels = {
+  read_document: '读取当前文档', edit_document: '修改当前文档', search_knowledge: 'RAG 检索知识库',
+  list_knowledge_files: '查找知识库文件', read_knowledge_file: '读取知识库文件',
+  search_web: '联网搜索', read_web_page: '读取网页'
+};
+
+// 所有工作区共用；完整工具记录与模型返回的思考内容写入 SQLite，UI 摘要另行限长。
+export function createAgentTrace({ store, messageId, context, notify, onActivity, onProgress }) {
+  store.run('INSERT INTO agent_run_context (message_id, context) VALUES (?, ?) ON CONFLICT(message_id) DO NOTHING', messageId, JSON.stringify(context));
+  let reasoning = store.get('SELECT body FROM message_reasoning WHERE message_id = ?', messageId)?.body ?? '';
+  let saved = reasoning;
+  let lastWrite = 0;
+  const updates = new Map();
+  function flush() {
+    if (saved === reasoning) return;
+    store.run(`INSERT INTO message_reasoning (message_id, body) SELECT id, ? FROM messages WHERE id = ?
+      ON CONFLICT(message_id) DO UPDATE SET body = excluded.body`, reasoning, messageId);
+    saved = reasoning;
+    lastWrite = Date.now();
+    notify();
+  }
+  return {
+    flush,
+    fail(error) {
+      store.run('UPDATE agent_run_context SET context = ? WHERE message_id = ?', JSON.stringify({ ...context,
+        failure: { name: error.name, message: error.message, stack: error.stack, at: Date.now() } }), messageId);
+    },
+    onReasoning(chunk) {
+      if (!chunk) return;
+      reasoning += chunk;
+      if (Date.now() - lastWrite >= 500) flush();
+    },
+    onToolEvent(event) {
+      if (event.state === 'running') {
+        store.run(`INSERT INTO agent_tool_calls (id, message_id, tool_name, arguments, state, started_at)
+          SELECT ?, id, ?, ?, 'running', ? FROM messages WHERE id = ?`,
+        event.id, event.name, event.arguments, event.startedAt, messageId);
+        onProgress?.('正在' + (labels[event.name] ?? '调用工具 ' + event.name) + '…');
+        updates.set(event.id, onActivity?.(labels[event.name] ? `${labels[event.name]} · ${event.name}` : event.name, event.arguments.slice(0, 600)));
+      } else {
+        store.run('UPDATE agent_tool_calls SET state = ?, result = ?, error = ?, elapsed_ms = ? WHERE id = ? AND message_id = ?',
+          event.state, event.result ?? null, event.error ?? null, event.elapsedMs, event.id, messageId);
+        updates.get(event.id)?.(`工具：${event.name}\n状态：${event.state}\n耗时：${event.elapsedMs} ms\n输入：${event.arguments}\n${event.error ? '错误：' + event.error : '结果：' + (event.result ?? '')}`);
+        updates.delete(event.id);
+      }
+      notify();
+    },
+    finish() {
+      flush();
+      store.run("UPDATE agent_tool_calls SET state = 'interrupted', error = coalesce(error, '调用中断'), elapsed_ms = max(0, ? - started_at) WHERE message_id = ? AND state = 'running'", Date.now(), messageId);
+    }
+  };
+}

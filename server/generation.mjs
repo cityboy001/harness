@@ -1,5 +1,6 @@
 import { createDelegation, delegateTool, mergeDelegatedTool } from './subagents.mjs';
 import { runReAct } from './react-agent.mjs';
+import { traceAgentTool } from './agent-trace.mjs';
 import { isDeepSeek, ModelOutputLimitError, PublicError, toolArgumentLimit } from './models.mjs';
 import { BrowserValidationError, browserInstructions, browserTestLimit, browserTool, createBrowserTools, describeBrowserCheck, previewActions } from './generation-browser.mjs';
 import { createWebResearchTools } from './web-research.mjs';
@@ -311,7 +312,7 @@ function mergeOutput(output, prior, read, isDemo) {
   };
 }
 
-async function handleTools(message, messages, handlers) {
+async function handleTools(message, messages, handlers, { signal, onToolEvent } = {}) {
   const calls = message.tool_calls;
   if (!Array.isArray(calls) || calls.length > 4 ||
       new Set(calls.map((call) => call?.id)).size !== calls.length ||
@@ -328,11 +329,11 @@ async function handleTools(message, messages, handlers) {
     }))
   });
   for (const [index, call] of calls.entries()) {
+    const value = await traceAgentTool({ name: call.function.name, arguments: call.function.arguments, signal, onToolEvent }, async () => {
     if (oversized[index]) {
-      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({
+      return JSON.stringify({
         error: '工具参数超过大小上限，本次调用未执行。请缩小参数后再提交。修改文件时使用局部 edits，或分批调用 stage_changes 并传入上次保存的候选 ID。'
-      }) });
-      continue;
+      });
     }
     let args;
     try {
@@ -340,7 +341,8 @@ async function handleTools(message, messages, handlers) {
     } catch {
       // The reader returns a structured argument error so the model can try again.
     }
-    const value = await handlers.get(call.function.name)(args);
+    return handlers.get(call.function.name)(args);
+    });
     messages.push({ role: 'tool', tool_call_id: call.id, content: value });
   }
 }
@@ -370,7 +372,7 @@ export async function buildWebsite(config, prompt, files, completion, options) {
   }
 }
 
-async function runBuild(config, prompt, files, completion, { maxTokens, onReasoning, testBrowser, signal, worker, compact, memory: projectMemory, attachments = [], stageOnly, runCode, onCandidate, onProgress, requireBrowser, resumeDraft, comparisonFiles = files, react = false, onActivity, controlPreview, search, readWebPage }) {
+async function runBuild(config, prompt, files, completion, { maxTokens, onReasoning, onToolEvent, testBrowser, signal, worker, compact, memory: projectMemory, attachments = [], stageOnly, runCode, onCandidate, onProgress, requireBrowser, resumeDraft, comparisonFiles = files, react = false, onActivity, controlPreview, search, readWebPage }) {
   const deepSeek = Boolean(isDeepSeek(config));
   const thinking = !compact && deepSeek;
   const useReAct = react && deepSeek && !worker && config.source !== 'demo';
@@ -632,7 +634,7 @@ async function runBuild(config, prompt, files, completion, { maxTokens, onReason
   }
 
   if (useReAct) return runReAct({
-    messages, definitions: tools, handlers, signal, maxTokens, maxToolTurns, onReasoning, progress, finishInstructions, budget,
+    messages, definitions: tools, handlers, signal, maxTokens, maxToolTurns, onReasoning, onToolEvent, progress, finishInstructions, budget,
     completion: (...args) => completion(config, ...args),
     finalize(content) {
       signal.throwIfAborted();
@@ -685,7 +687,7 @@ async function runBuild(config, prompt, files, completion, { maxTokens, onReason
     const before = progress();
     if (tools.length && message.tool_calls?.length) {
       if (finishOnly) break;
-      await handleTools(message, messages, handlers);
+      await handleTools(message, messages, handlers, { signal, onToolEvent });
       stalledTurns = progress() === before ? stalledTurns + 1 : 0;
       continue;
     }

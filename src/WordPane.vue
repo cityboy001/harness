@@ -253,7 +253,7 @@ async function exportFile(format: 'docx' | 'pdf') {
               class="word-outline-item" :class="{ active: activeSectionIndex === sec.index }"
               @click="scrollToSection(sec.index)">
               <span class="word-outline-num">{{ String(sec.index).padStart(2, '0') }}</span>
-              <span>{{ sec.title }}</span>
+              <span class="word-outline-label">{{ sec.title }}</span>
             </button>
           </aside>
 

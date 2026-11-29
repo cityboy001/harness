@@ -170,7 +170,7 @@ export async function runPptTurn({
   maxTokens,
   onProgress,
   onActivity,
-  onReasoning
+  onReasoning, onToolEvent
 }) {
   const activity = (detail, decision) => {
     onProgress?.(detail);
@@ -357,6 +357,7 @@ export async function runPptTurn({
     maxToolTurns: 24 + (attachmentCtx?.toolDefinition ? attachmentToolLimit : 0),
     maxCallsPerTurn: 12,
     onReasoning,
+    onToolEvent,
     progress: () => toolOps + (web?.calls ?? 0) + (attachmentCtx?.calls ?? 0),
     finishInstructions,
     finalize(text) {

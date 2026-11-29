@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import {
   ChevronRight, CircleAlert, CircleCheck, Folder, LoaderCircle, Search, Sparkles, UploadCloud, X
 } from 'lucide-vue-next';
 import {
   api, message, uploadFile, type Conversation, type KnowledgeNode,
-  type KnowledgeNodeDetail, type KnowledgeTreeResponse, type Model, type ProjectChat
+  type KnowledgeNodeDetail, type KnowledgeTreeResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange
 } from './api';
 import KnowledgeTree from './knowledge/KnowledgeTree.vue';
 import KnowledgeFolderView from './knowledge/KnowledgeFolderView.vue';
@@ -48,7 +48,8 @@ const emit = defineEmits<{
   'update:selectedModel': [modelId: string];
   'select-chat': [chatId: string];
   'create-chat': [];
-  'send-question': [prompt: string, folderId: string | null, retryModel?: string];
+  'chat-changed': [change: ChatChange];
+  'send-question': [prompt: string, folderId: string | null, retryModel?: string, documentId?: string, selection?: KnowledgeDocumentSelection];
   'stop-generation': [];
   'show-models': [];
 }>();
@@ -126,6 +127,53 @@ const searchModalQuery = ref('');
 // 当前选中节点（null 表示根目录）
 const selectedNodeId = ref<string | null>(null);
 const selectedDetail = ref<KnowledgeNodeDetail | null>(null);
+const docEditorRef = ref<{ flush: (selection?: KnowledgeDocumentSelection) => Promise<void> }>();
+const docAgentRef = ref<{ focusPrompt: () => void }>();
+const docAgentSelection = ref<KnowledgeDocumentSelection>();
+function onChatChanged(change: ChatChange) {
+  if (change.kind !== 'rename') docAgentSelection.value = undefined;
+  emit('chat-changed', change);
+}
+const docAgentOpen = ref(true);
+const docAgentPreparing = ref(false);
+const docAgentRefreshing = ref(false);
+const docAgentBusy = computed(() => docAgentPreparing.value || docAgentRefreshing.value || props.sending || Boolean(props.activeGeneration));
+
+async function openSelectionAgent(selection: KnowledgeDocumentSelection) {
+  docAgentSelection.value = selection;
+  docAgentOpen.value = true;
+  await nextTick();
+  docAgentRef.value?.focusPrompt();
+}
+
+watch([selectedNodeId, () => props.selectedChat], () => { docAgentSelection.value = undefined; });
+
+async function sendDocumentQuestion(prompt: string, folderId: string | null, retryModel?: string) {
+  const documentId = selectedDetail.value?.node_type === 'doc' ? selectedDetail.value.id : null;
+  if (!documentId || !docEditorRef.value || docAgentBusy.value || props.loadingChat) return;
+  docAgentPreparing.value = true;
+  try {
+    const selection = docAgentSelection.value;
+    await docEditorRef.value.flush(selection);
+    emit('send-question', prompt, folderId, retryModel, documentId, selection);
+  } catch (cause) {
+    bannerError.value = message(cause);
+  } finally {
+    docAgentPreparing.value = false;
+  }
+}
+
+watch(() => props.history.map(item => item.id + ':' + item.state).join('|'), async () => {
+  const latest = props.history.at(-1);
+  if (selectedDetail.value?.node_type === 'doc' && !props.activeGeneration && latest && latest.state !== 'running') {
+    if (latest.state === 'complete') docAgentSelection.value = undefined;
+    docAgentRefreshing.value = true;
+    try {
+      await loadNodeDetail(selectedDetail.value.id);
+      await refreshTree();
+    } finally { docAgentRefreshing.value = false; }
+  }
+});
 const loadingDetail = ref(false);
 const highlightText = ref('');
 const sourceExcerpt = ref('');
@@ -695,6 +743,8 @@ onUnmounted(() => {
         </nav>
 
         <div class="kb-head-right">
+          <button v-if="rightView === 'browse' && selectedDetail?.node_type === 'doc'" type="button" class="quiet"
+            :aria-pressed="docAgentOpen" @click="docAgentOpen = !docAgentOpen"><Sparkles :size="14" /> Agent</button>
           <div class="kb-view-switch" role="tablist" aria-label="知识库主视图">
             <button type="button" :aria-pressed="rightView === 'browse'" @click="rightView = 'browse'">
               文件与编辑
@@ -758,6 +808,7 @@ onUnmounted(() => {
           @open-hit="openHitNode"
           @select-chat="emit('select-chat', $event)"
           @create-chat="emit('create-chat')"
+          @chat-changed="onChatChanged"
           @send-question="(p, fid, rm) => emit('send-question', p, fid, rm)"
           @stop-generation="emit('stop-generation')"
           @show-models="emit('show-models')"
@@ -765,16 +816,40 @@ onUnmounted(() => {
 
         <KnowledgeViewStatus v-else-if="loading || (loadingDetail && !selectedDetail)" />
 
+        <div v-else-if="selectedDetail && selectedDetail.node_type === 'doc'" class="kb-document-workspace">
         <KnowledgeDocEditor
-          v-else-if="selectedDetail && selectedDetail.node_type === 'doc'"
+          ref="docEditorRef"
           :key="selectedDetail.id"
           :project-id="projectId"
           :node="selectedDetail"
           :highlight-text="highlightText"
           :source-excerpt="sourceExcerpt"
+          :agent-busy="docAgentBusy"
           @saved="patchNodeInList"
           @reindex="reindexNode"
+          @ask-selection="openSelectionAgent"
         />
+        <aside v-if="docAgentOpen" class="kb-document-agent" aria-label="文档 Agent">
+          <KnowledgeSearchQa
+            ref="docAgentRef"
+            :key="selectedDetail.id"
+            :project-id="projectId" :nodes="nodes" :scope-folder-id="selectedDetail.parent_id"
+            :document-name="selectedDetail.name" initial-sub-tab="qa"
+            :document-selection="docAgentSelection"
+            :embedding-enabled="embeddingEnabled" :rerank-enabled="rerankEnabled"
+            :models="models" :selected-model="selectedModel"
+            :chats="chats" :selected-chat="selectedChat" :history="history"
+            :loading-chat="loadingChat" :sending="sending || docAgentPreparing" :stopping="stopping"
+            :creating-chat="creatingChat" :active-generation="activeGeneration" :workspace-error="workspaceError"
+            @update:selected-model="emit('update:selectedModel', $event)"
+            @select-chat="emit('select-chat', $event)" @create-chat="emit('create-chat')"
+            @chat-changed="onChatChanged"
+            @send-question="sendDocumentQuestion" @stop-generation="emit('stop-generation')"
+            @show-models="emit('show-models')" @open-hit="openHitNode"
+            @clear-selection="docAgentSelection = undefined"
+          />
+        </aside>
+        </div>
 
         <KnowledgeFilePreview
           v-else-if="selectedDetail && selectedDetail.node_type === 'file'"

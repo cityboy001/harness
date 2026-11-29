@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, useId, watch } from 'vue';
+import KnowledgeImageThumbnail from './KnowledgeImageThumbnail.vue';
+import AgentRunDetails from '../AgentRunDetails.vue';
+import ChatSwitcher from '../ChatSwitcher.vue';
 import {
   CircleAlert, FileCode, FilePenLine, FileSpreadsheet, FileText, Folder,
   Image as ImageIcon, LoaderCircle, MessageSquare, Plus, Presentation,
-  RotateCw, Search, Send, Settings2, Sparkles, Square
+  Quote, RotateCw, Search, Send, Settings2, Sparkles, Square, X
 } from 'lucide-vue-next';
 import {
   api, message, type Conversation, type KnowledgeNode,
-  type KnowledgeSearchResponse, type Model, type ProjectChat
+  type KnowledgeSearchResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange
 } from '../api';
 
 const props = defineProps<{
@@ -16,6 +19,8 @@ const props = defineProps<{
   scopeFolderId: string | null;
   initialQuery?: string;
   initialSubTab?: 'search' | 'qa';
+  documentName?: string;
+  documentSelection?: KnowledgeDocumentSelection;
   embeddingEnabled: boolean;
   rerankEnabled: boolean;
   models: Model[];
@@ -37,9 +42,11 @@ const emit = defineEmits<{
   'open-hit': [nodeId: string, highlightText?: string, excerpt?: string];
   'select-chat': [chatId: string];
   'create-chat': [];
+  'chat-changed': [change: ChatChange];
   'send-question': [prompt: string, folderId: string | null, retryModel?: string];
   'stop-generation': [];
   'show-models': [];
+  'clear-selection': [];
 }>();
 
 const subTab = ref<'search' | 'qa'>(props.initialSubTab ?? 'search');
@@ -49,7 +56,30 @@ const searchError = ref('');
 const searchResult = ref<KnowledgeSearchResponse | null>(null);
 
 const qaPrompt = ref('');
+const qaInputRef = ref<HTMLTextAreaElement>();
+const selectionPreview = ref(false);
+const selectionPreviewId = useId();
+const selectionPreviewText = computed(() => {
+  const text = props.documentSelection?.text ?? '';
+  return text.length > 600 ? text.slice(0, 600) + '…' : text;
+});
+watch(() => props.documentSelection, () => { selectionPreview.value = false; });
+defineExpose({ focusPrompt: () => qaInputRef.value?.focus() });
+let pendingDocumentPrompt = '';
+let pendingDocumentPreviousId: string | undefined;
 const threadRef = ref<HTMLElement>();
+watch(() => props.selectedChat, () => {
+  qaPrompt.value = '';
+  pendingDocumentPrompt = '';
+});
+function onChatChanged(change: ChatChange) {
+  if (change.kind !== 'rename') {
+    qaPrompt.value = '';
+    pendingDocumentPrompt = '';
+    emit('clear-selection');
+  }
+  emit('chat-changed', change);
+}
 
 interface FolderOption {
   id: string;
@@ -129,8 +159,18 @@ function sendQa() {
   const q = qaPrompt.value.trim();
   if (!q || !activeModel.value?.available || props.sending || Boolean(props.activeGeneration)) return;
   emit('send-question', q, props.scopeFolderId);
-  qaPrompt.value = '';
+  if (props.documentName) {
+    pendingDocumentPrompt = q;
+    pendingDocumentPreviousId = props.history.at(-1)?.id;
+  } else qaPrompt.value = '';
 }
+
+watch(() => props.history.at(-1), (item) => {
+  if (pendingDocumentPrompt && item && item.id !== pendingDocumentPreviousId && item.prompt === pendingDocumentPrompt) {
+    if (qaPrompt.value.trim() === pendingDocumentPrompt) qaPrompt.value = '';
+    pendingDocumentPrompt = '';
+  }
+});
 
 function onQaKeydown(event: KeyboardEvent) {
   if (event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -181,7 +221,14 @@ watch(() => props.initialQuery, (next) => {
   }
 });
 
-watch(() => props.history.length, () => {
+watch([
+  threadRef,
+  () => props.history,
+  () => props.history.length,
+  () => props.selectedChat,
+  () => props.loadingChat
+], () => {
+  if (subTab.value !== 'qa' || props.loadingChat) return;
   void nextTick(() => {
     if (threadRef.value) threadRef.value.scrollTop = threadRef.value.scrollHeight;
   });
@@ -191,7 +238,8 @@ watch(() => props.history.length, () => {
 <template>
   <div class="kb-search-qa">
     <div class="kb-sq-header">
-      <div class="kb-segmented">
+      <strong v-if="documentName" class="kb-agent-heading"><Sparkles :size="15" /> 文档 Agent</strong>
+      <div v-else class="kb-segmented">
         <button type="button" :aria-pressed="subTab === 'search'" @click="subTab = 'search'">
           <Search :size="14" /> 智能文件搜索
         </button>
@@ -200,7 +248,7 @@ watch(() => props.history.length, () => {
         </button>
       </div>
 
-      <label class="kb-scope-picker">
+      <label v-if="!documentName" class="kb-scope-picker">
         <Folder :size="14" />
         <span>搜索目录范围</span>
         <select
@@ -229,7 +277,7 @@ watch(() => props.history.length, () => {
       </div>
     </div>
 
-    <div v-if="!embeddingEnabled" class="kb-preview-alert" role="alert">
+    <div v-if="!embeddingEnabled && !documentName" class="kb-preview-alert" role="alert">
       <CircleAlert :size="15" />
       <span>尚未配置向量化服务（EMBEDDING_BASE_URL / EMBEDDING_API_KEY / EMBEDDING_MODEL），配置并重启后可启用向量语义检索。</span>
     </div>
@@ -281,7 +329,11 @@ watch(() => props.history.length, () => {
           class="kb-hit-card"
         >
           <header class="kb-hit-head" @click="emit('open-hit', file.nodeId, file.matches[0]?.highlight, file.matches[0]?.excerpt)">
-            <component :is="iconForResult(file.nodeType, file.ext)" :size="18" class="kb-tree-icon" :class="'type-' + file.nodeType" />
+            <KnowledgeImageThumbnail
+              v-if="file.nodeType === 'file' && ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes((file.ext ?? '').toLowerCase())"
+              :project-id="projectId" :node-id="file.nodeId" :name="file.name"
+            />
+            <component v-else :is="iconForResult(file.nodeType, file.ext)" :size="18" class="kb-tree-icon" :class="'type-' + file.nodeType" />
             <div class="kb-hit-title">
               <strong>{{ file.name }}</strong>
               <span class="meta">{{ file.folderPath }}</span>
@@ -295,12 +347,12 @@ watch(() => props.history.length, () => {
               :key="m.chunkId"
               @click="emit('open-hit', file.nodeId, m.highlight, m.excerpt)"
             >
-              <div class="kb-match-meta">
+              <div v-if="m.heading?.trim() || m.reason?.trim()" class="kb-match-meta">
                 <span v-if="m.heading" class="kb-match-heading">{{ m.heading }}</span>
                 <span v-if="m.reason" class="kb-match-reason">AI 过滤说明：{{ m.reason }}</span>
               </div>
-              <p class="kb-match-highlight"><mark>{{ m.highlight }}</mark></p>
-              <p v-if="m.excerpt && m.excerpt !== m.highlight" class="kb-match-excerpt">{{ m.excerpt }}</p>
+              <p v-if="m.highlight?.trim()" class="kb-match-highlight"><mark>{{ m.highlight }}</mark></p>
+              <p v-if="m.excerpt?.trim() && m.excerpt !== m.highlight" class="kb-match-excerpt">{{ m.excerpt }}</p>
             </li>
           </ul>
         </article>
@@ -315,26 +367,19 @@ watch(() => props.history.length, () => {
     <!-- 知识库 AI 问答（复用项目对话历史，限定目录范围） -->
     <div v-else class="kb-qa-panel">
       <div class="kb-qa-bar">
-        <select
-          :value="selectedChat"
-          aria-label="切换问答会话"
-          @change="emit('select-chat', ($event.target as HTMLSelectElement).value)"
-        >
-          <option value="">默认问答</option>
-          <option v-for="chat in chats" :key="chat.id" :value="chat.id">{{ chat.title }}</option>
-        </select>
-        <button type="button" class="quiet" :disabled="creatingChat" @click="emit('create-chat')">
-          <Plus :size="15" /> 新建对话
-        </button>
-        <span class="meta">资料检索范围：<strong>{{ currentScopeLabel }}</strong></span>
+        <ChatSwitcher :project-id="projectId" project-kind="knowledge" :chats="chats" :selected-chat="selectedChat"
+          default-label="默认问答" select-label="切换问答会话" :creating-chat="creatingChat" :blocked="loadingChat || sending"
+          :active-generation="activeGeneration" @select-chat="emit('select-chat', $event)" @create-chat="emit('create-chat')"
+          @changed="onChatChanged" />
+        <span class="meta">{{ documentName ? '当前文档：' : '资料检索范围：' }}<strong>{{ documentName || currentScopeLabel }}</strong></span>
       </div>
 
       <div ref="threadRef" class="kb-qa-thread" aria-live="polite">
         <p v-if="loadingChat" class="meta">正在加载对话…</p>
         <div v-else-if="!history.length" class="kb-preview-empty">
           <Sparkles :size="28" />
-          <h3>基于「{{ currentScopeLabel }}」提问</h3>
-          <p>可以直接聊天或提问。需要查资料时会搜索所选目录及其子目录，并附上来源。</p>
+          <h3>{{ documentName ? '一起完善这篇文档' : `基于「${currentScopeLabel}」提问` }}</h3>
+          <p>{{ documentName ? '可以让我润色、续写、修改段落或整理表格，修改会直接保存到左侧文档。' : '可以直接聊天或提问。需要查资料时会搜索所选目录及其子目录，并附上来源。' }}</p>
         </div>
 
         <div v-for="item in history" :key="item.id" class="message-pair">
@@ -344,7 +389,9 @@ watch(() => props.history.length, () => {
           <div class="ai-message">
             <span class="ai-icon"><Sparkles :size="15" /></span>
             <div class="kb-ai-body">
-              <span class="meta">{{ item.model_name }} · {{ item.state === 'running' ? '检索与生成中' : item.state === 'failed' ? '失败' : item.state === 'stopped' ? '已停止' : '已回复' }}</span>
+              <span class="meta">{{ item.model_name }} · {{ item.state === 'running' ? '处理中' : item.state === 'failed' ? '失败' : item.state === 'stopped' ? '已停止' : '已回复' }}</span>
+              <AgentRunDetails v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length || item.has_reasoning"
+                :project-id="projectId" :item="item" />
 
               <div v-if="item.state === 'failed'" class="generation-error">
                 <p class="danger-text" role="alert"><CircleAlert :size="15" /><span>{{ item.response }}</span></p>
@@ -354,7 +401,7 @@ watch(() => props.history.length, () => {
               </div>
 
               <p v-else-if="item.state === 'running'" class="in-progress">
-                <LoaderCircle :size="15" class="spin" /> {{ item.agent_progress || '正在检索知识库并生成回答…' }}
+                <LoaderCircle :size="15" class="spin" /> {{ item.agent_progress || '正在处理你的请求…' }}
               </p>
 
               <template v-else-if="item.response">
@@ -383,15 +430,27 @@ watch(() => props.history.length, () => {
         <p v-if="workspaceError" class="error notice" role="alert">{{ workspaceError }}</p>
         <form class="composer" @submit.prevent="sendQa">
           <textarea
+            ref="qaInputRef"
             v-model="qaPrompt"
             rows="3"
             maxlength="6000"
-            :placeholder="`向「${currentScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`"
+            :placeholder="documentName ? '描述想如何修改这篇文档…' : `向「${currentScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`"
             aria-label="知识库问答输入"
             @keydown="onQaKeydown"
           ></textarea>
+          <div v-if="documentSelection" class="kb-selection-reference"
+            @mouseenter="selectionPreview = true" @mouseleave="selectionPreview = false"
+            @focusin="selectionPreview = true" @focusout="selectionPreview = false">
+            <button type="button" class="kb-selection-chip" :aria-describedby="selectionPreview ? selectionPreviewId : undefined">
+              <Quote :size="13" /><span>选中文字</span><span class="kb-selection-summary">{{ documentSelection.text }}</span>
+            </button>
+            <button type="button" class="kb-selection-remove" aria-label="移除选区引用" @click="emit('clear-selection')"><X :size="13" /></button>
+            <div v-if="selectionPreview" :id="selectionPreviewId" role="tooltip" class="kb-selection-popover">
+              <strong>所选文本</strong><p>{{ selectionPreviewText }}</p>
+            </div>
+          </div>
           <div class="composer-actions">
-            <span class="meta">按需检索所选目录</span>
+            <span class="meta">{{ documentName ? '直接编辑当前文档' : '按需检索所选目录' }}</span>
             <button v-if="activeGeneration && runningInAnotherChat" type="button" class="quiet" @click="emit('select-chat', activeGeneration.chat_id ?? '')">
               <LoaderCircle :size="14" class="spin" /> 查看正在生成的对话
             </button>

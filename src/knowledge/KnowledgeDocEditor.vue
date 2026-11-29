@@ -1,22 +1,24 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Check, CircleAlert, LoaderCircle, RefreshCw, Save } from 'lucide-vue-next';
-import { OStarterKit, YiiEditor } from '@yiitap/vue';
+import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { Check, CircleAlert, LoaderCircle, RefreshCw, Save, Sparkles } from 'lucide-vue-next';
+import { DefaultBubble, OStarterKit, YiiEditor } from '@yiitap/vue';
 import type { Editor } from '@yiitap/vue';
 import '@yiitap/vue/dist/vue.css';
 import { clearSourceMark, findSourceText, markSourceText, sourceAnchors } from './source-location';
-import { api, message, type KnowledgeNode, type KnowledgeNodeDetail } from '../api';
+import { api, message, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeDocumentSelection } from '../api';
 
 const props = defineProps<{
   projectId: string;
   node: KnowledgeNodeDetail;
   highlightText?: string;
   sourceExcerpt?: string;
+  agentBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
   saved: [node: KnowledgeNode];
   reindex: [node: KnowledgeNode];
+  'ask-selection': [selection: KnowledgeDocumentSelection];
 }>();
 
 const title = ref(props.node.name);
@@ -27,6 +29,8 @@ const lastSavedAt = ref(props.node.updated);
 const sourceMiss = ref(false);
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let editorInstance: Editor | null = null;
+let saveInFlight: Promise<void> | undefined;
+let editRevision = 0;
 
 function parseInitialJson(raw: string | null): Record<string, unknown> {
   if (!raw) return { type: 'doc', content: [{ type: 'paragraph' }] };
@@ -41,6 +45,36 @@ function parseInitialJson(raw: string | null): Record<string, unknown> {
 
 const initialContent = parseInitialJson(props.node.content_json);
 
+function askSelectedText() {
+  if (!editorInstance || props.agentBusy) return;
+  const { doc, selection: { from, to, empty } } = editorInstance.state;
+  const text = doc.textBetween(from, to, '\n\n');
+  if (empty || !text.trim()) return;
+  if (text.length > 12000) {
+    saveError.value = '一次最多引用 12000 字，请缩小选区。';
+    return;
+  }
+  const blocks: number[] = [];
+  doc.forEach((node, offset, index) => {
+    if (from < offset + node.nodeSize && to > offset) blocks.push(index);
+  });
+  if (!blocks.length) return;
+  emit('ask-selection', { text, from, to, startBlock: blocks[0], endBlock: blocks.at(-1)! });
+}
+
+const SelectionAiButton = markRaw(defineComponent({
+  name: 'KnowledgeSelectionAiButton',
+  props: ['editor'],
+  setup: () => () => h('button', {
+    type: 'button', class: 'kb-selection-ai', title: '探索 AI', 'aria-label': '探索 AI',
+    disabled: props.agentBusy,
+    onMousedown: (event: MouseEvent) => event.preventDefault(),
+    onClick: askSelectedText
+  }, [h(Sparkles, { size: 17 })])
+}));
+// Yiitap 运行时支持自定义菜单组件，但其 bubbleMenu 声明仍为 string[]。
+const selectionBubbleMenu = DefaultBubble.map(item => item === 'ai' ? SelectionAiButton : item) as unknown as string[];
+
 const editorOptions = computed(() => ({
   content: initialContent,
   locale: 'zh-Hans',
@@ -48,6 +82,7 @@ const editorOptions = computed(() => ({
   showMainMenu: true,
   showBubbleMenu: true,
   showFloatingMenu: false,
+  bubbleMenu: selectionBubbleMenu,
   sideMenu: {
     show: true,
     add: 'menu' as const,
@@ -74,6 +109,7 @@ function extractMarkdown(editor: Editor): string {
 }
 
 function scheduleSave() {
+  editRevision++;
   dirty.value = true;
   saveError.value = '';
   if (saveTimer) clearTimeout(saveTimer);
@@ -97,6 +133,7 @@ async function locateEditorHit() {
 
 function onEditorCreate(editor: Editor) {
   editorInstance = editor;
+  editor.setEditable(!props.agentBusy, false);
   void locateEditorHit();
 }
 
@@ -110,12 +147,22 @@ function onTitleInput() {
 }
 
 async function persistNow() {
+  if (saveInFlight) {
+    await saveInFlight;
+    if (!dirty.value || saveError.value) return;
+  }
+  saveInFlight = saveDocument();
+  try { await saveInFlight; } finally { saveInFlight = undefined; }
+}
+
+async function saveDocument() {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = undefined;
   }
   const cleanTitle = title.value.trim() || '未命名文档';
   saving.value = true;
+  const revision = editRevision;
   saveError.value = '';
   try {
     const updated = await api<KnowledgeNode>(
@@ -127,7 +174,7 @@ async function persistNow() {
         contentMd: editorInstance ? extractMarkdown(editorInstance) : props.node.content_md ?? ''
       }
     );
-    dirty.value = false;
+    if (editRevision === revision) dirty.value = false;
     lastSavedAt.value = updated.updated;
     emit('saved', updated);
   } catch (cause) {
@@ -140,12 +187,32 @@ async function persistNow() {
 function onKeydown(event: KeyboardEvent) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
-    void persistNow();
+    if (!props.agentBusy) void persistNow();
   }
 }
 
 watch(() => props.node.name, (next) => {
   if (!dirty.value && next !== title.value) title.value = next;
+});
+
+watch(() => props.agentBusy, (busy) => editorInstance?.setEditable(!busy, false));
+watch(() => props.node.content_json, (raw) => {
+  if (!editorInstance || dirty.value || saving.value || !raw) return;
+  const content = parseInitialJson(raw);
+  if (JSON.stringify(editorInstance.getJSON()) !== JSON.stringify(content)) {
+    editorInstance.commands.setContent(content, { emitUpdate: false });
+  }
+});
+
+defineExpose({
+  async flush(selection?: KnowledgeDocumentSelection) {
+    if (selection && (!editorInstance || selection.to > editorInstance.state.doc.content.size
+      || editorInstance.state.doc.textBetween(selection.from, selection.to, '\n\n') !== selection.text)) {
+      throw new Error('引用的文字位置已变化，请重新选择后再发送。');
+    }
+    if (dirty.value || saving.value || saveInFlight || saveError.value) await persistNow();
+    if (saveError.value || dirty.value) throw new Error(saveError.value || '请先完成文档保存。');
+  }
 });
 
 onMounted(() => {
@@ -196,7 +263,7 @@ const statusText = computed(() => {
         >
           <RefreshCw :size="14" /> 重新索引
         </button>
-        <button type="button" class="primary" :disabled="saving" @click="persistNow">
+        <button type="button" class="primary" :disabled="saving || agentBusy" @click="persistNow">
           <Save :size="14" /> 保存
         </button>
       </div>
@@ -216,6 +283,7 @@ const statusText = computed(() => {
         maxlength="180"
         placeholder="请输入文档标题…"
         aria-label="文档标题"
+        :disabled="agentBusy"
         @input="onTitleInput"
       >
       <div class="kb-yiitap-wrap">

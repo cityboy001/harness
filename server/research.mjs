@@ -127,7 +127,7 @@ function reportDelivery(text) {
   return null;
 }
 
-export async function runResearchTurn({ prompt, previous, recent = [], attachments = [], completion, search, read, fetchCodePage, signal, maxTokens, onProgress, onActivity }) {
+export async function runResearchTurn({ prompt, previous, recent = [], attachments = [], completion, search, read, fetchCodePage, signal, maxTokens, onProgress, onActivity, onReasoning, onToolEvent }) {
   const activity = (detail, decision) => {
     onProgress?.(detail);
     return onActivity?.(detail, decision);
@@ -184,7 +184,7 @@ export async function runResearchTurn({ prompt, previous, recent = [], attachmen
     { role: 'user', content: userContent }
   ];
   return runReAct({
-    messages, definitions, handlers, completion, signal, maxTokens,
+    messages, definitions, handlers, completion, signal, maxTokens, onReasoning, onToolEvent,
     maxToolTurns: 14 + (attachmentCtx?.toolDefinition ? attachmentToolLimit : 0),
     progress: () => web.calls + scripts.size + (attachmentCtx?.calls ?? 0), finishInstructions,
     finalize(text) {

@@ -5,9 +5,10 @@ import {
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
-import { ApiError, api, message, type ChatAttachment, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User } from './api';
+import { ApiError, api, message, type ChatAttachment, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection } from './api';
 import PreviewFrame from './PreviewFrame.vue';
-import AgentProgress from './AgentProgress.vue';
+import AgentRunDetails from './AgentRunDetails.vue';
+import ChatSwitcher from './ChatSwitcher.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
 import WordPane from './WordPane.vue';
@@ -177,17 +178,10 @@ let workspaceReconnect: ReturnType<typeof setTimeout> | undefined;
 let streamRetries = 0;
 let workspaceRequest: symbol | undefined;
 let streamRevision = 0;
-let elapsedObservedAt = 0;
-const elapsedNow = ref(0);
 let viewToken = 0;
 let renderToken = 0;
 
 const running = computed(() => Boolean(activeGeneration.value));
-watch(running, (active, _previous, onCleanup) => {
-  if (!active) return;
-  const timer = setInterval(() => { elapsedNow.value = performance.now(); }, 1000);
-  onCleanup(() => clearInterval(timer));
-});
 const runningInAnotherChat = computed(() => activeGeneration.value !== null && (activeGeneration.value.chat_id ?? '') !== selectedChat.value);
 const customModels = computed(() => models.value.filter((model) => model.source === 'custom'));
 const research = computed(() => current.value?.kind === 'research');
@@ -224,10 +218,6 @@ const demoModel = computed(() => models.value.find((model) => model.source === '
 
 function formatDate(value: number) {
   return new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(value);
-}
-function agentElapsed(item: Conversation) {
-  if (item.agent_elapsed_ms == null) return undefined;
-  return item.agent_elapsed_ms + (item.state === 'running' ? Math.max(0, elapsedNow.value - elapsedObservedAt) : 0);
 }
 function stateLabel(item: Project) {
   if (item.draftRevision) return '候选预览';
@@ -628,10 +618,6 @@ function workspaceData(id: string, chat: string) {
   return api<ProjectWorkspace>('projects/' + id + (chat ? '?chat=' + encodeURIComponent(chat) : ''));
 }
 function updateWorkspace(result: ProjectWorkspace) {
-  if (result.messages !== history.value) {
-    elapsedObservedAt = performance.now();
-    elapsedNow.value = elapsedObservedAt;
-  }
   current.value = result.project;
   researchSearchAvailable.value = result.researchSearchAvailable;
   chats.value = result.chats;
@@ -670,12 +656,12 @@ async function openProject(id: string, updateUrl = true, chat = '', report = '')
     setUrl(undefined, true);
   }
 }
-async function selectChat(chat: string, updateUrl = true) {
+async function selectChat(chat: string, updateUrl = true, force = false) {
   const id = current.value?.id;
-  if (!id || selectedChat.value === chat) return;
+  if (!id || (!force && selectedChat.value === chat)) return;
   closeWorkspaceStream();
   const token = viewToken;
-  chatDrafts.set(selectedChat.value, prompt.value);
+  if (!force) chatDrafts.set(selectedChat.value, prompt.value);
   selectedChat.value = chat;
   reportId.value = '';
   prompt.value = chatDrafts.get(chat) ?? '';
@@ -708,6 +694,13 @@ async function createChat() {
   } finally {
     if (token === viewToken) creatingChat.value = false;
   }
+}
+async function onChatChanged(change: ChatChange) {
+  if (current.value?.id !== change.projectId) return;
+  if (change.kind === 'rename') { await refreshWorkspace(); return; }
+  chatDrafts.delete(change.chatId);
+  if (selectedChat.value === change.chatId) await selectChat('', true, true);
+  else await refreshWorkspace();
 }
 async function back() {
   resetWorkspace();
@@ -784,6 +777,16 @@ async function refreshWorkspace() {
 }
 
 function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string, partial: boolean) {
+  if (chat && !result.chats.some(item => item.id === chat)) {
+    chatDrafts.delete(chat);
+    void selectChat('', true, true);
+    return;
+  }
+  if (result.clearedChat === chat) {
+    chatDrafts.delete(chat); prompt.value = ''; attachments.value = []; attachmentToken++;
+    reportId.value = ''; setUrl(id, true, chat);
+    void loadAttachments(true);
+  }
   const changed = result.project.revision !== current.value?.revision;
   const changedDraft = result.project.draftRevision !== current.value?.draftRevision;
   const differentStatus = result.project.preview !== current.value?.preview;
@@ -806,6 +809,9 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     ? history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
     : '';
   updateWorkspace(result);
+  if (reportId.value && !history.value.some(item => item.id === reportId.value)) {
+    reportId.value = ''; setUrl(id, true, chat);
+  }
   if (research.value && !reportId.value) {
     showLinkedReport('');
     if (reportId.value) setUrl(id, true, chat, reportId.value);
@@ -879,7 +885,7 @@ function sendOnEnter(event: KeyboardEvent) {
   if (!event.repeat && activeModel.value?.available && !hasPendingAttachments.value) void generate();
 }
 
-async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null) {
+async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null, documentId?: string, selection?: KnowledgeDocumentSelection) {
   if (!current.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !value.trim()) return;
   const token = viewToken;
   const chatId = selectedChat.value;
@@ -892,7 +898,8 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
       modelId,
       chatId: chatId || null,
       resumeMessageId,
-      ...(folderId ? { folderId } : {})
+      ...(folderId ? { folderId } : {}),
+      ...(documentId ? { documentId, ...(selection ? { selection } : {}) } : {})
     });
     if (token !== viewToken) return;
     if (!retryModel) {
@@ -1052,7 +1059,7 @@ onUnmounted(() => {
           </div>
         </details>
       </div>
-      <div v-else class="brand"><span class="brand-icon"><Blocks :size="20" /></span> 建站工作台</div>
+      <a v-else class="brand brand-home" href="./" aria-label="建站工作台首页"><span class="brand-icon"><Blocks :size="20" /></span> 建站工作台</a>
       <div v-if="user" class="top-actions">
         <span v-if="current" class="private"><LockKeyhole :size="14" /> 工作区仅自己可见</span>
         <details class="menu user-menu">
@@ -1149,7 +1156,8 @@ onUnmounted(() => {
       @update:selected-model="selectedModel = $event"
       @select-chat="selectChat($event)"
       @create-chat="createChat"
-      @send-question="(q, fid, rm) => generate(q, rm, undefined, fid)"
+      @chat-changed="onChatChanged"
+      @send-question="(q, fid, rm, docId, selection) => generate(q, rm, undefined, fid, docId, selection)"
       @stop-generation="stopGeneration"
       @show-models="showModels"
     />
@@ -1159,11 +1167,9 @@ onUnmounted(() => {
       <aside id="conversation-pane" ref="conversationPane" class="conversation">
         <header class="pane-head chat-head">
           <strong>{{ knowledge ? '知识库问答' : research ? '调研对话' : ppt ? 'PPT 对话' : word ? 'Word 对话' : '建站对话' }}</strong>
-          <select :value="selectedChat" aria-label="切换对话" @change="selectChat(($event.target as HTMLSelectElement).value)">
-            <option value="">默认对话</option>
-            <option v-for="chat in chats" :key="chat.id" :value="chat.id">{{ chat.title }}</option>
-          </select>
-          <button class="quiet" type="button" :disabled="creatingChat" @click="createChat"><Plus :size="16" /> 新建对话</button>
+          <ChatSwitcher :project-id="current.id" :project-kind="current.kind" :chats="chats" :selected-chat="selectedChat"
+            :creating-chat="creatingChat" :blocked="loadingChat || sending || hasPendingAttachments" :active-generation="activeGeneration"
+            @select-chat="selectChat($event)" @create-chat="createChat" @changed="onChatChanged" />
         </header>
         <div ref="thread" class="thread" aria-live="polite">
           <p v-if="loadingChat" class="meta">正在加载对话…</p>
@@ -1207,8 +1213,8 @@ onUnmounted(() => {
                   <p class="danger-text" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ item.response }}</span></p>
                   <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
                 </div>
-                <AgentProgress v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length"
-                  :events="item.agent_events ?? []" :state="item.state" :elapsed-ms="agentElapsed(item)" />
+                <AgentRunDetails v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length"
+                  :project-id="current.id" :item="item" />
                 <p v-if="item.state === 'running'" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
                 <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>

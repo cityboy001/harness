@@ -66,6 +66,16 @@ export function openStore(root, encryptionKey) {
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       body TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS agent_run_context (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+      context TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_tool_calls (
+      id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      tool_name TEXT NOT NULL, arguments TEXT NOT NULL, result TEXT, error TEXT,
+      state TEXT NOT NULL, started_at INTEGER NOT NULL, elapsed_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS agent_tool_call_list ON agent_tool_calls(message_id, started_at);
     CREATE TABLE IF NOT EXISTS generation_runs (
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
@@ -181,9 +191,11 @@ export function openStore(root, encryptionKey) {
   db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '上传被中断，请重新上传。' WHERE state = 'uploading'");
   db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '向量索引被重启中断，请重新索引。' WHERE state = 'indexing'");
   db.exec("UPDATE chat_attachments SET state = 'failed', error = '上传被中断，请重新上传。' WHERE state = 'uploading'");
-  db.prepare(`UPDATE messages SET state = 'failed', agent_progress = NULL, response = CASE WHEN EXISTS (
+  db.prepare("UPDATE agent_tool_calls SET state = 'interrupted', error = '平台重启中断了工具调用', elapsed_ms = max(0, ? - started_at) WHERE state = 'running'").run(Date.now());
+  db.prepare(`UPDATE messages SET state = 'failed', agent_progress = NULL,
+    agent_elapsed_ms = coalesce(agent_elapsed_ms, max(0, ? - coalesce(agent_started_at, created))), response = CASE WHEN EXISTS (
     SELECT 1 FROM generation_runs WHERE message_id = messages.id AND draft_files IS NOT NULL
-  ) THEN ? ELSE ? END WHERE state = 'running'`).run('平台重启中断了生成，可继续修改候选。', '平台重启中断了生成，请重试。');
+  ) THEN ? ELSE ? END WHERE state = 'running'`).run(Date.now(), '平台重启中断了生成，可继续修改候选。', '平台重启中断了生成，请重试。');
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const run = (sql, ...params) => db.prepare(sql).run(...params);

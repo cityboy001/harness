@@ -151,8 +151,14 @@ test('research saves a private, editable report per turn and exports the saved H
         assert.equal(turn.result_type, 'report');
         assert.equal(turn.response, null);
         assert.deepEqual(turn.agent_events.map(({ detail, decision }) => [detail, decision]), [
-          ['正在搜索公开网页', '查找官方资料'], ['正在阅读 example.org', undefined]
+          ['联网搜索 · search_web', JSON.stringify({ query: '查找官方资料' })],
+          ['正在搜索公开网页', '查找官方资料'],
+          ['读取网页 · read_web_page', JSON.stringify({ url: sourceUrl })],
+          ['正在阅读 example.org', undefined]
         ]);
+        const trace = (await request('GET', project + '/messages/' + id + '/trace', undefined, owner)).json();
+        assert.deepEqual(trace.tools.map(call => call.name), ['search_web', 'read_web_page']);
+        assert.ok(trace.tools.every(call => call.state === 'complete' && call.elapsedMs >= 0));
         return project + '/reports/' + id;
       }
       await delay(20);
@@ -196,7 +202,7 @@ test('ReAct can calculate from a public API and cite it without a search configu
     if (snapshot.messages[0].state !== 'running') {
       assert.equal(snapshot.messages[0].state, 'complete', snapshot.messages[0].response);
       assert.deepEqual(snapshot.messages[0].agent_events.map(({ detail }) => detail), [
-        '正在执行调研代码…', '正在访问 example.org'
+        'run_code', '正在执行调研代码…', '正在访问 example.org'
       ]);
       const report = (await request('GET', project + '/reports/' + id, undefined, owner)).json();
       assert.match(report.html, /合计 42/);

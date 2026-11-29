@@ -130,6 +130,7 @@ const checkpoints = computed(() => props.events.filter(
           </template>
         </li>
       </ol>
+      <slot />
     </div>
   </details>
 </template>

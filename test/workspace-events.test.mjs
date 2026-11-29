@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import { createApp } from '../server/app.mjs';
 
 test('workspace events send changed messages, isolate chats and recover from missed updates', { timeout: 12000 }, async (t) => {
@@ -109,4 +110,23 @@ test('workspace events send changed messages, isolate chats and recover from mis
     stopped = (await reconnected.next()).data.messages[0];
   } while (stopped?.state === 'running');
   assert.equal(stopped.state, 'stopped');
+  assert.equal((await request('PATCH', project + '/chats/' + chat, { title: '重命名对话' }, owner)).statusCode, 200);
+  let renamed;
+  do { renamed = await reconnected.next(); } while (renamed.type !== 'snapshot');
+  assert.equal(renamed.data.chats.find(item => item.id === chat).title, '重命名对话');
+  let deleted;
+  for (let i = 0; i < 50; i++) {
+    deleted = await request('DELETE', project + '/chats/' + chat, undefined, owner);
+    if (deleted.statusCode !== 409) break;
+    await wait(10);
+  }
+  assert.equal(deleted.statusCode, 200, deleted.body);
+  let removed;
+  do { removed = await reconnected.next(); } while (removed.type !== 'snapshot' || removed.data.clearedChat !== chat);
+  assert.deepEqual(removed.data.messages, []);
+  assert.equal(removed.data.chats.some(item => item.id === chat), false);
+  assert.equal((await request('DELETE', project + '/chats/default', undefined, owner)).statusCode, 200);
+  let cleared;
+  do { cleared = await main.next(); } while (cleared.type !== 'snapshot' || cleared.data.clearedChat !== '');
+  assert.deepEqual(cleared.data.messages, []);
 });

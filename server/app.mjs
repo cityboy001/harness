@@ -26,6 +26,7 @@ import { makeKnowledgeParser } from './knowledge.mjs';
 import { makeKnowledgeImageLoader } from './knowledge-image.mjs';
 import { makeEmbeddingClient, makeRerankClient, openKnowledgeVectorStore } from './knowledge-vector.mjs';
 import { runKnowledgeAgent } from './knowledge-agent.mjs';
+import { createAgentTrace } from './agent-trace.mjs';
 import { registerKnowledgeRoutes } from './knowledge-routes.mjs';
 import { makeDocumentParser } from './document-parser.mjs';
 import { registerAttachmentRoutes } from './attachments.mjs';
@@ -412,7 +413,7 @@ export async function createApp(config) {
     reply.raw.writeHead(200, reply.getHeaders());
     workspaceEvents.subscribe(item.id, reply.raw, {
       authorized: () => store.session(session)?.id === item.user_id,
-      snapshot: () => readWorkspace(item, chat),
+      snapshot: () => readWorkspace(project(item.id, item.user_id), chat),
       update: (messages) => readWorkspace(project(item.id, item.user_id), chat,
         [...messages].filter(([, messageChat]) => messageChat === chat).map(([messageId]) => messageId))
     });
@@ -424,6 +425,43 @@ export async function createApp(config) {
     workspaceEvents.notify(item.id);
     return reply.code(201).send(chat);
   });
+  route('PATCH', '/projects/:id/chats/:chatId', async (request) => {
+    const item = ownedProject(request);
+    const chat = projectChat(item.id, request.params.chatId);
+    const title = field(request.body?.title, '对话名称', 80);
+    store.run('UPDATE project_chats SET title = ? WHERE id = ? AND project_id = ?', title, chat, item.id);
+    workspaceEvents.invalidate(item.id);
+    return { id: chat, title };
+  });
+  route('DELETE', '/projects/:id/chats/:chatId', async (request) => {
+    const item = ownedProject(request);
+    const chat = request.params.chatId === 'default' ? null : projectChat(item.id, request.params.chatId);
+    let ids;
+    store.transaction(() => {
+      const rows = store.all('SELECT id, state FROM messages WHERE project_id = ? AND chat_id IS ?', item.id, chat);
+      if (rows.some(row => row.state === 'running' || tasks.has(row.id))) {
+        throw new PublicError(409, '请先停止该对话的生成任务，并等待处理结束后再删除。');
+      }
+      if (store.get("SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state IN ('uploading', 'parsing') LIMIT 1", item.id, chat)) {
+        throw new PublicError(409, '该对话的附件正在上传或解析，请完成后再删除。');
+      }
+      ids = new Set(rows.map(row => 'draft:' + row.id));
+      if (chat) store.run('DELETE FROM project_chats WHERE id = ? AND project_id = ?', chat, item.id);
+      else {
+        store.run('DELETE FROM chat_attachments WHERE project_id = ? AND chat_id IS NULL', item.id);
+        store.run('DELETE FROM messages WHERE project_id = ? AND chat_id IS NULL', item.id);
+        store.run('DELETE FROM project_memory WHERE project_id = ?', item.id);
+      }
+      store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
+    });
+    const draft = draftPreviews.get(item.id);
+    if (draft && ids.has(draft.key)) {
+      if (draftPreviews.get(item.id) === draft) draftPreviews.delete(item.id);
+      await preview.delete(draft.key, () => [{ id: draft.id }]).catch(error => app.log.warn({ name: error.name }, 'Could not close deleted chat preview'));
+    }
+    workspaceEvents.invalidate(item.id, chat ?? '');
+    return { ok: true, chatId: chat };
+  });
   route('GET', '/projects/:id/messages/:messageId/reasoning', async (request) => {
     const item = ownedProject(request);
     const row = store.get(`SELECT message_reasoning.body AS reasoning, messages.state FROM messages
@@ -431,6 +469,21 @@ export async function createApp(config) {
       WHERE messages.id = ? AND messages.project_id = ?`, request.params.messageId, item.id);
     if (!row) throw new PublicError(404, '找不到该条对话。');
     return row;
+  });
+  route('GET', '/projects/:id/messages/:messageId/trace', async (request) => {
+    const item = ownedProject(request);
+    const entry = store.get(`SELECT m.id, m.prompt, m.model_id, m.model_name, m.state, m.response, m.created,
+      m.agent_elapsed_ms, m.agent_events, r.body AS reasoning, c.context FROM messages m
+      LEFT JOIN message_reasoning r ON r.message_id = m.id
+      LEFT JOIN agent_run_context c ON c.message_id = m.id WHERE m.id = ? AND m.project_id = ?`, request.params.messageId, item.id);
+    if (!entry) throw new PublicError(404, '找不到该条对话。');
+    const { context, reasoning, agent_events, ...message } = entry;
+    const tools = store.all('SELECT * FROM agent_tool_calls WHERE message_id = ? ORDER BY started_at, rowid', entry.id)
+      .map(({ id, tool_name, arguments: args, result, error, state, started_at, elapsed_ms }) => ({
+        id, name: tool_name, arguments: args, result, error, state, startedAt: started_at, elapsedMs: elapsed_ms
+      }));
+    return { message, context: context ? JSON.parse(context) : null, reasoning: reasoning ?? '',
+      events: agent_events ? JSON.parse(agent_events) : [], tools };
   });
   route('PATCH', '/projects/:id', async (request) => {
     const item = ownedProject(request);
@@ -609,6 +662,21 @@ export async function createApp(config) {
     const knowledgeFolderId = knowledge && typeof request.body?.folderId === 'string' && request.body.folderId.trim()
       ? field(request.body.folderId, '搜索目录', 64)
       : null;
+    const knowledgeDocumentId = knowledge && request.body?.documentId != null
+      ? field(request.body.documentId, '编辑文档', 64) : null;
+    if (knowledgeDocumentId && !store.get("SELECT id FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'doc'", knowledgeDocumentId, item.id)) {
+      throw new PublicError(404, '找不到可编辑的当前文档。');
+    }
+    let knowledgeSelection = null;
+    if (knowledge && request.body?.selection != null) {
+      const value = request.body.selection;
+      if (!knowledgeDocumentId || !value || typeof value.text !== 'string' || !value.text.trim() || value.text.length > 12000
+        || !['from', 'to', 'startBlock', 'endBlock'].every(key => Number.isSafeInteger(value[key]) && value[key] >= 0)
+        || value.to <= value.from || value.endBlock < value.startBlock) {
+        throw new PublicError(400, '选区引用无效，请重新选择文字。');
+      }
+      knowledgeSelection = { text: value.text, from: value.from, to: value.to, startBlock: value.startBlock, endBlock: value.endBlock };
+    }
     if (!knowledge && !resume && store.get(
       "SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND state IN ('uploading', 'parsing') LIMIT 1",
       item.id, chat
@@ -616,7 +684,8 @@ export async function createApp(config) {
       throw new PublicError(409, '当前对话有文件正在解析中，请等待解析完成后再发送。');
     }
     const model = modelConfig(modelId, item.user_id);
-    const web = config.searchWeb === undefined && isDeepSeek(model) ? deepSeekWebTools(model.key) : undefined;
+    const webKey = isDeepSeek(model) ? model.key : config.deepseekKey;
+    const web = config.searchWeb === undefined && webKey ? deepSeekWebTools(webKey) : undefined;
     const search = config.searchWeb ?? web?.search;
     const read = config.readResearchPage ?? web?.read;
     const messageId = resumeId ?? id();
@@ -680,6 +749,13 @@ export async function createApp(config) {
         };
       }
       const onActivity = (detail, decision) => recordEvent({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
+      const trace = createAgentTrace({ store, messageId, notify, onActivity, onProgress: setProgress, context: {
+        projectId: item.id, projectKind: item.kind, chatId: chat, modelId, prompt,
+        documentId: knowledgeDocumentId, folderId: knowledgeFolderId, selection: knowledgeSelection,
+        webSearchAvailable: Boolean(search)
+      } });
+      const onReasoning = trace.onReasoning;
+      const onToolEvent = trace.onToolEvent;
       const draftController = new AbortController();
       const draftSignal = AbortSignal.any([signal, draftController.signal]);
       let draft;
@@ -698,22 +774,10 @@ export async function createApp(config) {
           draft = undefined;
         }
       }
-      const reasoningLimit = 16000;
-      let reasoning = resume ? store.get('SELECT body FROM message_reasoning WHERE message_id = ?', messageId)?.body ?? '' : '';
-      let savedReasoning = reasoning;
-      let lastReasoningWrite = 0;
-      let reasoningTruncated = reasoning.length >= reasoningLimit;
-      const flushReasoning = () => {
-        const value = reasoningTruncated ? reasoning + '\n\n[其余思考内容已省略]' : reasoning;
-        if (value === savedReasoning) return;
-        store.run(`INSERT INTO message_reasoning (message_id, body) SELECT id, ? FROM messages WHERE id = ?
-          ON CONFLICT(message_id) DO UPDATE SET body = excluded.body`, value, messageId);
-        savedReasoning = value;
-        lastReasoningWrite = Date.now();
-        notify();
-      };
+      const flushReasoning = trace.flush;
       try {
         if (knowledge) {
+          setProgress('正在理解你的请求…');
           const recent = store.all(`SELECT substr(prompt, 1, 700) AS request, substr(response, 1, 900) AS answer FROM messages
             WHERE project_id = ? AND chat_id IS ? AND state = 'complete' ORDER BY created DESC, rowid DESC LIMIT 3`, item.id, chat).reverse();
           const answer = await runKnowledgeAgent({
@@ -724,12 +788,17 @@ export async function createApp(config) {
             loadImage: loadKnowledgeImage,
             projectId: item.id,
             folderId: knowledgeFolderId,
+            documentId: knowledgeDocumentId,
+            selection: knowledgeSelection,
+            newId: id,
             prompt,
             recent,
             signal,
             complete: completeText(model),
-            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options),
-            onProgress: setProgress
+            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options,
+              (attempt, reason) => { setProgress(`正在第 ${attempt} 次重试模型请求…`); onActivity('重试模型请求', reason); }),
+            search, read, onReasoning, onToolEvent, onActivity,
+            onProgress: (stage) => { setProgress(stage); recordEvent({ kind: 'progress', detail: stage }); }
           });
           signal.throwIfAborted();
           store.transaction(() => {
@@ -749,7 +818,7 @@ export async function createApp(config) {
           setProgress('正在理解请求…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runResearchTurn({
             prompt, previous: previous?.html.slice(0, 24000), recent, attachments, search, read,
-            fetchCodePage: config.fetchResearchCodePage, signal, onProgress: setProgress, onActivity,
+            fetchCodePage: config.fetchResearchCodePage, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -769,20 +838,9 @@ export async function createApp(config) {
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
-          const onReasoning = (chunk) => {
-            if (signal.aborted || !chunk || reasoningTruncated) return;
-            const remain = reasoningLimit - reasoning.length;
-            if (chunk.length > remain) {
-              reasoning += chunk.slice(0, remain);
-              reasoningTruncated = true;
-            } else {
-              reasoning += chunk;
-            }
-            if (reasoningTruncated || Date.now() - lastReasoningWrite >= 400) flushReasoning();
-          };
           setProgress('正在规划 PPT 结构与视觉主题…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runPptTurn({
-            prompt, previousDeck, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning,
+            prompt, previousDeck, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -803,20 +861,9 @@ export async function createApp(config) {
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
-          const onReasoning = (chunk) => {
-            if (signal.aborted || !chunk || reasoningTruncated) return;
-            const remain = reasoningLimit - reasoning.length;
-            if (chunk.length > remain) {
-              reasoning += chunk.slice(0, remain);
-              reasoningTruncated = true;
-            } else {
-              reasoning += chunk;
-            }
-            if (reasoningTruncated || Date.now() - lastReasoningWrite >= 400) flushReasoning();
-          };
           setProgress('正在规划 Word 文档结构与样式…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runWordTurn({
-            prompt, previousDoc, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning,
+            prompt, previousDoc, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
           });
@@ -896,13 +943,7 @@ export async function createApp(config) {
             onActivity({ detail, decision }) {
               return onActivity(detail, decision);
             },
-            onReasoning(chunk) {
-              if (signal.aborted || reasoningTruncated) return;
-              reasoning += chunk;
-              reasoningTruncated = reasoning.length > reasoningLimit;
-              if (reasoningTruncated) reasoning = reasoning.slice(0, reasoningLimit);
-              if (Date.now() - lastReasoningWrite >= 800) flushReasoning();
-            }
+            onReasoning, onToolEvent
           });
         signal.throwIfAborted();
         flushReasoning();
@@ -935,6 +976,7 @@ export async function createApp(config) {
         }), signal, !previewClosed);
       } catch (error) {
         flushReasoning();
+        trace.fail(error);
         if (signal.aborted) {
           store.run("UPDATE messages SET state = ?, agent_progress = NULL, response = ?, agent_elapsed_ms = ? WHERE id = ?",
             closing ? 'failed' : 'stopped', closing
@@ -959,6 +1001,7 @@ export async function createApp(config) {
         store.run("UPDATE messages SET state = 'failed', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
           response, elapsed(), messageId);
       } finally {
+        trace.finish();
         notify();
         await discardDraft();
       }

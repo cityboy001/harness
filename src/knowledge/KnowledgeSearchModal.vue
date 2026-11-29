@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import KnowledgeImageThumbnail from './KnowledgeImageThumbnail.vue';
 import {
   Clock, FileCode, FilePenLine, FileSpreadsheet, FileText, Folder,
   Image as ImageIcon, Layers, LoaderCircle, Presentation, Search, Sparkles, X
@@ -492,7 +493,11 @@ onUnmounted(() => {
                 @mouseenter="activeIndex = idx"
                 @click="selectItem(item)"
               >
-                <div class="kb-sm-item-icon" :class="'cat-' + item.category">
+                <KnowledgeImageThumbnail
+                  v-if="item.category === 'image'"
+                  :project-id="projectId" :node-id="item.nodeId" :name="item.name"
+                />
+                <div v-else class="kb-sm-item-icon" :class="'cat-' + item.category">
                   <component :is="itemIcon(item)" :size="18" />
                 </div>
 
@@ -519,7 +524,7 @@ onUnmounted(() => {
                         <template v-else>{{ seg.text }}</template>
                       </template>
                     </template>
-                    <span v-else class="kb-sm-no-snippet">暂无正文内容预览</span>
+                    <span v-else-if="item.category !== 'image'" class="kb-sm-no-snippet">暂无正文内容预览</span>
                   </p>
 
                   <div class="kb-sm-item-meta">

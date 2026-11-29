@@ -47,6 +47,7 @@ export function makeWorkspaceEvents(log) {
     }
     const client = {
       update: (messages) => deliver('update', () => update(messages)),
+      refresh: (clearedChat) => deliver('snapshot', () => ({ ...snapshot(), ...(clearedChat !== undefined ? { clearedChat } : {}) })),
       keepAlive() {
         try {
           if (checkSession()) send(': keepalive\n\n');
@@ -69,6 +70,10 @@ export function makeWorkspaceEvents(log) {
 
   return {
     subscribe,
+    invalidate(projectId, clearedChat) {
+      const group = projects.get(projectId);
+      if (group) for (const client of group.clients) client.refresh(clearedChat);
+    },
     notify(projectId, messageId, chat) {
       const group = projects.get(projectId);
       if (!group) return;
