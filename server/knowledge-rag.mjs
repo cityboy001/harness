@@ -225,42 +225,43 @@ function extractTerms(value) {
 /**
  * 混合召回：同时执行 LanceDB 向量语义检索与 SQLite 切片精确字面匹配，合并去重后输出候选切片。
  */
-export async function hybridRecall({ store, vectorStore, embedder, projectId, folderId = null, query, signal }) {
-  const scopedNodes = resolveScopedNodes(store, projectId, folderId);
+export async function hybridRecall({ store, vectorStore, embedder, projectId, folderId = null, query, queryImage, signal }) {
+  const nodes = resolveScopedNodes(store, projectId, folderId);
+  const scopedNodes = queryImage ? nodes.filter(node => imageExtensions.has(node.ext)) : nodes;
   if (!scopedNodes.length) {
     return { scopedNodes, candidates: [] };
   }
   const nodeMap = new Map(scopedNodes.map((node) => [node.id, node]));
   const nodeIds = scopedNodes.map((node) => node.id);
 
+  const placeholders = nodeIds.map(() => '?').join(', ');
+  const chunkById = new Map(store.all(
+    `SELECT id, node_id, chunk_index, heading, content FROM knowledge_chunks
+     WHERE project_id = ? AND node_id IN (${placeholders})${queryImage ? " AND content = ''" : ''}`,
+    projectId, ...nodeIds
+  ).map(row => [row.id, row]));
+  if (queryImage && !chunkById.size) return { scopedNodes, candidates: [] };
+
   // 1. 向量语义召回（LanceDB）
   let vectorHits = [];
   if (embedder.enabled !== false) {
-    const [queryVector] = await embedder.embed([query], { signal });
-    vectorHits = await vectorStore.searchVectors({ projectId, nodeIds, queryVector, limit: 30 });
+    const [queryVector] = await embedder.embed([queryImage ? { image: queryImage } : query], { signal });
+    const chunkIds = queryImage ? [...chunkById.keys()] : undefined;
+    vectorHits = await vectorStore.searchVectors({ projectId, nodeIds, chunkIds, queryVector, limit: 30 });
   }
 
   // 2. 精确字面 + 关键词召回（保障人名、编号、PDF/图片 OCR 精准命中）
   const qLower = query.trim().toLowerCase();
   const terms = extractTerms(query);
-  const placeholders = nodeIds.map(() => '?').join(', ');
-  const allChunks = store.all(
-    `SELECT id, node_id, chunk_index, heading, content
-     FROM knowledge_chunks
-     WHERE project_id = ? AND node_id IN (${placeholders})`,
-    projectId, ...nodeIds
-  );
-  const chunkById = new Map(allChunks.map((row) => [row.id, row]));
-
   const lexicalScored = [];
-  for (const row of allChunks) {
+  for (const row of chunkById.values()) {
     const node = nodeMap.get(row.node_id);
     if (!node) continue;
     const bodyLower = row.content.toLowerCase();
     const titleLower = node.name.toLowerCase();
     const headingLower = row.heading.toLowerCase();
     let score = 0;
-    if (qLower.length >= 2 && bodyLower.includes(qLower)) score += 12;
+    if (qLower && (qLower.length >= 2 || imageExtensions.has(node.ext)) && bodyLower.includes(qLower)) score += 12;
     if (qLower.length >= 2 && titleLower.includes(qLower)) score += 8;
     if (qLower.length >= 2 && headingLower.includes(qLower)) score += 6;
     for (const term of terms) {
@@ -278,7 +279,7 @@ export async function hybridRecall({ store, vectorStore, embedder, projectId, fo
   vectorHits.forEach((hit, idx) => {
     const chunk = chunkById.get(hit.chunkId);
     const node = chunk ? nodeMap.get(chunk.node_id) : null;
-    if (!chunk || !node) return;
+    if (!chunk || !node || (queryImage && !isVisualKnowledgeChunk(node.ext, chunk.content))) return;
     merged.set(chunk.id, {
       chunkId: chunk.id,
       nodeId: node.id,
@@ -447,10 +448,10 @@ async function rankKnowledgeCandidates({ query, candidates, reranker, loadImage,
 }
 
 export async function searchKnowledgeFiles({
-  store, vectorStore, embedder, projectId, folderId = null, query, reranker, loadImage, complete, signal
+  store, vectorStore, embedder, projectId, folderId = null, query, queryImage, reranker, loadImage, complete, signal
 }) {
   const { scopedNodes, candidates } = await hybridRecall({
-    store, vectorStore, embedder, projectId, folderId, query, signal
+    store, vectorStore, embedder, projectId, folderId, query, queryImage, signal
   });
   if (!candidates.length) {
     return {
@@ -461,9 +462,30 @@ export async function searchKnowledgeFiles({
     };
   }
 
-  const filtered = await rankKnowledgeCandidates({ query, candidates, reranker, loadImage: loadImage && ((id) => loadImage(projectId, id)), complete, signal });
+  const filtered = queryImage
+    ? candidates.slice(0, 15).map(candidate => ({
+      ...candidate, visual: true, relevanceScore: Math.round(candidate.vectorScore * 100), reason: '相似图片', highlight: ''
+    }))
+    : await rankKnowledgeCandidates({ query, candidates, reranker, loadImage: loadImage && ((id) => loadImage(projectId, id)), complete, signal });
+
+  if (query) {
+    const literal = query.toLowerCase();
+    const covered = new Set(filtered.filter(hit => hit.content.toLowerCase().includes(literal)).map(hit => hit.nodeId));
+    for (const candidate of candidates) {
+      if (!imageExtensions.has(candidate.ext) || covered.has(candidate.nodeId)
+        || !candidate.content.toLowerCase().includes(literal)) continue;
+      const { snippet, highlight } = buildQuickSnippet(candidate.content, query, []);
+      filtered.push({ ...candidate, snippet, highlight, reason: '匹配图片中的文字', relevanceScore: 100 });
+      covered.add(candidate.nodeId);
+    }
+  }
 
   // 按文件节点聚合命中切片，方便前端展示文件卡片并展开多处命中片段
+  const visualIds = [...new Set(filtered.filter(hit => hit.visual).map(hit => hit.nodeId))];
+  const imageTextById = new Map(visualIds.length ? store.all(
+    `SELECT id, content_md FROM knowledge_nodes WHERE project_id = ? AND id IN (${visualIds.map(() => '?').join(', ')})`,
+    projectId, ...visualIds
+  ).map(row => [row.id, row.content_md]) : []);
   const grouped = new Map();
   for (const hit of filtered) {
     let group = grouped.get(hit.nodeId);
@@ -480,13 +502,16 @@ export async function searchKnowledgeFiles({
       grouped.set(hit.nodeId, group);
     }
     group.score = Math.max(group.score, hit.relevanceScore);
+    const imageText = hit.visual && imageTextById.get(hit.nodeId);
+    const excerpt = imageText ? buildQuickSnippet(imageText, query, extractTerms(query)).snippet
+      : hit.snippet ?? hit.content.slice(0, 360);
     group.matches.push({
       chunkId: hit.chunkId,
       heading: hit.heading,
       score: hit.relevanceScore,
       reason: hit.reason,
       highlight: hit.highlight,
-      excerpt: hit.snippet ?? hit.content.slice(0, 360)
+      excerpt
     });
   }
 

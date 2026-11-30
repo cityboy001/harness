@@ -81,14 +81,19 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
     }
   };
 
-  function exclusive(projectId, work) {
-    const next = (locks.get(projectId) ?? Promise.resolve()).then(work);
+  function exclusive(key, work) {
+    const next = (locks.get(key) ?? Promise.resolve()).then(work);
     const tail = next.catch(() => {});
-    locks.set(projectId, tail);
+    locks.set(key, tail);
     tail.then(() => {
-      if (locks.get(projectId) === tail) locks.delete(projectId);
+      if (locks.get(key) === tail) locks.delete(key);
     });
     return next;
+  }
+
+  function exclusiveStart(project, work) {
+    // Take the owner lock first so switching can wait for another project's guest to stop.
+    return exclusive('owner:' + project.user_id, () => exclusive(project.id, work));
   }
 
   function clear(projectId) {
@@ -98,11 +103,14 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
     return guest?.stop();
   }
 
-  function capacity(project) {
+  function capacity(project, replaceOther = false) {
     if (running.get(project.id)?.guest.dead) clear(project.id);
     const busy = [...running, ...reserved].filter(([id, item]) => id !== project.id && !item.guest?.dead);
-    if (busy.some(([, item]) => item.owner === project.user_id)) throw new PublicError(409, '此账号已有运行中的预览，请先停止它。');
-    if (new Set(busy.map(([id]) => id)).size >= max) throw new PublicError(503, '当前预览已达到并发上限，请稍后启动。');
+    if (!replaceOther && busy.some(([, item]) => item.owner === project.user_id)) {
+      throw new PublicError(409, '此账号已有运行中的预览，请先停止它。');
+    }
+    const occupied = busy.filter(([, item]) => !replaceOther || item.owner !== project.user_id);
+    if (new Set(occupied.map(([id]) => id)).size >= max) throw new PublicError(503, '当前预览已达到并发上限，请稍后启动。');
   }
 
   async function openGuest(project, id, files, setup, signal) {
@@ -156,7 +164,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
       return run && !run.guest.dead ? 'running' : 'stopped';
     },
     async activate(project, id, files, commit, signal, startPreview = true) {
-      return exclusive(project.id, async () => {
+      return exclusiveStart(project, async () => {
         let startAutomatically = startPreview;
         try {
           capacity(project);
@@ -186,16 +194,24 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
         }
       });
     },
-    async start(project, reopen, signal) {
-      return exclusive(project.id, async () => {
+    async start(project, reopen, signal, { replaceOther = false } = {}) {
+      return exclusiveStart(project, async () => {
+        signal?.throwIfAborted();
         const { current, revision, initialize } = reopen();
         project = current;
         if (running.get(project.id)?.id === project.active_revision && !running.get(project.id).guest.dead) return;
-        capacity(project);
+        capacity(project, replaceOther);
         reserved.set(project.id, { owner: project.user_id });
         onStatusChange?.(project.id);
         let guest;
         try {
+          if (replaceOther) {
+            for (const [id, run] of running) {
+              if (id !== project.id && run.owner === project.user_id) {
+                await exclusive(id, () => clear(id));
+              }
+            }
+          }
           guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id, JSON.parse(revision.files), Boolean(initialize), signal);
           if (initialize) initialize();
           install(project, revision.id, guest);

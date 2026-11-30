@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ChevronLeft, ChevronRight, Download, FileDown, LoaderCircle, Maximize2, Pencil, Play, Presentation, X } from 'lucide-vue-next';
-import { api, message, type PptDeck, type PptDeckRecord, type PptTheme, type PptTransition } from './api';
+import TextSelectionAction from './TextSelectionAction.vue';
+import { api, message, type ArtifactSelection, type PptDeck, type PptDeckRecord, type PptTheme, type PptTransition } from './api';
 
 const SLIDE_W = 1280;
 const SLIDE_H = 720;
 const THUMB_SCALE = 160 / SLIDE_W;
 
 const props = defineProps<{ projectId: string; deckId: string }>();
+const emit = defineEmits<{ reference: [selection: ArtifactSelection] }>();
 const path = computed(() => props.deckId ? 'projects/' + props.projectId + '/ppt/' + props.deckId : '');
 
 const record = ref<PptDeckRecord | null>(null);
@@ -24,6 +26,7 @@ const stageRef = ref<HTMLElement | null>(null);
 const presentStageRef = ref<HTMLElement | null>(null);
 const presentSlideRef = ref<HTMLElement | null>(null);
 const editorSlideRef = ref<HTMLElement | null>(null);
+const previewSlide = ref<HTMLElement>();
 const stageScale = ref(0.5);
 const presentScale = ref(1);
 const animRunKey = ref(0);
@@ -154,6 +157,13 @@ function mountEditorHtml() {
     if (!editorSlideRef.value || !slide) return;
     editorSlideRef.value.innerHTML = slide.html;
   });
+}
+
+function reference(text: string) {
+  const slide = currentSlide.value;
+  if (!slide || !record.value) return;
+  emit('reference', { kind: 'ppt', artifactId: props.deckId, version: record.value.version,
+    text, start: slide.index, end: slide.index, label: 'PPT 第 ' + (activeIndex.value + 1) + ' 页' });
 }
 
 function selectSlide(index: number) {
@@ -380,7 +390,7 @@ onBeforeUnmount(() => {
               @keydown.ctrl.s.prevent="save"
               @keydown.meta.s.prevent="save"
             ></section>
-            <section v-else
+            <section v-else ref="previewSlide"
               :key="currentSlide.index + '-' + animRunKey"
               class="ppt-slide ppt-animate-active"
               :class="[currentSlide.tone === 'dark' ? 'ppt-slide--dark' : 'ppt-slide--light', 'ppt-template-' + deck.templateId, slideTransitionClass]"
@@ -437,6 +447,7 @@ onBeforeUnmount(() => {
         <button type="button" @click="exitPresentation"><X :size="18" /> 退出放映</button>
       </div>
     </div>
+    <TextSelectionAction :root="previewSlide" :disabled="editing || presenting" @reference="reference" />
   </section>
 </template>
 

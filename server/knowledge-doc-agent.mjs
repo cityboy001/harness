@@ -1,53 +1,16 @@
 import { PublicError } from './models.mjs';
 import { indexKnowledgeNode } from './knowledge.mjs';
-
-const nodeTypes = new Set(['paragraph', 'heading', 'text', 'hardBreak', 'bulletList', 'orderedList',
-  'listItem', 'blockquote', 'codeBlock', 'horizontalRule', 'table', 'tableRow', 'tableCell', 'tableHeader']);
-const markTypes = new Set(['bold', 'italic', 'strike', 'underline', 'code', 'link', 'textStyle', 'highlight', 'subscript', 'superscript']);
-
-function validateBlocks(blocks) {
-  let count = 0;
-  function visit(node, depth) {
-    if (++count > 20000 || depth > 24 || !node || typeof node !== 'object' || !nodeTypes.has(node.type)) {
-      throw new PublicError(400, '文档节点无效，请使用段落、标题、列表或表格等标准节点。');
-    }
-    if (node.type === 'text' && (typeof node.text !== 'string' || !node.text)) throw new PublicError(400, '文字节点不能为空。');
-    if (node.content !== undefined) {
-      if (!Array.isArray(node.content)) throw new PublicError(400, '节点 content 必须是数组。');
-      node.content.forEach(child => visit(child, depth + 1));
-    }
-    const children = node.content ?? [];
-    const childTypes = children.map(child => child.type);
-    const invalid = ['paragraph', 'heading'].includes(node.type) ? childTypes.some(type => !['text', 'hardBreak'].includes(type))
-      : node.type === 'codeBlock' ? childTypes.some(type => type !== 'text')
-      : ['text', 'hardBreak', 'horizontalRule'].includes(node.type) ? children.length > 0
-      : ['bulletList', 'orderedList'].includes(node.type) ? !children.length || childTypes.some(type => type !== 'listItem')
-      : node.type === 'listItem' ? childTypes[0] !== 'paragraph' || childTypes.some(type => ['text', 'hardBreak', 'listItem', 'tableRow', 'tableCell', 'tableHeader'].includes(type))
-      : node.type === 'table' ? !children.length || childTypes.some(type => type !== 'tableRow')
-      : node.type === 'tableRow' ? !children.length || childTypes.some(type => !['tableCell', 'tableHeader'].includes(type))
-      : !children.length || childTypes.some(type => ['text', 'hardBreak', 'listItem', 'tableRow', 'tableCell', 'tableHeader'].includes(type));
-    if (invalid || (node.type === 'heading' && node.attrs?.level !== undefined && ![1, 2, 3, 4, 5, 6].includes(node.attrs.level))) throw new PublicError(400, '文档块的子节点或标题级别无效。');
-    if (node.marks !== undefined) {
-      if (!Array.isArray(node.marks) || node.marks.some(mark => !mark || !markTypes.has(mark.type)
-        || (mark.type === 'link' && !/^(https?:\/\/|mailto:|#|\/)/i.test(mark.attrs?.href ?? '')))) {
-        throw new PublicError(400, '文字格式或链接无效。');
-      }
-    }
-  }
-  blocks.forEach(block => {
-    if (['text', 'hardBreak', 'tableRow', 'tableCell', 'tableHeader', 'listItem'].includes(block?.type)) {
-      throw new PublicError(400, '顶层必须是段落、标题、列表、表格等块节点。');
-    }
-    visit(block, 0);
-  });
-}
+import { richTextBlockGuide, validateRichTextBlocks } from './knowledge-doc-format.mjs';
 
 function plainText(node) {
   if (node.type === 'text') return node.text ?? '';
   if (node.type === 'hardBreak') return '\n';
-  const separator = ['paragraph', 'heading'].includes(node.type) ? '' : node.type === 'tableRow' ? '\t' : '\n\n';
+  const separator = ['paragraph', 'heading', 'codeBlock'].includes(node.type) ? '' : node.type === 'tableRow' ? '\t' : '\n\n';
   const text = (node.content ?? []).map(plainText).join(separator);
-  return node.type === 'heading' ? '#'.repeat(Math.min(6, Math.max(1, node.attrs?.level ?? 1))) + ' ' + text : text;
+  if (node.type === 'heading') return '#'.repeat(Math.min(6, Math.max(1, node.attrs?.level ?? 1))) + ' ' + text;
+  if (node.type === 'blockquote') return text.split('\n').map(line => '> ' + line).join('\n');
+  if (node.type === 'codeBlock') return ['```' + (node.attrs?.language ?? ''), text, '```'].join('\n');
+  return text;
 }
 
 export function createKnowledgeDocumentTools({ store, projectId, documentId, selection, vectorStore, embedder, newId, signal, onProgress }) {
@@ -74,10 +37,10 @@ export function createKnowledgeDocumentTools({ store, projectId, documentId, sel
       parameters: { type: 'object', properties: { start: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, additionalProperties: false }
     } },
     { type: 'function', function: {
-      name: 'edit_document', description: '在当前文档草稿中插入、替换或删除顶层块，保留其他块。blocks 使用 Tiptap JSON，例如 [{"type":"paragraph","content":[{"type":"text","text":"新内容"}]}]。支持标题、列表、表格及文字格式。按最新 revision 编辑；成功后会返回新版本。最终答复成功后统一保存。',
+      name: 'edit_document', description: '在当前文档草稿中插入、替换或删除顶层富文本块。按最新 revision 编辑，保留其他块。最终答复成功后统一保存。',
       parameters: { type: 'object', properties: {
         revision: { type: 'integer' }, start: { type: 'integer', minimum: 0 }, delete_count: { type: 'integer', minimum: 0 },
-        blocks: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        blocks: { type: 'array', description: richTextBlockGuide, items: { type: 'object', additionalProperties: true } },
         title: { type: 'string', description: '需要重命名文档时填写，否则省略。' }
       }, required: ['revision', 'start', 'delete_count', 'blocks'], additionalProperties: false }
     } }
@@ -97,7 +60,8 @@ export function createKnowledgeDocumentTools({ store, projectId, documentId, sel
       if (!read || expected !== revision) throw new PublicError(409, '请先读取文档并使用最新的草稿 revision。');
       if (!Number.isInteger(start) || !Number.isInteger(remove) || start < 0 || remove < 0 || start + remove > draft.content.length || !Array.isArray(blocks)) throw new PublicError(400, '修改范围无效。');
       if (nextTitle !== undefined && (typeof nextTitle !== 'string' || !nextTitle.trim() || nextTitle.trim().length > 180 || /[/\\\u0000-\u001f\u007f]/u.test(nextTitle))) throw new PublicError(400, '文档标题无效。');
-      validateBlocks(blocks);
+      await validateRichTextBlocks(blocks);
+      signal.throwIfAborted();
       const content = [...draft.content.slice(0, start), ...blocks, ...draft.content.slice(start + remove)];
       const next = { ...draft, content: content.length ? content : [{ type: 'paragraph' }] };
       if (Buffer.byteLength(JSON.stringify(next)) > 2 * 1024 * 1024) throw new PublicError(413, '文档内容超过大小限制。');

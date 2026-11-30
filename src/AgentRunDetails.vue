@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import AgentProgress from './AgentProgress.vue';
+import AgentQuestionCard from './AgentQuestionCard.vue';
 import { api, message, type AgentTrace, type Conversation } from './api';
 
 const props = defineProps<{ projectId: string; item: Conversation }>();
@@ -81,7 +82,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); });
         </details>
         <input v-if="trace.tools.length" v-model="toolFilter" type="search" aria-label="筛选工具记录" placeholder="筛选工具名称、参数或结果…">
         <details v-for="call in filteredTools" :key="call.id" class="agent-tool-record">
-          <summary><span>{{ call.order }}. {{ call.name }} · {{ states[call.state] }}</span><span class="agent-tally">{{ call.elapsedMs == null ? '计时中' : (call.elapsedMs / 1000).toFixed(2) + ' 秒' }}</span></summary>
+          <summary><span>{{ call.order }}. {{ call.name }}<template v-if="call.agent"> · 子 Agent：{{ call.agent }}</template> · {{ states[call.state] }}</span><span class="agent-tally">{{ call.elapsedMs == null ? '计时中' : (call.elapsedMs / 1000).toFixed(2) + ' 秒' }}</span></summary>
           <p class="meta">{{ new Date(call.startedAt).toLocaleString('zh-CN') }}</p>
           <strong>输入参数</strong><pre>{{ pretty(call.arguments) }}</pre>
           <template v-if="call.error"><strong class="danger-text">错误</strong><pre>{{ call.error }}</pre></template>
@@ -93,6 +94,8 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); });
       </template>
     </div>
   </AgentProgress>
+  <AgentQuestionCard v-if="item.agent_question" :key="item.agent_question.id"
+    :project-id="projectId" :message-id="item.id" :question="item.agent_question" />
 </template>
 
 <style scoped>

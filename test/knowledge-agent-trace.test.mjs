@@ -64,7 +64,7 @@ test('editor Agent can chat, browse files, search RAG/web and persist complete r
     const response = await request('POST', base + '/generate', { prompt, modelId: 'platform', documentId: editedId, folderId: folder.id });
     assert.equal(response.statusCode, 202, response.body);
     for (let i = 0; i < 1000; i++) {
-      const message = (await request('GET', base)).json().messages.at(-1);
+      const message = (await request('GET', base + '?chat=' + editedId)).json().messages.at(-1);
       if (message.state !== 'running') {
         const trace = (await request('GET', base + '/messages/' + message.id + '/trace')).json();
         assert.equal(message.state, 'complete', message.response + '\n' + JSON.stringify(trace.context?.failure));

@@ -1,12 +1,13 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { Console } from 'node:console';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { text } from 'node:stream/consumers';
+import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
 import { createPreviewDocument, previewSandbox, previewStorageUpdate } from '../src/preview-document.js';
 import { Guest } from './preview.mjs';
 import { previewInput } from './preview-requests.mjs';
-import { compareLayout, maxAcceptanceActions, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
+import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, maxScreenshotsPerCall, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
 
 const fixtureUrl = 'https://builder-preview.test/';
 const actionTimeout = 2200;
@@ -142,14 +143,15 @@ async function measureLayout(frame, step) {
       leftAlignment: Math.abs(subject.left - anchor.left), rightAlignment: Math.abs(subject.right - anchor.right),
       topAlignment: Math.abs(subject.top - anchor.top), bottomAlignment: Math.abs(subject.bottom - anchor.bottom),
       centerXAlignment: Math.abs((subject.left + subject.right - anchor.left - anchor.right) / 2),
-      centerYAlignment: Math.abs((subject.top + subject.bottom - anchor.top - anchor.bottom) / 2)
+      centerYAlignment: Math.abs((subject.top + subject.bottom - anchor.top - anchor.bottom) / 2),
+      widthDifference: subject.width - anchor.width
     };
     return { value: values[metric], width: innerWidth, height: innerHeight, scrollX, scrollY,
       target: subject, scope: boundary, ...(referenceRect && { reference: anchor }) };
   }, step, { timeout: actionTimeout });
 }
 
-async function performAction(frame, step) {
+async function performAction(page, frame, step) {
   const target = step.selector ? frame.locator(step.selector) : frame.locator('body');
   const options = { timeout: actionTimeout };
   switch (step.action) {
@@ -174,9 +176,30 @@ async function performAction(frame, step) {
     case 'select':
       await target.selectOption({ value: step.value }, options);
       break;
-    case 'press':
-      await target.press(step.value, options);
+    case 'press': {
+      if (step.selector && step.selector !== 'body') {
+        await target.press(step.value, options);
+        break;
+      }
+      // An unfocused iframe otherwise sends page shortcuts to the parent document.
+      const body = await target.elementHandle(options);
+      let temporaryTabIndex = false;
+      try {
+        temporaryTabIndex = await body.evaluate((element) => {
+          const needsTabIndex = !element.hasAttribute('tabindex');
+          if (needsTabIndex) element.setAttribute('tabindex', '-1');
+          element.focus({ preventScroll: true });
+          return needsTabIndex;
+        });
+        await page.keyboard.press(step.value);
+      } finally {
+        if (temporaryTabIndex) await body.evaluate((element) => {
+          if (element.getAttribute('tabindex') === '-1') element.removeAttribute('tabindex');
+        }).catch(() => {}); // The shortcut may have navigated to another page.
+        await body.dispose().catch(() => {});
+      }
       break;
+    }
     case 'scroll':
       await target.evaluate((element, useContainer) => {
         const viewport = useContainer ? element : element.ownerDocument.scrollingElement;
@@ -197,6 +220,39 @@ async function performAction(frame, step) {
       } while (scrolls < 24 && Date.now() < deadline);
       if (await target.first().isVisible()) return {};
       throw new Error(`滚动了 ${scrolls} 次，目标 ${step.selector} 仍未显示。`);
+    }
+    case 'screenshot': {
+      await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', ...options });
+      await page.waitForFunction(() => window.builderPending === 0, undefined, { timeout: 2300 }).catch(() => {});
+      const viewport = page.viewportSize();
+      let clip;
+      if (step.selector) {
+        const getClip = async () => {
+          const box = await target.boundingBox(options);
+          if (!box) throw new Error('截图目标没有可见边界。');
+          const x = Math.max(0, Math.floor(box.x));
+          const y = Math.max(0, Math.floor(box.y));
+          const width = Math.min(viewport.width, Math.ceil(box.x + box.width)) - x;
+          const height = Math.min(viewport.height, Math.ceil(box.y + box.height)) - y;
+          return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+        };
+        clip = await getClip();
+        if (!clip) {
+          await target.scrollIntoViewIfNeeded(options);
+          clip = await getClip();
+        }
+        if (!clip) throw new Error('自动滚动后，截图目标仍在视口外。');
+      }
+      const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip });
+      if (image.length > maxScreenshotBytes) throw new Error('截图超过 1 MB 上限，请缩小视口或截取具体元素。');
+      return {
+        screenshot: {
+          data: image.toString('base64'), mimeType: 'image/jpeg',
+          width: (clip ?? viewport).width,
+          height: (clip ?? viewport).height,
+          ...(step.selector ? { selector: step.selector } : {})
+        }
+      };
     }
     case 'assert_text': {
       const descendant = target.getByText(step.value, { exact: step.exact ?? false }).filter({ visible: true }).first();
@@ -259,29 +315,25 @@ async function actionError(frame, step, error) {
   return message;
 }
 
-export async function browserTest({ files, actions, page: initialPage, viewport }, { executablePath } = {}) {
-  actions = previewActions(actions, maxAcceptanceActions);
-  if (!actions) return { status: 'failed', error: '浏览器步骤不符合协议。', steps: [] };
+async function withBrowserPreview({ files, page: initialPage, viewport }, { executablePath }, run) {
   const launch = normalizeBrowserContext({ page: initialPage, viewport }, files);
-  if (launch.error) return { status: 'failed', error: launch.error, steps: [] };
-  actions = previewTestActions(actions);
+  if (launch.error) return { status: 'failed', error: launch.error };
   const directory = await mkdtemp(join(tmpdir(), 'builder-browser-'));
   const guest = new Guest(directory);
   let browser;
-  const steps = [];
   const errors = [];
   const api = [];
   try {
     try {
       await guest.send({ type: 'load', source: files['server.js'], setup: true }, 7000);
     } catch (error) {
-      return { status: 'failed', error: 'Cannot start candidate backend: ' + String(error.message).slice(0, 200), steps };
+      return { status: 'failed', error: 'Cannot start candidate backend: ' + String(error.message).slice(0, 200) };
     }
     try {
       browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
     } catch (error) {
       process.stderr.write(String(error.message).slice(0, 1000) + '\n');
-      return { status: 'unavailable', error: 'Isolated Chromium could not start.', steps };
+      return { status: 'unavailable', error: 'Isolated Chromium could not start.' };
     }
     const context = await browser.newContext({ viewport: launch.viewport });
     await context.route('**/*', (route) => route.request().url() === fixtureUrl
@@ -322,6 +374,23 @@ export async function browserTest({ files, actions, page: initialPage, viewport 
     await page.evaluate(mountFixture, { files: browserFiles, sandbox: previewSandbox, srcdoc: createPreviewDocument(), initialPage: launch.page });
     const frame = page.frameLocator('#preview');
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+    return await run({ page, frame, errors, api });
+  } catch (error) {
+    return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420) };
+  } finally {
+    await browser?.close().catch(() => {});
+    guest.stop();
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function browserTest(input, options = {}) {
+  const validated = previewActions(input.actions, maxAcceptanceActions);
+  if (!validated) return { status: 'failed', error: '浏览器步骤不符合协议。', steps: [] };
+  const actions = previewTestActions(validated);
+  const result = await withBrowserPreview(input, options, async ({ page, frame, errors, api }) => {
+    const steps = [];
+    const screenshots = [];
     for (const step of actions) {
       try {
         if (step.action === 'assert_layout') {
@@ -338,7 +407,12 @@ export async function browserTest({ files, actions, page: initialPage, viewport 
           if (verdict && verdict.status !== 'passed') break;
           continue;
         }
-        steps.push({ action: step.action, ok: true, ...await performAction(frame, step) });
+        const outcome = await performAction(page, frame, step);
+        if (outcome.screenshot) {
+          screenshots.push({ step: steps.length + 1, ...outcome.screenshot });
+          delete outcome.screenshot;
+        }
+        steps.push({ action: step.action, ok: true, ...outcome });
       } catch (error) {
         const ambiguous = String(error.message).includes('strict mode violation');
         const matches = ambiguous && step.selector ? await visibleControls(frame, step.selector).catch(() => []) : [];
@@ -358,22 +432,72 @@ export async function browserTest({ files, actions, page: initialPage, viewport 
       errors.push('A preview API request did not complete.');
     });
     const dom = await snapshot(frame.locator('body')).catch(() => '');
-    return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors, api };
+    return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors, api,
+      ...(screenshots.length ? { screenshots } : {}) };
+  });
+  return { steps: [], ...result };
+}
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const scriptConsole = new Console(process.stderr);
+
+async function runBrowserScript(source, page, frame) {
+  const screenshots = [];
+  let screenshotRequests = 0;
+  async function screenshot(selector) {
+    if (selector !== undefined && (typeof selector !== 'string' || !selector.trim())) throw new Error('截图选择器必须是非空字符串。');
+    if (screenshotRequests >= maxScreenshotsPerCall) throw new Error('本次截图已达到数量上限。');
+    screenshotRequests++;
+    const { screenshot: image } = await performAction(page, frame, { action: 'screenshot', selector });
+    screenshots.push(image);
+    return { width: image.width, height: image.height };
+  }
+  try {
+    const execute = new AsyncFunction('page', 'frame', 'screenshot', 'console', '"use strict";\n' + source);
+    const value = JSON.stringify(await execute(page, frame, screenshot, scriptConsole)) ?? 'null';
+    if (Buffer.byteLength(value) > 12000) throw new Error('脚本返回值超过 12 KB，请只返回排查所需的字段。');
+    return { status: 'passed', value: JSON.parse(value), screenshots };
   } catch (error) {
-    return { status: 'failed', steps, errors, api, error: String(error.message).split('\n')[0].slice(0, 420) };
-  } finally {
-    await browser?.close().catch(() => {});
-    guest.stop();
-    await rm(directory, { recursive: true, force: true }).catch(() => {});
+    return { status: 'failed', error: String(error?.message ?? error).slice(0, 1200), screenshots };
   }
 }
 
 if (import.meta.main) {
-  const guard = setTimeout(() => process.exit(2), 30000);
-  try {
-    const input = JSON.parse(await text(process.stdin));
-    process.stdout.write(JSON.stringify(await browserTest(input)) + '\n');
-  } finally {
-    clearTimeout(guard);
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const reader = lines[Symbol.asyncIterator]();
+  async function respond(result) {
+    await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(result) + '\n',
+      (error) => error ? reject(error) : resolve()));
   }
+  const startup = setTimeout(() => process.exit(2), 30000);
+  const first = await reader.next();
+  if (!first.done) {
+    const input = JSON.parse(first.value);
+    if (input.mode === 'playwright') {
+      clearTimeout(startup);
+      const lifetime = setTimeout(() => process.exit(2), 175000);
+      try {
+        const result = await withBrowserPreview(input, {
+          executablePath: process.env.BUILDER_TEST_CHROMIUM
+        }, async ({ page, frame }) => {
+          page.setDefaultTimeout(actionTimeout);
+          for await (const line of reader) {
+            const { source } = JSON.parse(line);
+            const deadline = setTimeout(() => process.exit(2), 10000);
+            try { await respond(await runBrowserScript(source, page, frame)); }
+            finally { clearTimeout(deadline); }
+          }
+        });
+        if (result) await respond(result);
+      } finally {
+        clearTimeout(lifetime);
+      }
+    } else {
+      try { await respond(await browserTest(input)); }
+      finally { clearTimeout(startup); }
+    }
+  } else {
+    clearTimeout(startup);
+  }
+  lines.close();
 }

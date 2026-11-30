@@ -5,10 +5,14 @@ import {
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
-import { ApiError, api, message, type ChatAttachment, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection } from './api';
+import { ApiError, api, imageOnlyPrompt, message, type ChatAttachment, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
 import PreviewFrame from './PreviewFrame.vue';
 import AgentRunDetails from './AgentRunDetails.vue';
+import AgentErrors from './AgentErrors.vue';
 import ChatSwitcher from './ChatSwitcher.vue';
+import QuoteReference from './QuoteReference.vue';
+import ChatAttachmentChips from './ChatAttachmentChips.vue';
+import SaveGeneratedFile from './knowledge/SaveGeneratedFile.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
 import WordPane from './WordPane.vue';
@@ -100,9 +104,21 @@ const projects = ref<Project[]>([]);
 const projectCategory = ref<ProjectKind | 'all'>('all');
 const current = ref<Project | null>(null);
 const reportId = ref('');
+const artifactReference = ref<ArtifactSelection>();
+const composerText = ref<HTMLTextAreaElement>();
+
+function addArtifactReference(reference: ArtifactSelection) {
+  artifactReference.value = reference;
+  void nextTick(() => composerText.value?.focus());
+}
+
 const researchSearchAvailable = ref(false);
 const chats = ref<ProjectChat[]>([]);
+const copyGeneratedMessage = ref('');
+const copyGeneratedNotice = ref('');
 const selectedChat = ref('');
+let knowledgeDocumentChat: string | null = null;
+let generalKnowledgeChat = '';
 const creatingChat = ref(false);
 const loadingChat = ref(false);
 const activeGeneration = ref<ProjectWorkspace['activeGeneration']>(null);
@@ -131,7 +147,7 @@ const newProjectKind = ref<ProjectKind>('website');
 const modalError = ref('');
 const modelFeedback = ref('');
 const target = ref<Project | null>(null);
-const modelDraft = ref({ id: '', name: '', baseUrl: '', model: '', key: '' });
+const modelDraft = ref({ id: '', name: '', baseUrl: '', model: '', key: '', imageInput: 'auto' as ImageInputMode });
 const thread = ref<HTMLElement | null>(null);
 const nameInput = ref<HTMLInputElement | null>(null);
 const shareInput = ref<HTMLInputElement | null>(null);
@@ -142,20 +158,15 @@ const attachmentUploading = ref(false);
 const attachmentError = ref('');
 const attachmentDragging = ref(false);
 const removingAttachment = ref('');
-const previewAttachment = ref<{ id: string; name: string; text: string; thumbnail?: string | null } | null>(null);
+const previewAttachment = ref<{ id: string; name: string; text: string | null; thumbnail?: string | null; image_mime?: string | null } | null>(null);
 let attachmentToken = 0;
 let attachmentVersion = 0;
 let attachmentRefreshing = false;
 let dragDepth = 0;
 const attachmentSizeLimit = 10 * 1024 * 1024;
 const localAttachmentAccept = '.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log';
-const mineruAttachmentAccept = '.xls,.xlsx,.doc,.docx,.ppt,.pptx,.pdf,.png,.jpg,.jpeg,.jp2,.webp,.gif,.bmp';
-const attachmentStatusLabel: Record<ChatAttachment['state'], string> = {
-  uploading: '上传中',
-  parsing: '解析中',
-  ready: '已就绪',
-  failed: '解析失败'
-};
+const mineruAttachmentAccept = '.xls,.xlsx,.doc,.docx,.ppt,.pptx,.pdf,.jp2,.bmp';
+
 const pasteMimeExt: Record<string, string> = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
@@ -168,6 +179,7 @@ const pasteMimeExt: Record<string, string> = {
   'application/pdf': '.pdf'
 };
 const shareToken = new URL(location.href).searchParams.get('share');
+const agentErrorsPage = ref(new URL(location.href).searchParams.get('view') === 'agent-errors');
 const sharedPath = 'shares/' + encodeURIComponent(shareToken ?? '');
 const sharedPage = ref<SharedRevision | null>(null);
 const sharedError = ref('');
@@ -188,10 +200,12 @@ const research = computed(() => current.value?.kind === 'research');
 const ppt = computed(() => current.value?.kind === 'ppt');
 const word = computed(() => current.value?.kind === 'word');
 const knowledge = computed(() => current.value?.kind === 'knowledge');
-const supportsAttachments = computed(() => Boolean(current.value && current.value.kind !== 'knowledge'));
-const attachmentAccept = computed(() => attachmentMineru.value ? localAttachmentAccept + ',' + mineruAttachmentAccept : localAttachmentAccept);
+const supportsAttachments = computed(() => Boolean(current.value &&
+  (current.value.kind !== 'knowledge' || (selectedChat.value && selectedChat.value === knowledgeDocumentChat))));
+const attachmentAccept = computed(() => [localAttachmentAccept, '.png,.jpg,.jpeg,.webp,.gif', ...(attachmentMineru.value ? [mineruAttachmentAccept] : [])].join(','));
 const pendingAttachmentCount = computed(() => attachments.value.filter((item) => item.state === 'uploading' || item.state === 'parsing').length);
 const hasPendingAttachments = computed(() => attachmentUploading.value || pendingAttachmentCount.value > 0);
+const hasReadyImage = computed(() => attachments.value.some(file => file.state === 'ready' && file.image_mime));
 watch(() => supportsAttachments.value && pendingAttachmentCount.value > 0, (pending, _, onCleanup) => {
   if (!pending) return;
   const timer = setInterval(() => { void loadAttachments(); }, 1500);
@@ -246,6 +260,8 @@ function workspaceUrl(id?: string, chat = '', report = '') {
 }
 function setUrl(id?: string, replace = false, chat = '', report = '') {
   const url = workspaceUrl(id, chat, report);
+  url.searchParams.delete('view');
+  agentErrorsPage.value = false;
   if (url.href !== location.href) window.history[replace ? 'replaceState' : 'pushState'](null, '', url);
 }
 function openReport(id: string) {
@@ -256,6 +272,7 @@ function openReport(id: string) {
 }
 function resetWorkspace() {
   closeWorkspaceStream();
+  artifactReference.value = undefined;
   viewToken++;
   renderToken++;
   attachmentToken++;
@@ -264,7 +281,11 @@ function resetWorkspace() {
   dragDepth = 0;
   current.value = null;
   reportId.value = '';
+  copyGeneratedMessage.value = '';
+  copyGeneratedNotice.value = '';
   selectedChat.value = '';
+  knowledgeDocumentChat = null;
+  generalKnowledgeChat = '';
   chats.value = [];
   activeGeneration.value = null;
   creatingChat.value = false;
@@ -289,11 +310,6 @@ function resetWorkspace() {
   stopping.value = false;
   tab.value = 'preview';
 }
-function formatFileSize(bytes: number) {
-  if (bytes < 1024) return bytes + ' B';
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-}
 function attachmentApiPath(projectId: string, chatId: string, name?: string) {
   const params = new URLSearchParams();
   if (chatId) params.set('chat', chatId);
@@ -303,7 +319,7 @@ function attachmentApiPath(projectId: string, chatId: string, name?: string) {
 }
 async function loadAttachments(force = false) {
   const project = current.value;
-  if (!project || project.kind === 'knowledge') return;
+  if (!project || !supportsAttachments.value) return;
   if (attachmentRefreshing && !force) return;
   attachmentRefreshing = true;
   const token = attachmentToken;
@@ -373,7 +389,7 @@ async function createImageThumbnail(file: File): Promise<string | null> {
 }
 async function uploadAttachmentFiles(fileList: File[]) {
   const project = current.value;
-  if (!project || project.kind === 'knowledge' || !fileList.length) return;
+  if (!project || !supportsAttachments.value || !fileList.length || attachmentUploading.value || loadingChat.value) return;
   const token = attachmentToken;
   const projectId = project.id;
   const chatId = selectedChat.value;
@@ -422,7 +438,7 @@ function onAttachmentInput(event: Event) {
 }
 function onComposerPaste(event: ClipboardEvent) {
   if (!supportsAttachments.value || !event.clipboardData) return;
-  const pasted: File[] = [];
+  let pasted: File[] = [];
   if (event.clipboardData.files.length) {
     pasted.push(...event.clipboardData.files);
   } else {
@@ -433,6 +449,7 @@ function onComposerPaste(event: ClipboardEvent) {
       }
     }
   }
+  if (knowledge.value) pasted = pasted.filter(file => file.type.startsWith('image/'));
   if (!pasted.length) return;
   event.preventDefault();
   void uploadAttachmentFiles(pasted);
@@ -467,7 +484,7 @@ async function openAttachmentPreview(file: ChatAttachment) {
   if (!project || file.state !== 'ready') return;
   attachmentError.value = '';
   try {
-    previewAttachment.value = await api<{ id: string; name: string; text: string; thumbnail?: string | null }>('projects/' + project.id + '/attachments/' + file.id);
+    previewAttachment.value = await api<{ id: string; name: string; text: string | null; thumbnail?: string | null; image_mime?: string | null }>('projects/' + project.id + '/attachments/' + file.id);
     modal.value = 'attachment';
   } catch (error) {
     attachmentError.value = message(error);
@@ -599,6 +616,8 @@ async function signOut() {
 async function restoreRoute() {
   if (!user.value) return;
   const route = new URL(location.href).searchParams;
+  agentErrorsPage.value = route.get('view') === 'agent-errors';
+  if (agentErrorsPage.value) return;
   const id = route.get('project');
   const chat = route.get('chat') ?? '';
   const report = route.get('report') ?? '';
@@ -661,6 +680,7 @@ async function selectChat(chat: string, updateUrl = true, force = false) {
   if (!id || (!force && selectedChat.value === chat)) return;
   closeWorkspaceStream();
   const token = viewToken;
+  if (selectedChat.value !== chat || force) artifactReference.value = undefined;
   if (!force) chatDrafts.set(selectedChat.value, prompt.value);
   selectedChat.value = chat;
   reportId.value = '';
@@ -677,6 +697,12 @@ async function selectChat(chat: string, updateUrl = true, force = false) {
   void loadAttachments(true);
   await refreshWorkspace();
   if (token === viewToken && selectedChat.value === chat && !workspaceStream) connectWorkspaceStream();
+}
+function selectDocumentChat(documentId: string | null) {
+  if (!knowledge.value || knowledgeDocumentChat === documentId) return;
+  if (!knowledgeDocumentChat) generalKnowledgeChat = selectedChat.value;
+  knowledgeDocumentChat = documentId;
+  void selectChat(documentId ?? generalKnowledgeChat, false);
 }
 async function createChat() {
   const id = current.value?.id;
@@ -699,8 +725,10 @@ async function onChatChanged(change: ChatChange) {
   if (current.value?.id !== change.projectId) return;
   if (change.kind === 'rename') { await refreshWorkspace(); return; }
   chatDrafts.delete(change.chatId);
-  if (selectedChat.value === change.chatId) await selectChat('', true, true);
-  else await refreshWorkspace();
+  if (selectedChat.value === change.chatId) {
+    const documentChat = knowledgeDocumentChat === change.chatId;
+    await selectChat(documentChat ? change.chatId : '', !documentChat, true);
+  } else await refreshWorkspace();
 }
 async function back() {
   resetWorkspace();
@@ -783,8 +811,9 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     return;
   }
   if (result.clearedChat === chat) {
-    chatDrafts.delete(chat); prompt.value = ''; attachments.value = []; attachmentToken++;
-    reportId.value = ''; setUrl(id, true, chat);
+    chatDrafts.delete(chat); prompt.value = ''; artifactReference.value = undefined; attachments.value = []; attachmentToken++;
+    reportId.value = '';
+    if (chat !== knowledgeDocumentChat) setUrl(id, true, chat);
     void loadAttachments(true);
   }
   const changed = result.project.revision !== current.value?.revision;
@@ -811,6 +840,10 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
   updateWorkspace(result);
   if (reportId.value && !history.value.some(item => item.id === reportId.value)) {
     reportId.value = ''; setUrl(id, true, chat);
+  }
+  if (research.value && latest?.result_type === 'report' && latest.artifact_selection?.artifactId === reportId.value) {
+    reportId.value = latest.id;
+    setUrl(id, true, chat, latest.id);
   }
   if (research.value && !reportId.value) {
     showLinkedReport('');
@@ -885,24 +918,29 @@ function sendOnEnter(event: KeyboardEvent) {
   if (!event.repeat && activeModel.value?.available && !hasPendingAttachments.value) void generate();
 }
 
-async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null, documentId?: string, selection?: KnowledgeDocumentSelection) {
-  if (!current.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !value.trim()) return;
+async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null, documentId?: string, selection?: KnowledgeDocumentSelection, retryReference?: ArtifactSelection) {
+  const requestText = value.trim() || (hasReadyImage.value ? imageOnlyPrompt : '');
+  if (!current.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !requestText) return;
   const token = viewToken;
   const chatId = selectedChat.value;
+  const reference = retryModel ? retryReference : artifactReference.value;
+  if (knowledge.value && (documentId ?? null) !== knowledgeDocumentChat) return;
   sending.value = true;
   workspaceError.value = '';
   const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
   try {
     await api('projects/' + current.value.id + '/generate', 'POST', {
-      prompt: value.trim(),
+      prompt: requestText,
       modelId,
       chatId: chatId || null,
       resumeMessageId,
       ...(folderId ? { folderId } : {}),
+      ...(reference ? { artifactSelection: reference } : {}),
       ...(documentId ? { documentId, ...(selection ? { selection } : {}) } : {})
     });
     if (token !== viewToken) return;
     if (!retryModel) {
+      if (artifactReference.value === reference) artifactReference.value = undefined;
       chatDrafts.delete(chatId);
       if (chatId === selectedChat.value) {
         prompt.value = '';
@@ -982,12 +1020,15 @@ function editModel(model?: Model) {
   modalError.value = '';
   modelFeedback.value = '';
   modelDraft.value = model
-    ? { id: model.id, name: model.name, baseUrl: model.baseUrl || '', model: model.model, key: '' }
-    : { id: '', name: '', baseUrl: '', model: '', key: '' };
+    ? { id: model.id, name: model.name, baseUrl: model.baseUrl || '', model: model.model, key: '', imageInput: model.imageInput ?? 'auto' }
+    : { id: '', name: '', baseUrl: '', model: '', key: '', imageInput: 'auto' };
 }
 function showModels() {
   editModel();
   modal.value = 'models';
+}
+function openAgentErrors() {
+  window.location.assign('?view=agent-errors');
 }
 async function modelAction(action: 'test' | 'save' | 'delete') {
   busy.value = true;
@@ -1055,7 +1096,7 @@ onUnmounted(() => {
           <summary class="icon" aria-label="项目操作"><Ellipsis :size="19" /></summary>
           <div class="menu-items">
             <button @click="projectModal('rename', current); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Pencil :size="15" /> 重命名</button>
-            <button class="danger-text" @click="projectModal('delete', current); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
+            <button v-if="!current.defaultKnowledge" class="danger-text" @click="projectModal('delete', current); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
           </div>
         </details>
       </div>
@@ -1067,6 +1108,7 @@ onUnmounted(() => {
           <div class="menu-items">
             <strong>{{ user.name }}</strong>
             <button @click="showModels(); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Settings2 :size="16" /> 模型设置</button>
+            <button type="button" @click="openAgentErrors"><CircleAlert :size="16" /> Agent 调用错误</button>
             <button @click="signOut"><LogOut :size="16" /> 退出登录</button>
           </div>
         </details>
@@ -1092,6 +1134,7 @@ onUnmounted(() => {
       </div>
     </main>
 
+    <AgentErrors v-else-if="agentErrorsPage" />
     <main v-else-if="!current" class="projects">
       <aside class="project-sidebar">
         <h2 id="project-categories">项目分类</h2>
@@ -1126,7 +1169,7 @@ onUnmounted(() => {
                   <summary class="icon" :aria-label="item.name + ' 项目操作'"><Ellipsis :size="19" /></summary>
                   <div class="menu-items">
                     <button @click="projectModal('rename', item); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Pencil :size="15" /> 重命名</button>
-                    <button class="danger-text" @click="projectModal('delete', item); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
+                    <button v-if="!item.defaultKnowledge" class="danger-text" @click="projectModal('delete', item); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
                   </div>
                 </details>
               </article>
@@ -1153,21 +1196,33 @@ onUnmounted(() => {
       :creating-chat="creatingChat"
       :active-generation="activeGeneration"
       :workspace-error="workspaceError || streamError"
+      :attachment-pending="hasPendingAttachments"
+      :has-ready-image="hasReadyImage"
       @update:selected-model="selectedModel = $event"
       @select-chat="selectChat($event)"
+      @document-chat="selectDocumentChat"
       @create-chat="createChat"
       @chat-changed="onChatChanged"
       @send-question="(q, fid, rm, docId, selection) => generate(q, rm, undefined, fid, docId, selection)"
       @stop-generation="stopGeneration"
       @show-models="showModels"
-    />
+      @paste-attachments="onComposerPaste"
+      @open-attachment="openAttachmentPreview"
+    >
+      <template #document-attachments>
+        <p v-if="attachmentError" class="error notice" role="alert">{{ attachmentError }}</p>
+        <ChatAttachmentChips :files="attachments" removable :removing="removingAttachment"
+          @open="openAttachmentPreview" @remove="removeAttachment" />
+      </template>
+    </KnowledgeWorkspace>
 
     <main v-else class="workspace" :class="{ 'resizing-workspace': draggingDivider }"
       :style="{ '--conversation-width': conversationWidth === undefined ? undefined : conversationWidth + 'px' }">
       <aside id="conversation-pane" ref="conversationPane" class="conversation">
         <header class="pane-head chat-head">
           <strong>{{ knowledge ? '知识库问答' : research ? '调研对话' : ppt ? 'PPT 对话' : word ? 'Word 对话' : '建站对话' }}</strong>
-          <ChatSwitcher :project-id="current.id" :project-kind="current.kind" :chats="chats" :selected-chat="selectedChat"
+          <ChatSwitcher :project-id="current.id" :chats="chats" :selected-chat="selectedChat"
+            :has-generated-files="history.some(item => item.result_type === 'report' || item.result_type === 'ppt' || item.result_type === 'word')"
             :creating-chat="creatingChat" :blocked="loadingChat || sending || hasPendingAttachments" :active-generation="activeGeneration"
             @select-chat="selectChat($event)" @create-chat="createChat" @changed="onChatChanged" />
         </header>
@@ -1191,7 +1246,11 @@ onUnmounted(() => {
                   </template>
                 </button>
               </div>
-              <div class="user-message">{{ item.prompt }}</div>
+              <div class="user-message">
+                <QuoteReference v-if="item.artifact_selection" class="message-reference"
+                  :label="item.artifact_selection.label" :text="item.artifact_selection.text" />
+                {{ item.prompt }}
+              </div>
             </div>
             <div class="ai-message">
               <span class="ai-icon"><Sparkles :size="15" /></span>
@@ -1209,15 +1268,17 @@ onUnmounted(() => {
                   :href="workspaceUrl(current.id, selectedChat, item.id).href"
                   :aria-current="reportId === item.id ? 'true' : undefined"
                   @click.left.exact.prevent="openReport(item.id)"><BookText :size="16" /> 查看 Word 文档</a>
+                <button v-if="item.result_type === 'report' || item.result_type === 'ppt' || item.result_type === 'word'"
+                  type="button" class="quiet" @click="copyGeneratedNotice = ''; copyGeneratedMessage = item.id"><BookOpen :size="15" /> 加入个人知识库</button>
                 <div v-if="item.state === 'failed'" class="generation-error">
                   <p class="danger-text" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ item.response }}</span></p>
-                  <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
+                  <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
                 </div>
                 <AgentRunDetails v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length"
                   :project-id="current.id" :item="item" />
-                <p v-if="item.state === 'running'" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
+                <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
-                <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
+                <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
               </div>
             </div>
           </div>
@@ -1243,27 +1304,12 @@ onUnmounted(() => {
             @dragleave="onComposerDragLeave" @drop="onComposerDrop">
             <input v-if="supportsAttachments" ref="attachmentPicker" type="file" :accept="attachmentAccept" multiple hidden @change="onAttachmentInput">
             <div v-if="supportsAttachments && attachmentDragging" class="composer-drop-hint">松开以上传文件到当前对话（单文件最大 10 MB）</div>
-            <div v-if="supportsAttachments && attachments.length" class="composer-attachments" aria-label="当前对话附件">
-              <div v-for="file in attachments" :key="file.id" class="attachment-chip" :class="'state-' + file.state"
-                :title="file.error ? file.name + '：' + file.error : file.name + '（' + formatFileSize(file.size) + '）'">
-                <button type="button" class="attachment-chip-main" :disabled="file.state !== 'ready'"
-                  :aria-label="file.state === 'ready' ? '查看 ' + file.name + ' 解析正文' : file.name"
-                  @click="openAttachmentPreview(file)">
-                  <img v-if="file.thumbnail" :src="file.thumbnail" :alt="file.name" class="attachment-chip-thumb">
-                  <LoaderCircle v-else-if="file.state === 'uploading' || file.state === 'parsing'" class="spin" :size="14" />
-                  <CircleAlert v-else-if="file.state === 'failed'" :size="14" />
-                  <FileText v-else :size="14" />
-                  <span class="attachment-chip-name">{{ file.name }}</span>
-                  <LoaderCircle v-if="file.thumbnail && (file.state === 'uploading' || file.state === 'parsing')" class="spin" :size="13" />
-                  <span v-if="file.state !== 'ready'" class="attachment-chip-state">{{ attachmentStatusLabel[file.state] }}</span>
-                </button>
-                <button type="button" class="attachment-chip-remove" :aria-label="'移除 ' + file.name"
-                  :disabled="removingAttachment === file.id" @click="removeAttachment(file)">
-                  <X :size="13" />
-                </button>
-              </div>
-            </div>
-            <textarea v-model="prompt" @keydown.enter="sendOnEnter" @paste="onComposerPaste"
+            <ChatAttachmentChips v-if="supportsAttachments" :files="attachments" removable :removing="removingAttachment"
+              @open="openAttachmentPreview" @remove="removeAttachment" />
+            <QuoteReference v-if="artifactReference" class="artifact-selection-reference"
+              :label="artifactReference.label" :text="artifactReference.text" removable
+              @remove="artifactReference = undefined" />
+            <textarea ref="composerText" v-model="prompt" @keydown.enter="sendOnEnter" @paste="onComposerPaste"
               :aria-label="knowledge ? '知识库问题' : research ? '调研主题' : ppt ? 'PPT 需求' : word ? 'Word 文档需求' : '建站需求'"
               :placeholder="knowledge ? '根据上传的资料提问…' : research ? '提问、继续讨论，或粘贴/上传文件生成调研报告…' : ppt ? '描述 PPT 主题、页数、风格，或粘贴/上传参考文件…' : word ? '描述 Word 文档主题、章节、受众，或粘贴/上传参考文件…' : current.revision ? '提问、粘贴/上传文件，或描述你想修改的地方…' : '提问、粘贴/上传参考文件，或描述你想生成的网站…'" rows="3" maxlength="6000"></textarea>
             <div class="composer-actions">
@@ -1274,7 +1320,7 @@ onUnmounted(() => {
                 <button class="icon" aria-label="打开模型设置" type="button" @click="showModels"><Settings2 :size="17" /></button>
                 <button v-if="supportsAttachments" class="quiet attach-trigger" type="button"
                   :disabled="attachmentUploading || loadingChat"
-                  :title="attachmentMineru ? '上传或直接粘贴文件（Excel/Word/PPT/PDF/图片/文本，单文件最大 10 MB）' : '上传或粘贴文本文件（配置 MINERU_API_KEY 后支持 Office/PDF/图片）'"
+                  :title="attachmentMineru ? '上传或直接粘贴文件（Excel/Word/PPT/PDF/图片/文本，单文件最大 10 MB）' : '上传或粘贴图片和文本文件（单文件最大 10 MB）'"
                   @click="attachmentPicker?.click()">
                   <LoaderCircle v-if="attachmentUploading" class="spin" :size="15" />
                   <Paperclip v-else :size="15" />
@@ -1283,7 +1329,7 @@ onUnmounted(() => {
               </div>
               <button v-if="activeGeneration && runningInAnotherChat" class="quiet" type="button" @click="selectChat(activeGeneration.chat_id ?? '')"><LoaderCircle class="spin" :size="14" /> 查看正在生成的对话</button>
               <button v-else-if="activeGeneration" class="stop-generation" type="button" :disabled="stopping || activeGeneration.agent_progress === '正在停止生成…'" @click="stopGeneration"><Square :size="14" /> {{ stopping || activeGeneration.agent_progress === '正在停止生成…' ? '正在停止…' : '停止生成' }}</button>
-              <button v-else class="primary send" type="submit" :disabled="!prompt.trim() || !activeModel?.available || sending || loadingChat || hasPendingAttachments"><Send :size="15" /> 发送</button>
+              <button v-else class="primary send" type="submit" :disabled="(!prompt.trim() && !hasReadyImage) || !activeModel?.available || sending || loadingChat || hasPendingAttachments"><Send :size="15" /> 发送</button>
             </div>
           </form>
         </div>
@@ -1294,9 +1340,9 @@ onUnmounted(() => {
         :aria-valuenow="actualConversationWidth" @pointerdown="startDividerDrag" @pointermove="moveDivider"
         @pointerup="endDividerDrag" @pointercancel="endDividerDrag" @lostpointercapture="endDividerDrag"
         @keydown="resizeDividerByKey"></div>
-      <ReportPane v-if="research" :project-id="current.id" :report-id="reportId" />
-      <PptPane v-else-if="ppt" :project-id="current.id" :deck-id="reportId" />
-      <WordPane v-else-if="word" :project-id="current.id" :doc-id="reportId" />
+      <ReportPane v-if="research" :project-id="current.id" :report-id="reportId" @reference="addArtifactReference" />
+      <PptPane v-else-if="ppt" :project-id="current.id" :deck-id="reportId" @reference="addArtifactReference" />
+      <WordPane v-else-if="word" :project-id="current.id" :doc-id="reportId" @reference="addArtifactReference" />
       <section v-else class="result">
         <header class="pane-head result-head">
           <div class="tabs" aria-label="结果视图">
@@ -1317,7 +1363,8 @@ onUnmounted(() => {
         </header>
         <div v-if="tab === 'preview'" class="result-stage">
           <p v-if="previewError" class="error notice" role="alert">{{ previewError }}</p>
-          <PreviewFrame v-if="preview" :key="previewReload" :request-path="'projects/' + current.id + '/preview/request'" :value="preview" @expired="refreshWorkspace" />
+          <PreviewFrame v-if="preview" :key="previewReload" :request-path="'projects/' + current.id + '/preview/request'" :value="preview"
+            @expired="refreshWorkspace" @reference="addArtifactReference" />
           <div v-else class="empty-preview">
             <span class="large-icon"><Monitor :size="27" /></span>
             <h2>{{ starting ? '正在准备预览' : current.revision ? '预览已停止' : current.hasSavedDraft ? '候选版本已保存' : running ? '正在生成首版' : '还没有预览' }}</h2>
@@ -1352,9 +1399,13 @@ onUnmounted(() => {
         <button class="icon" aria-label="关闭" @click="closeModal"><X :size="20" /></button>
       </header>
       <template v-if="modal === 'attachment' && previewAttachment">
-        <img v-if="previewAttachment.thumbnail" :src="previewAttachment.thumbnail" :alt="previewAttachment.name" class="attachment-preview-image">
-        <p class="meta">共 {{ previewAttachment.text.length }} 字符 · 点击关闭返回对话</p>
-        <pre class="attachment-preview-text">{{ previewAttachment.text }}</pre>
+        <img v-if="previewAttachment.image_mime && current" :src="'./api/projects/' + current.id + '/attachments/' + previewAttachment.id + '/image'"
+          :alt="previewAttachment.name" class="attachment-preview-image">
+        <img v-else-if="previewAttachment.thumbnail" :src="previewAttachment.thumbnail" :alt="previewAttachment.name" class="attachment-preview-image">
+        <template v-if="previewAttachment.text">
+          <p class="meta">共 {{ previewAttachment.text.length }} 字符</p>
+          <pre class="attachment-preview-text">{{ previewAttachment.text }}</pre>
+        </template>
       </template>
       <template v-else-if="modal === 'share'">
         <p class="description">知道链接的人可以打开并操作预览，无需登录。访客使用独立数据，链接创建后 24 小时失效。</p>
@@ -1385,6 +1436,13 @@ onUnmounted(() => {
           <label>配置名称<input v-model.trim="modelDraft.name" required maxlength="48" placeholder="例如：我的 DeepSeek"></label>
           <label>接口地址（Base URL）<input v-model.trim="modelDraft.baseUrl" type="url" required maxlength="500" placeholder="https://api.example.com/v1"></label>
           <label>模型名<input v-model.trim="modelDraft.model" required maxlength="160" placeholder="例如 deepseek-flash"></label>
+          <label>图片输入
+            <select v-model="modelDraft.imageInput">
+              <option value="auto">按模型识别</option>
+              <option value="native">直接发送图片</option>
+              <option value="ocr">使用 MinerU 识别</option>
+            </select>
+          </label>
           <label>API Key<input v-model.trim="modelDraft.key" type="password" autocomplete="new-password" :required="!modelDraft.id" maxlength="1024" :placeholder="modelDraft.id ? '留空保留现有 Key' : '输入 API Key'"></label>
           <p v-if="modalError" class="error" role="alert">{{ modalError }}</p>
           <p v-if="modelFeedback" class="success" role="status"><Check :size="16" /> {{ modelFeedback }}</p>
@@ -1406,5 +1464,14 @@ onUnmounted(() => {
         </div>
       </form>
     </section>
+  </div>
+  <SaveGeneratedFile v-if="current && copyGeneratedMessage"
+    :project-id="current.id" :message-id="copyGeneratedMessage"
+    @close="copyGeneratedMessage = ''"
+    @saved="copyGeneratedMessage = ''; copyGeneratedNotice = $event"
+  />
+  <div v-if="copyGeneratedNotice" class="knowledge-copy-notice success" role="status">
+    {{ copyGeneratedNotice }}
+    <button type="button" class="icon" aria-label="关闭提示" @click="copyGeneratedNotice = ''"><X :size="15" /></button>
   </div>
 </template>

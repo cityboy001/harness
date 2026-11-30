@@ -29,6 +29,12 @@ export class TransientModelError extends PublicError {
   }
 }
 
+export class UnsupportedImageInputError extends PublicError {
+  constructor() {
+    super(422, '模型接口不接受图片输入。');
+  }
+}
+
 export async function retryModelCompletion(completion, config, messages, maxTokens, options = {}, onRetry) {
   for (let attempt = 0; ; attempt++) {
     options.signal?.throwIfAborted();
@@ -104,7 +110,7 @@ function decodeModelJson(value) {
 
 const maxToolArgumentBytes = 128 * 1024;
 export function toolArgumentLimit(name) {
-  if (name === 'stage_changes' || name === 'submit_patch' || name === 'test_preview') return maxToolArgumentBytes;
+  if (name === 'stage_changes' || name === 'submit_patch' || name === 'run_playwright') return maxToolArgumentBytes;
   if (name === 'run_code' || name === 'upsert_slide' || name === 'upsert_section' || name === 'edit_document') return 64 * 1024;
   if (name === 'set_deck_theme' || name === 'set_doc_meta') return 16 * 1024;
   return 8 * 1024;
@@ -146,7 +152,7 @@ export async function readCompletionStream(response, onReasoning) {
     }
     for (const part of delta?.tool_calls ?? []) {
       const index = part.index;
-      if (!Number.isInteger(index) || index < 0 || index >= 16) throw new PublicError(502, '模型返回了无效的工具调用。');
+      if (!Number.isSafeInteger(index) || index < 0) throw new PublicError(502, '模型返回了无效的工具调用。');
       const call = calls.get(index) ?? { id: '', type: 'function', function: { name: '', arguments: '' } };
       if (typeof part.id === 'string') call.id += part.id;
       if (typeof part.function?.name === 'string') call.function.name += part.function.name;
@@ -191,7 +197,23 @@ export async function readCompletionStream(response, onReasoning) {
   return { message, finishReason, usage };
 }
 
-async function readModelResponse(response, onReasoning) {
+async function readModelResponse(response, onReasoning, hasImages) {
+  if (hasImages && [400, 415, 422].includes(response.statusCode) &&
+      String(response.headers['content-type']).includes('json')) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > 16000) break;
+      chunks.push(chunk);
+    }
+    let error;
+    try { error = JSON.parse(Buffer.concat(chunks).toString('utf8')).error; } catch {}
+    if (/^(?:unsupported_image_input|image_input_not_supported)$/i.test(error?.code ?? '') ||
+        /(?:does not support|doesn't support|not supported).*\b(?:images?|vision|multimodal|image_url)\b|\b(?:images?|vision|multimodal|image_url)\b.*(?:not supported|unsupported)|only supports text/i.test(error?.message ?? '')) {
+      throw new UnsupportedImageInputError();
+    }
+  }
   assertModelStatus(response.statusCode, response.headers['retry-after']);
   if (String(response.headers['content-type']).includes('text/event-stream')) {
     return readCompletionStream(response, onReasoning);
@@ -213,6 +235,12 @@ async function readModelResponse(response, onReasoning) {
 
 export function isDeepSeek(config) {
   return config.platform || (config.baseUrl && new URL(config.baseUrl).hostname.toLowerCase().replace(/\.$/, '') === 'api.deepseek.com');
+}
+
+export function supportsImageInput(model, mode) {
+  if (mode === 'native' || mode === 'ocr') return mode === 'native';
+  const name = String(model ?? '').toLowerCase().split('/').at(-1);
+  return /^(?:deepseek-(?:flash|v4-flash(?:-vision-exp)?)$|gpt-(?:4o|4\.1|5(?:\.\d+)?)(?:$|-)|o[34](?:$|-)|claude-(?![12](?:$|-))|gemini-[2-9]|qwen(?:2\.5-vl|3-vl|3\.[5-8]|4-max)(?:$|-)|glm-4(?:\.\d+)?v(?:$|-)|kimi-k2\.[567](?:$|-))/.test(name);
 }
 
 const builderDateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -263,6 +291,8 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
     ...(options.stream ? { stream: true, stream_options: { include_usage: true } } : {})
   });
+  const hasImages = messages.some(message =>
+    Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const result = await new Promise((resolve, reject) => {
     const call = request(endpoint, {
       method: 'POST',
@@ -278,7 +308,7 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
         'content-length': Buffer.byteLength(payload)
       }
     }, (response) => {
-      readModelResponse(response, options.onReasoning).then(resolve, (error) => {
+      readModelResponse(response, options.onReasoning, hasImages).then(resolve, (error) => {
         reject(error);
         response.destroy();
       });

@@ -156,8 +156,10 @@ function onDrop(event: DragEvent) {
         <tbody>
           <tr v-for="item in items" :key="item.id" class="kb-file-row" @click="emit('open-node', item)">
             <td class="col-name">
-              <component :is="iconFor(item)" :size="18" class="kb-tree-icon" :class="'type-' + item.node_type" />
-              <span class="kb-row-title">{{ item.name }}</span>
+              <div class="kb-row-name">
+                <component :is="iconFor(item)" :size="18" class="kb-tree-icon" :class="'type-' + item.node_type" />
+                <span class="kb-row-title">{{ item.name }}</span>
+              </div>
             </td>
             <td><span class="kb-type-tag">{{ typeLabel(item) }}</span></td>
             <td>

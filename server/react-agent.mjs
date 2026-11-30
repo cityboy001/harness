@@ -3,26 +3,48 @@ import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { traceAgentTool } from './agent-trace.mjs';
+import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 
 import { ModelOutputLimitError, PublicError, toolArgumentLimit } from './models.mjs';
 
 const bytes = value => Buffer.byteLength(value, 'utf8');
 
-function toProviderMessage(message) {
+function toProviderMessage(message, toolImages) {
   const content = message.text;
   switch (message.getType()) {
     case 'system': return { role: 'system', content };
     case 'human': return { role: 'user', content };
-    case 'tool': return { role: 'tool', content, tool_call_id: message.tool_call_id };
+    case 'tool': {
+      const images = toolImages.get(message.tool_call_id);
+      if (!images?.length) return { role: 'tool', content, tool_call_id: message.tool_call_id };
+      return { role: 'tool', content: [{ type: 'text', text: content }, ...images.map(({ mimeType, data }) => ({
+        type: 'image_url', image_url: { url: `data:${mimeType};base64,${data}`, detail: 'high' }
+      }))], tool_call_id: message.tool_call_id };
+    }
     case 'ai': return { role: 'assistant', content, ...message.additional_kwargs };
     default: throw new Error('Unexpected LangChain message type: ' + message.getType());
   }
 }
 
+function takeToolImages(message) {
+  if (message?.getType?.() !== 'tool' || typeof message.content !== 'string') return [];
+  let value;
+  try { value = JSON.parse(message.content); } catch { return []; }
+  if (!Array.isArray(value?._modelImages)) return [];
+  const images = value._modelImages.filter((image) => image &&
+    ['image/jpeg', 'image/png', 'image/webp'].includes(image.mimeType) &&
+    typeof image.data === 'string' && image.data.length <= 2_800_000 && /^[a-z\d+/]+={0,2}$/i.test(image.data));
+  delete value._modelImages;
+  if (images.length !== value.screenshots?.length) value.visualEvidenceError = '部分截图无法附加到模型输入。';
+  message.content = JSON.stringify(value);
+  return images;
+}
+
 class BuilderChatModel extends BaseChatModel {
-  constructor(complete) {
+  constructor(complete, toolImages) {
     super({ maxRetries: 0 });
     this.complete = complete;
+    this.toolImages = toolImages;
   }
 
   _llmType() { return 'website-builder-deepseek'; }
@@ -31,14 +53,25 @@ class BuilderChatModel extends BaseChatModel {
   bindTools() { return this; }
 
   async _generate(messages) {
-    const message = await this.complete(messages.map(toProviderMessage));
+    const message = await this.complete(messages.map((item) => toProviderMessage(item, this.toolImages)));
     return { generations: [{ text: message.text, message }] };
   }
 }
 
 export async function runReAct({ messages, definitions, handlers, completion, signal, maxTokens, maxToolTurns,
-  maxCallsPerTurn = 4, thinking = true, onReasoning, onToolEvent, progress, finishInstructions, finalize, correction, recoverVerifiedDraft,
+  thinking = true, askUser, onReasoning, onToolEvent, progress, finishInstructions, finalize, correction, recoverVerifiedDraft, finishAfterTools,
   budget = { remaining: maxTokens }, readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
+  let questionCalls = 0;
+  if (askUser) {
+    definitions = [...definitions, askUserDefinition];
+    const ask = makeAskUserHandler(askUser, signal);
+    handlers = new Map([...handlers, ['ask_user', async args => {
+      const answer = await ask(args);
+      questionCalls++;
+      return answer;
+    }]]);
+  }
+  const totalProgress = () => progress() + questionCalls;
   let turns = 0;
   let stalled = 0;
   let toolProgress;
@@ -52,11 +85,12 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   const seenCallIds = new Set();
   const names = new Set(definitions.map(tool => tool.function.name));
   let toolQueue = Promise.resolve();
+  const toolImages = new Map();
 
   const model = new BuilderChatModel(async history => {
     signal.throwIfAborted();
     if (budget.remaining < 128) throw new ModelOutputLimitError();
-    if (toolProgress !== undefined) stalled = progress() === toolProgress ? stalled + 1 : 0;
+    if (toolProgress !== undefined) stalled = totalProgress() === toolProgress ? stalled + 1 : 0;
     finishReason = forceFinish ? '需要更正最终回复' : budget.remaining <= readReserve ? '仅剩收尾预算'
       : stalled >= 2 ? '连续工具调用没有进展'
       : turns >= maxToolTurns + Number(corrected.has('browser')) ? '工具轮次已用完' : undefined;
@@ -96,12 +130,9 @@ export async function runReAct({ messages, definitions, handlers, completion, si
         calls.some(call => typeof call?.id !== 'string' || !call.id || !names.has(call.function?.name))) {
       throw new PublicError(422, '模型请求了无效的工具操作。');
     }
-    if (calls.length > maxCallsPerTurn) {
-      throw new PublicError(422, `模型单轮请求了 ${calls.length} 个工具调用（上限 ${maxCallsPerTurn} 个），属于无效的工具操作。`);
-    }
     if (finishOnly && calls.length) throw new PublicError(422, '模型在结束读文件和测试后仍未提交有效修改，请重试。');
     toolErrors.clear();
-    toolProgress = calls.length ? progress() : undefined;
+    toolProgress = calls.length ? totalProgress() : undefined;
     const additional = { ...(message.reasoning_content !== undefined && { reasoning_content: message.reasoning_content }) };
     const parsed = [];
     if (calls.length) {
@@ -129,17 +160,31 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     }
     return new AIMessage({ content: typeof message.content === 'string' ? message.content : '',
       additional_kwargs: additional, tool_calls: parsed });
-  });
+  }, toolImages);
 
   const middleware = createMiddleware({
     name: 'BuilderDelivery',
+    ...(finishAfterTools && { beforeModel: {
+      canJumpTo: ['end'],
+      async hook() {
+        signal.throwIfAborted();
+        const delivery = await finishAfterTools();
+        if (!delivery) return;
+        result = delivery;
+        return { jumpTo: 'end' };
+      }
+    } }),
     wrapToolCall(request, handler) {
       // Candidate and preview tools share mutable project state. Execute a batch in model order.
       const pending = toolQueue.then(() => traceAgentTool({ name: request.toolCall.name,
         arguments: toolArguments.get(request.toolCall.id) ?? JSON.stringify(request.toolCall.args), signal, onToolEvent }, async () => {
           const error = toolErrors.get(request.toolCall.id);
-          return error ? new ToolMessage({ tool_call_id: request.toolCall.id,
-            name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) }) : await handler(request);
+          if (error) return new ToolMessage({ tool_call_id: request.toolCall.id,
+            name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) });
+          const result = await handler(request);
+          const images = ['test_preview', 'capture_preview', 'run_playwright'].includes(request.toolCall.name) ? takeToolImages(result) : [];
+          if (images.length) toolImages.set(result.tool_call_id ?? request.toolCall.id, images);
+          return result;
       }));
       toolQueue = pending.catch(() => {});
       return pending;
@@ -165,7 +210,8 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     name: definition.name, description: definition.description, schema: definition.parameters,
     func: handlers.get(definition.name)
   }));
-  const agent = createAgent({ model, tools, systemPrompt: messages[0].content, middleware: [middleware], version: 'v1' });
+  const systemPrompt = messages[0].content + (askUser ? '\n' + askUserInstructions : '');
+  const agent = createAgent({ model, tools, systemPrompt, middleware: [middleware], version: 'v1' });
   try {
     await agent.invoke({ messages: messages.slice(1).map(({ role, content }) =>
       role === 'assistant' ? new AIMessage(content) : new HumanMessage(content)) }, {

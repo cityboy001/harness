@@ -150,6 +150,47 @@ function frameHost(nonce) {
       document.head.append(style);
     }
     document.body.replaceChildren(...documentData.body.childNodes);
+    if (event.data.references) {
+      const host = document.createElement('div');
+      host.setAttribute('data-builder-reference', '');
+      host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;display:none';
+      const shadow = host.attachShadow({ mode: 'closed' });
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '引用到对话';
+      button.style.cssText = 'font:600 13px system-ui;white-space:nowrap;padding:7px 10px;border:0;border-radius:6px;background:#5242a8;color:white;cursor:pointer;box-shadow:0 3px 12px #17232a30';
+      shadow.append(button);
+      document.body.append(host);
+      let text = '';
+      let frame = 0;
+      function updateReference() {
+        const selection = window.getSelection();
+        text = selection && !selection.isCollapsed ? selection.toString().trim().slice(0, 12000) : '';
+        const rect = text && selection.getRangeAt(0).getBoundingClientRect();
+        if (!rect || !rect.width || rect.bottom < 0 || rect.top > innerHeight) {
+          host.style.display = 'none';
+          return;
+        }
+        host.style.display = 'block';
+        host.style.left = Math.max(4, Math.min(rect.left, innerWidth - host.offsetWidth - 4)) + 'px';
+        host.style.top = Math.max(4, Math.min(rect.bottom + 5, innerHeight - host.offsetHeight - 4)) + 'px';
+      }
+      function scheduleReference() {
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(updateReference);
+      }
+      host.addEventListener('mousedown', event => event.preventDefault());
+      host.addEventListener('click', event => {
+        if (!event.isTrusted || !text) return;
+        port.postMessage({ type: 'reference', text });
+        window.getSelection()?.removeAllRanges();
+        host.style.display = 'none';
+        text = '';
+      });
+      document.addEventListener('selectionchange', scheduleReference);
+      window.addEventListener('scroll', scheduleReference, true);
+      window.addEventListener('resize', scheduleReference);
+    }
     for (const script of scripts) {
       if (typeof script.text !== 'string' || ![null, '', 'text/javascript', 'module'].includes(script.type)) continue;
       const element = document.createElement('script');

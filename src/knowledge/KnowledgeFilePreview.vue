@@ -5,6 +5,7 @@ import {
 } from 'lucide-vue-next';
 import KnowledgeImagePreview from './KnowledgeImagePreview.vue';
 import { isImagePreview } from './preview-format';
+import KnowledgeHitBanner from './KnowledgeHitBanner.vue';
 import { clearSourceMark, findSourceText, markSourceText, sourceAnchors } from './source-location';
 import { api, message, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeSheetPreview } from '../api';
 
@@ -14,10 +15,12 @@ const props = defineProps<{
   loadingDetail: boolean;
   highlightText?: string;
   sourceExcerpt?: string;
+  hitHintVisible: boolean;
 }>();
 
 const emit = defineEmits<{
   reindex: [node: KnowledgeNode];
+  'dismiss-hit-hint': [];
 }>();
 
 const ext = computed(() => (props.node.ext ?? '').toLowerCase());
@@ -26,7 +29,7 @@ const isDocx = computed(() => ext.value === '.docx');
 const isPptx = computed(() => ext.value === '.pptx');
 const isXlsx = computed(() => ext.value === '.xlsx');
 const isImage = computed(() => isImagePreview(ext.value));
-const isText = computed(() => ['.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.log'].includes(ext.value));
+const isText = computed(() => !(isPdf.value || isDocx.value || isPptx.value || isXlsx.value || isImage.value));
 
 const sourceMiss = ref(false);
 const viewMode = ref<'original' | 'extracted'>('original');
@@ -288,7 +291,7 @@ watch(viewMode, (mode) => {
 watch(
   [() => props.node.id, () => props.highlightText, () => props.sourceExcerpt],
   ([, highlight, excerpt]) => {
-    viewMode.value = 'original';
+    viewMode.value = isImage.value && extractedMatch.value ? 'extracted' : 'original';
     sheetData.value = null;
     sourceMiss.value = false;
     void renderOriginal(Boolean(highlight || excerpt));
@@ -366,11 +369,13 @@ function isSourceCell(rowIndex: number, columnIndex: number) {
       <span>{{ node.error }}</span>
     </div>
 
-    <div v-if="highlightText || sourceExcerpt" class="kb-highlight-banner">
-      <span>检索命中片段：</span>
-      <mark>{{ highlightText || sourceExcerpt }}</mark>
+    <KnowledgeHitBanner
+      v-if="hitHintVisible && (highlightText || sourceExcerpt)"
+      :text="highlightText || sourceExcerpt || ''"
+      @dismiss="emit('dismiss-hit-hint')"
+    >
       <span v-if="sourceMiss && viewMode === 'original'">未能定位到原文件中的位置。</span>
-    </div>
+    </KnowledgeHitBanner>
 
     <div v-show="viewMode === 'original'" ref="previewStage" class="kb-preview-stage">
       <div v-if="loading" class="kb-preview-empty">
@@ -426,7 +431,9 @@ function isSourceCell(rowIndex: number, columnIndex: number) {
       </div>
 
       <div v-else-if="isText" class="kb-text-original">
-        <pre>{{ node.content_md || '' }}</pre>
+        <pre v-if="node.content_md != null">{{ node.content_md }}</pre>
+        <p v-else-if="loadingDetail" class="meta" role="status">正在加载文本…</p>
+        <p v-else class="kb-preview-empty">无法预览此文件，可以下载原文件查看。</p>
       </div>
 
       <div v-show="!loading && !renderError && isDocx" ref="docxContainer" class="kb-docx-host"></div>

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
 import { runReAct } from './react-agent.mjs';
-import { createWebResearchTools } from './web-research.mjs';
+import { artifactSelectionInstructions } from './artifact-selection.mjs';
+import { createWebResearchTools, userWebPageInstructions, withWebPageContext } from './web-research.mjs';
 import { DEFAULT_PPT_THEME, MAX_SLIDES, normalizeDeck, normalizeSlide, normalizeTheme, VALID_LAYOUTS, VALID_TRANSITIONS } from './ppt-deck.mjs';
 import { inspectDeckInBrowser } from './ppt-export.mjs';
 import { attachmentToolLimit, createAttachmentContext } from './attachments.mjs';
@@ -120,7 +121,7 @@ const pptSystemPrompt = `你是专业 PPT 演示文稿设计与制作 Agent。�
 ## 交互原则
 1. 普通问答、解释现有 PPT、只讨论大纲思路时，直接用简体中文文字或 {"answer":"..."} 回复，不要修改幻灯片。
 2. 当用户要求创建或修改 PPT 时：
-   - 新建 PPT：先调用 set_deck_theme 确定符合主题气质的配色，再按页调用 upsert_slide 逐页生成（可在单轮并行调用最多 4 个工具加快速度）。默认 6-10 页，除非用户指定页数。
+   - 新建 PPT：先调用 set_deck_theme 确定符合主题气质的配色，再按页调用 upsert_slide 逐页生成。默认 6-10 页，除非用户指定页数。
    - 修改现有 PPT：只调用 upsert_slide / remove_slide / set_deck_theme 修改相关页面，不要无故重写未受影响的页面；删除多页时直接通过一次 remove_slide({ indices: [...] }) 批量删除。
    - **必须先自检再交付**：所有修改完成后，必须调用无参数的 inspect_slides 做真实浏览器 1280x720 排版检查。若返回任何 errors（canvas_overflow、element_overflow、out_of_bounds、text_overlap、font_too_small），必须用 upsert_slide 修复并重新调用 inspect_slides，直到 ok=true 并获得有效 deckId。
    - 最终交付只返回一个 JSON 对象：{"summary":"简短中文总结本次生成或修改要点","deckId":"deck-N"}。
@@ -161,11 +162,14 @@ const pptSystemPrompt = `你是专业 PPT 演示文稿设计与制作 Agent。�
 export async function runPptTurn({
   prompt,
   previousDeck,
+  artifactSelection,
   recent = [],
   attachments = [],
   completion,
   search,
   read,
+  webPages = [],
+  askUser,
   signal,
   maxTokens,
   onProgress,
@@ -197,7 +201,7 @@ export async function runPptTurn({
   let verifiedCounter = 0;
   let verifiedSnapshot = null; // { id, digest, deck }
 
-  const web = search ? createWebResearchTools({ search, read, signal, onActivity: activity }) : null;
+  const web = search ? createWebResearchTools({ search, read, webPages, askUser, signal, onActivity: activity }) : null;
   const attachmentCtx = createAttachmentContext(attachments, { allowTools: true, onActivity: activity });
   const definitions = [
     ...pptTools,
@@ -315,10 +319,11 @@ export async function runPptTurn({
     });
   });
 
-  const userPayload = previousDeck || recent.length || attachmentCtx
+  const userPayload = previousDeck || recent.length || attachmentCtx || artifactSelection
     ? JSON.stringify({
         request: prompt,
         recentDialogue: recent,
+        ...(artifactSelection && { artifactSelection }),
         ...(attachmentCtx ? { uploadedAttachments: attachmentCtx.promptText } : {}),
         currentDeck: previousDeck
           ? {
@@ -341,8 +346,8 @@ export async function runPptTurn({
     : prompt;
 
   const messages = [
-    { role: 'system', content: pptSystemPrompt + (attachmentCtx ? '\n\n' + attachmentCtx.instructions : '') },
-    { role: 'user', content: userPayload }
+    { role: 'system', content: pptSystemPrompt + (artifactSelection ? '\n' + artifactSelectionInstructions : '') + (webPages.length ? '\n\n' + userWebPageInstructions : '') + (attachmentCtx ? '\n\n' + attachmentCtx.instructions : '') },
+    { role: 'user', content: withWebPageContext(userPayload, webPages) }
   ];
 
   const finishInstructions = '请结束工具调用并直接输出最终 JSON。若已通过全量 inspect_slides 检查并获得 deckId，请返回 {"summary":"简短中文总结","deckId":"对应的deckId"}；若只是回答问题，直接返回 {"answer":"中文回复"}。';
@@ -354,8 +359,8 @@ export async function runPptTurn({
     completion,
     signal,
     maxTokens,
+    askUser,
     maxToolTurns: 24 + (attachmentCtx?.toolDefinition ? attachmentToolLimit : 0),
-    maxCallsPerTurn: 12,
     onReasoning,
     onToolEvent,
     progress: () => toolOps + (web?.calls ?? 0) + (attachmentCtx?.calls ?? 0),

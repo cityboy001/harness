@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { BookText, Download, FileDown, List, LoaderCircle, Pencil } from 'lucide-vue-next';
-import { api, message, type WordDoc, type WordDocRecord, type WordTheme } from './api';
+import TextSelectionAction from './TextSelectionAction.vue';
+import { api, message, type ArtifactSelection, type WordDoc, type WordDocRecord, type WordTheme } from './api';
 
 const props = defineProps<{ projectId: string; docId: string }>();
+const emit = defineEmits<{ reference: [selection: ArtifactSelection] }>();
 const path = computed(() => props.docId ? 'projects/' + props.projectId + '/word/' + props.docId : '');
 
 const record = ref<WordDocRecord | null>(null);
@@ -166,6 +168,26 @@ async function save() {
   }
 }
 
+function selectionPosition(range: Range) {
+  function sectionIndex(node: Node) {
+    const element = node instanceof Element ? node : node.parentElement;
+    const parent = element?.closest<HTMLElement>('[data-section-index], [data-reference-index]');
+    return Number(parent?.dataset.sectionIndex ?? parent?.dataset.referenceIndex);
+  }
+  const start = sectionIndex(range.startContainer);
+  const end = sectionIndex(range.endContainer);
+  return Number.isInteger(start) && Number.isInteger(end) && start <= end ? { start, end } : null;
+}
+
+function reference(text: string, range: Range) {
+  const position = selectionPosition(range);
+  if (!record.value || !position) return;
+  const { start, end } = position;
+  const label = start === 0 ? (end === 0 ? 'Word 封面' : 'Word 封面至第 ' + end + ' 章')
+    : start === end ? 'Word 第 ' + start + ' 章' : 'Word 第 ' + start + '–' + end + ' 章';
+  emit('reference', { kind: 'word', artifactId: props.docId, version: record.value.version, text, start, end, label });
+}
+
 function scrollToSection(index: number) {
   activeSectionIndex.value = index;
   const target = stageRef.value?.querySelector<HTMLElement>(`[data-section-index="${index}"]`);
@@ -259,7 +281,7 @@ async function exportFile(format: 'docx' | 'pdf') {
 
           <div ref="stageRef" class="word-stage">
             <div class="word-doc" :class="docClasses(doc)" :style="themeStyle(doc.theme)">
-              <section v-if="doc.showCover" class="word-sheet word-cover word-paper-card">
+              <section v-if="doc.showCover" class="word-sheet word-cover word-paper-card" data-reference-index="0">
                 <div class="word-cover-main">
                   <div v-if="doc.meta?.category" class="word-cover-kicker">{{ doc.meta.category }}</div>
                   <h1 class="word-cover-title">{{ doc.title }}</h1>
@@ -279,7 +301,7 @@ async function exportFile(format: 'docx' | 'pdf') {
               <section v-if="doc.showToc && sections.length >= 2" class="word-sheet word-toc word-paper-card">
                 <h2 class="word-toc-title">目录</h2>
                 <ol class="word-toc-list">
-                  <li v-for="sec in sections" :key="sec.index" class="word-toc-item" @click="scrollToSection(sec.index)">
+                  <li v-for="sec in sections" :key="sec.index" class="word-toc-item" :data-reference-index="sec.index" @click="scrollToSection(sec.index)">
                     <span class="word-toc-num">{{ String(sec.index).padStart(2, '0') }}</span>
                     <span>{{ sec.title }}</span>
                   </li>
@@ -314,6 +336,7 @@ async function exportFile(format: 'docx' | 'pdf') {
         <p>在左侧描述文档主题、用途、章节结构或修改意见，Agent 会在浏览器完成 A4 排版检查后输出可预览、可编辑并导出 .docx / .pdf 的正式文档。</p>
       </div>
     </div>
+    <TextSelectionAction :root="stageRef" :disabled="editing" :can-reference="range => Boolean(selectionPosition(range))" @reference="reference" />
   </section>
 </template>
 

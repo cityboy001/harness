@@ -6,7 +6,7 @@ import {
   Image as ImageIcon, Layers, LoaderCircle, Presentation, Search, Sparkles, X
 } from 'lucide-vue-next';
 import {
-  api, message, type KnowledgeNode, type KnowledgeQuickSearchResponse, type KnowledgeSearchResponse
+  api, message, pastedImage, searchKnowledgeImage, type KnowledgeNode, type KnowledgeQuickSearchResponse, type KnowledgeSearchResponse
 } from '../api';
 
 type CategoryKey = 'all' | 'doc' | 'pdf' | 'ppt' | 'excel' | 'image' | 'other';
@@ -46,6 +46,7 @@ const inputRef = ref<HTMLInputElement>();
 const listRef = ref<HTMLElement>();
 
 const query = ref('');
+const imageQuery = ref<File>();
 const activeCategory = ref<CategoryKey>('all');
 const activeIndex = ref(0);
 const searchMode = ref<'quick' | 'ai'>('quick');
@@ -238,13 +239,16 @@ async function runQuickSearch() {
 
 async function runAiSearch() {
   const q = query.value.trim();
-  if (!q || !canAiSearch.value) return;
+  const image = imageQuery.value;
+  if (!image && (!q || !canAiSearch.value)) return;
+  if (debounceTimer) clearTimeout(debounceTimer);
   const seq = ++requestSeq;
   searchMode.value = 'ai';
   loading.value = true;
   errorText.value = '';
   try {
-    const data = await api<KnowledgeSearchResponse>(basePath.value + '/search', 'POST', {
+    const data = image ? await searchKnowledgeImage(props.projectId, props.scopeFolderId, image)
+      : await api<KnowledgeSearchResponse>(basePath.value + '/search', 'POST', {
       query: q,
       folderId: props.scopeFolderId,
       modelId: props.selectedModel
@@ -276,6 +280,17 @@ async function runAiSearch() {
   }
 }
 
+function onPaste(event: ClipboardEvent) {
+  const image = pastedImage(event);
+  if (!image) return;
+  event.preventDefault();
+  imageQuery.value = image;
+  activeCategory.value = 'all';
+  query.value = '';
+  rawItems.value = [];
+  void runAiSearch();
+}
+
 function scheduleQuickSearch() {
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
@@ -284,6 +299,7 @@ function scheduleQuickSearch() {
 }
 
 function clearQuery() {
+  imageQuery.value = undefined;
   query.value = '';
   void runQuickSearch();
   void nextTick(() => inputRef.value?.focus());
@@ -328,7 +344,12 @@ function onModalKeydown(event: KeyboardEvent) {
 watch(
   () => props.open,
   async (isOpen) => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      requestSeq++;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      return;
+    }
+    imageQuery.value = undefined;
     activeCategory.value = 'all';
     activeIndex.value = 0;
     query.value = (props.initialQuery ?? '').trim();
@@ -344,7 +365,7 @@ watch(
   () => props.scopeFolderId,
   () => {
     if (!props.open) return;
-    if (searchMode.value === 'ai' && query.value.trim()) {
+    if (imageQuery.value || (searchMode.value === 'ai' && query.value.trim())) {
       void runAiSearch();
     } else {
       void runQuickSearch();
@@ -353,7 +374,8 @@ watch(
 );
 
 watch(query, () => {
-  if (!props.open) return;
+  if (!props.open || (imageQuery.value && !query.value)) return;
+  imageQuery.value = undefined;
   scheduleQuickSearch();
 });
 
@@ -372,6 +394,7 @@ onUnmounted(() => {
       aria-label="搜索知识库"
       @click.self="emit('close')"
       @keydown="onModalKeydown"
+      @paste="onPaste"
     >
       <div class="kb-sm-dialog">
         <div class="kb-sm-head">
@@ -382,11 +405,11 @@ onUnmounted(() => {
               v-model="query"
               type="text"
               class="kb-sm-input"
-              placeholder="搜索文档、PDF、PPT、表格的文件名或正文内容…"
+              :placeholder="imageQuery ? '已粘贴图片，也可输入文字切换搜索' : '搜索文件名、正文，或粘贴图片…'"
               aria-label="输入搜索关键词"
             >
             <button
-              v-if="query"
+              v-if="query || imageQuery"
               type="button"
               class="kb-sm-clear"
               title="清空关键词"
@@ -456,8 +479,8 @@ onUnmounted(() => {
                 <LoaderCircle :size="13" class="spin" />
                 {{ searchMode === 'ai' ? 'AI 语义检索中…' : '正在搜索…' }}
               </span>
-              <span v-else-if="query.trim()" class="kb-sm-status-text">
-                {{ searchMode === 'ai' ? 'AI 语义匹配' : '共找到' }}
+              <span v-else-if="imageQuery || query.trim()" class="kb-sm-status-text">
+                {{ imageQuery ? '相似图片' : searchMode === 'ai' ? 'AI 语义匹配' : '共找到' }}
                 <strong>{{ filteredItems.length }}</strong> 份文件
                 <template v-if="activeCategory !== 'all'">（总命中 {{ rawItems.length }} 份）</template>
               </span>
@@ -470,7 +493,8 @@ onUnmounted(() => {
 
             <div v-if="!loading && !filteredItems.length" class="kb-sm-empty">
               <Search :size="26" />
-              <p v-if="query.trim()">
+              <p v-if="imageQuery">未找到相似图片。</p>
+              <p v-else-if="query.trim()">
                 {{
                   activeCategory === 'all'
                     ? `未找到与「${query.trim()}」匹配的文件`

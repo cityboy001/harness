@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Check, CircleAlert, LoaderCircle, RefreshCw, Save, Sparkles } from 'lucide-vue-next';
+import { Check, CircleAlert, LoaderCircle, Quote, RefreshCw, Save } from 'lucide-vue-next';
 import { DefaultBubble, OStarterKit, YiiEditor } from '@yiitap/vue';
 import type { Editor } from '@yiitap/vue';
 import '@yiitap/vue/dist/vue.css';
+import KnowledgeHitBanner from './KnowledgeHitBanner.vue';
 import { clearSourceMark, findSourceText, markSourceText, sourceAnchors } from './source-location';
 import { api, message, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeDocumentSelection } from '../api';
 
@@ -12,12 +13,14 @@ const props = defineProps<{
   node: KnowledgeNodeDetail;
   highlightText?: string;
   sourceExcerpt?: string;
+  hitHintVisible: boolean;
   agentBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
   saved: [node: KnowledgeNode];
   reindex: [node: KnowledgeNode];
+  'dismiss-hit-hint': [];
   'ask-selection': [selection: KnowledgeDocumentSelection];
 }>();
 
@@ -62,18 +65,18 @@ function askSelectedText() {
   emit('ask-selection', { text, from, to, startBlock: blocks[0], endBlock: blocks.at(-1)! });
 }
 
-const SelectionAiButton = markRaw(defineComponent({
-  name: 'KnowledgeSelectionAiButton',
+const SelectionQuoteButton = markRaw(defineComponent({
+  name: 'KnowledgeSelectionQuoteButton',
   props: ['editor'],
   setup: () => () => h('button', {
-    type: 'button', class: 'kb-selection-ai', title: '探索 AI', 'aria-label': '探索 AI',
+    type: 'button', class: 'kb-selection-quote',
     disabled: props.agentBusy,
     onMousedown: (event: MouseEvent) => event.preventDefault(),
     onClick: askSelectedText
-  }, [h(Sparkles, { size: 17 })])
+  }, [h(Quote, { size: 14, 'aria-hidden': true }), '引用'])
 }));
 // Yiitap 运行时支持自定义菜单组件，但其 bubbleMenu 声明仍为 string[]。
-const selectionBubbleMenu = DefaultBubble.map(item => item === 'ai' ? SelectionAiButton : item) as unknown as string[];
+const selectionBubbleMenu = [SelectionQuoteButton, ...DefaultBubble.filter(item => item !== 'ai')] as unknown as string[];
 
 const editorOptions = computed(() => ({
   content: initialContent,
@@ -269,11 +272,13 @@ const statusText = computed(() => {
       </div>
     </div>
 
-    <div v-if="highlightText || sourceExcerpt" class="kb-highlight-banner">
-      <span>检索命中片段：</span>
-      <mark>{{ highlightText || sourceExcerpt }}</mark>
+    <KnowledgeHitBanner
+      v-if="hitHintVisible && (highlightText || sourceExcerpt)"
+      :text="highlightText || sourceExcerpt || ''"
+      @dismiss="emit('dismiss-hit-hint')"
+    >
       <span v-if="sourceMiss">未能在文档中定位到这段文字。</span>
-    </div>
+    </KnowledgeHitBanner>
 
     <div class="kb-doc-canvas">
       <input

@@ -12,6 +12,20 @@
 | 持久数据 | `/var/lib/ai-site-builder` |
 | SQLite 快照 | `/var/backups/ai-site-builder`，由 `ai-site-builder-backup.timer` 每天运行 |
 
+## 脚本发布
+
+在仓库根目录运行。需要 Python 3.11 或更新版本、Paramiko、本机 Chromium，以及已核验并写入 SSH `known_hosts` 的服务器公钥。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
+
+```powershell
+python deploy/deploy.py
+```
+
+SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>` 指定源地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
+
+脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
+
+第一次发布 `run_playwright` 时，在服务器上将仓库的 `deploy/browser-test-launcher` 安装到 `/usr/local/sbin/ai-site-builder-browser-test`，保持 root 所有和 0755 权限。启动器的运行上限改为 184 秒，给同一轮 Agent 的后续脚本留出等待时间。单次验收仍用原来的 34 秒服务端上限。
+
 ## 1. 本地构建并上传
 
 在仓库根目录执行 PowerShell。检查工作区后打包当前改动（含未忽略的新文件），登录信息取自 `服务器登录.txt`；不打包凭据和本地数据。Chrome 路径按实际安装位置调整。
@@ -21,10 +35,10 @@ git status --short
 npm ci
 if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
 $env:BUILDER_TEST_CHROMIUM = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
-npm test
-if ($LASTEXITCODE -ne 0) { throw 'npm test failed' }
 npm run build
 if ($LASTEXITCODE -ne 0) { throw 'npm run build failed' }
+npm test
+if ($LASTEXITCODE -ne 0) { throw 'npm test failed' }
 
 $release = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $archive = Join-Path ([IO.Path]::GetTempPath()) "builder-$release.tar.gz"

@@ -33,6 +33,92 @@ async function fixture(t, browser = false) {
   return { app, db, config, request, cookie, seedMessage };
 }
 
+test('the error inbox keeps failed calls after a successful retry and only lists finished runs owned by the account', async t => {
+  const { db, request, seedMessage } = await fixture(t);
+  const mine = (await request('POST', '/projects', { name: '建站错误' })).json();
+  const second = (await request('POST', '/projects', { name: '调研错误', kind: 'research' })).json();
+  const other = await request('POST', '/register', { name: 'error_outsider', password: 'fixture-password' }, null);
+  const otherCookie = other.headers['set-cookie'].split(';')[0];
+  const foreign = (await request('POST', '/projects', { name: '其他人的项目' }, otherCookie)).json();
+  const add = (id, project = mine, result = '{"status":"failed"}') => {
+    seedMessage(project.id, null, id, '请求 ' + id);
+    db.prepare("UPDATE agent_tool_calls SET tool_name = 'test_preview', result = ?, agent = '样式检查' WHERE message_id = ?").run(result, id);
+  };
+  add('recovered');
+  db.prepare(`INSERT INTO agent_tool_calls (id,message_id,tool_name,arguments,result,state,started_at,elapsed_ms)
+    VALUES ('retry','recovered','test_preview','{"actions":[]}','{"status":"passed"}','complete',?,12)`).run(Date.now() + 1);
+  add('another', second, 'not JSON');
+  db.prepare("UPDATE agent_tool_calls SET state = 'interrupted' WHERE message_id = 'another'").run();
+  add('plain-text', mine, 'not JSON');
+  add('pending');
+  db.prepare("UPDATE messages SET state = 'running' WHERE id = 'pending'").run();
+  add('still-recording');
+  db.prepare("UPDATE agent_tool_calls SET state = 'running' WHERE message_id = 'still-recording'").run();
+  add('outside', foreign);
+  assert.equal((await request('GET', '/agent-errors', undefined, null)).statusCode, 401);
+  const inbox = (await request('GET', '/agent-errors')).json();
+  assert.deepEqual(inbox.runs.map(({ id, state, failureCount }) => [id, state, failureCount]),
+    [['another', 'complete', 1], ['recovered', 'complete', 1]]);
+  assert.deepEqual((await request('GET', '/agent-errors', undefined, otherCookie)).json().runs.map(run => run.id), ['outside']);
+  const tracePath = '/projects/' + mine.id + '/messages/recovered/trace';
+  assert.equal((await request('GET', tracePath, undefined, otherCookie)).statusCode, 404);
+  const trace = (await request('GET', tracePath)).json();
+  assert.equal(trace.message.response, '历史回复');
+  assert.equal(trace.tools[0].agent, '样式检查');
+  assert.deepEqual(trace.tools.map(({ failed, result }) => [failed, result]),
+    [[true, '{"status":"failed"}'], [false, '{"status":"passed"}']]);
+  for (let index = 0; index < 30; index++) add('older-' + index);
+  const first = (await request('GET', '/agent-errors')).json();
+  assert.equal(first.runs.length, 30);
+  const rest = (await request('GET', '/agent-errors?before=' + first.next)).json();
+  assert.deepEqual(rest.runs.map(run => run.id), ['another', 'recovered']);
+  assert.equal(rest.next, null);
+  assert.equal((await request('DELETE', '/agent-errors/recovered', undefined, otherCookie)).statusCode, 404);
+  assert.equal((await request('DELETE', '/agent-errors/pending')).statusCode, 404);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal((await request('DELETE', '/agent-errors/recovered')).statusCode, 200);
+  }
+  assert.deepEqual((await request('GET', '/agent-errors?before=' + first.next)).json().runs.map(run => run.id), ['another']);
+  assert.equal((await request('GET', tracePath)).json().tools.length, 2);
+});
+
+test('the error page opens from the account menu and exports the complete run', {
+  skip: !process.env.BUILDER_TEST_CHROMIUM && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 25000
+}, async t => {
+  const { db, config, request, cookie, seedMessage } = await fixture(t, true);
+  const project = (await request('POST', '/projects', { name: '截图验收项目' })).json();
+  const chat = (await request('POST', '/projects/' + project.id + '/chats', {})).json();
+  seedMessage(project.id, chat.id, 'failed-preview', '修正卡片对齐');
+  db.prepare(`UPDATE agent_tool_calls SET tool_name = 'test_preview', arguments = '{"selector":"#cards"}',
+    result = '{"status":"failed","detail":"实测 16px"}' WHERE message_id = 'failed-preview'`).run();
+  db.prepare(`INSERT INTO agent_tool_calls (id,message_id,tool_name,arguments,result,state,started_at,elapsed_ms)
+    VALUES ('passed-preview','failed-preview','test_preview','{}','{"status":"passed"}','complete',?,12)`).run(Date.now() + 1);
+
+  const browser = await chromium.launch({ executablePath: process.env.BUILDER_TEST_CHROMIUM });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.context().addCookies([{ name: 'builder_session', value: cookie.slice(cookie.indexOf('=') + 1), url: config.origin }]);
+  await page.goto(config.origin);
+  await page.getByLabel('账号菜单').click();
+  await page.getByRole('button', { name: 'Agent 调用错误' }).click();
+  await page.getByRole('heading', { name: 'Agent 调用错误' }).waitFor();
+  await page.getByRole('button', { name: /修正卡片对齐/ }).click();
+  await page.getByText('历史回复', { exact: true }).waitFor();
+  const details = page.getByRole('region', { name: '对话与工具详情' });
+  assert.match(await details.innerText(), /#cards[\s\S]*实测 16px/);
+  assert.equal(await details.locator('.error-call').count(), 1);
+  await details.getByLabel('仅显示失败').uncheck();
+  assert.equal(await details.locator('.error-call').count(), 2);
+  assert.equal(await details.getByRole('link', { name: '打开原对话' }).getAttribute('href'), '?project=' + project.id + '&chat=' + chat.id);
+  const download = page.waitForEvent('download');
+  await details.getByRole('button', { name: '导出完整 JSON' }).click();
+  assert.equal((await download).suggestedFilename(), 'agent-errors-failed-preview.json');
+  await details.getByRole('button', { name: '标为已处理' }).click();
+  await page.getByText('暂无工具失败记录。').waitFor();
+  await page.reload();
+  await page.getByText('暂无工具失败记录。').waitFor();
+});
+
 test('all project kinds can rename/delete chats and clear default history with cascade cleanup and preserved project files', async t => {
   const { db, request, seedMessage } = await fixture(t);
   const other = await request('POST', '/register', { name: 'chat_other', password: 'fixture-password' }, null);
@@ -118,7 +204,7 @@ test('shared chat menu supports rename, cancel/delete and default clear in every
     if (kind === 'knowledge') await request('POST', base + '/knowledge/docs', { name: '保留文档' });
     const url = config.origin + '/?project=' + project.id + '&chat=' + chat.id;
     await page.goto(url);
-    if (kind === 'knowledge') await page.locator('.kb-tree-name').filter({ hasText: '保留文档' }).click();
+    if (kind === 'knowledge') await page.getByRole('button', { name: 'AI 问答', exact: true }).click();
     const switcher = page.locator('.chat-switcher');
     await page.getByText('本会话的历史消息', { exact: true }).waitFor();
     const peer = kind === 'website' ? await context.newPage() : null;
@@ -158,7 +244,10 @@ test('shared chat menu supports rename, cancel/delete and default clear in every
     assert.equal(await switcher.locator('select').inputValue(), '');
     assert.equal(await page.locator('.composer textarea').inputValue(), '');
     if (peer) { await peer.getByText('默认会话的历史消息', { exact: true }).waitFor({ state: 'hidden' }); await peer.close(); }
-    if (kind === 'knowledge') assert.equal(await page.locator('.ProseMirror').count(), 1);
+    if (kind === 'knowledge') {
+      await page.locator('.kb-tree-name').filter({ hasText: '保留文档' }).click();
+      await page.locator('.ProseMirror').waitFor();
+    }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   }
   assert.deepEqual(errors, []);

@@ -4,6 +4,9 @@ import { join, resolve, sep } from 'node:path';
 import { PublicError } from './models.mjs';
 import {
   imageExtensions,
+  htmlExtensions,
+  knowledgeHtmlFragment,
+  knowledgeHtmlText,
   indexKnowledgeNode,
   knowledgeConcurrentParseLimit,
   knowledgeFileType,
@@ -110,9 +113,12 @@ export function registerKnowledgeRoutes(app, {
     const key = `${nodeId}:${expectedVersion}`;
     if (activeIndexes.has(key)) return;
     activeIndexes.add(key);
-    void indexKnowledgeNode({
-      store, vectorStore, embedder, newId, projectId, nodeId, name, text, image, expectedVersion
-    }).catch((error) => {
+    void (async () => {
+      const visual = image === undefined && embedder.multimodal ? await loadImage(projectId, nodeId) : image;
+      await indexKnowledgeNode({
+        store, vectorStore, embedder, newId, projectId, nodeId, name, text, image: visual, expectedVersion, background: true
+      });
+    })().catch((error) => {
       const current = store.get('SELECT index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?', nodeId, projectId);
       if (!current || current.index_version !== expectedVersion) return;
       const msg = error instanceof PublicError ? error.message : '向量化索引失败，请检查向量模型配置后点击重试。';
@@ -129,7 +135,7 @@ export function registerKnowledgeRoutes(app, {
   }
 
   async function pollParsingNode(node, projectId) {
-    const { id, name, batch, created, index_version: version } = node;
+    const { id, name, batch, updated, index_version: version } = node;
     if (activeChecks.has(id)) return;
     const now = Date.now();
     const changed = store.run(
@@ -139,16 +145,21 @@ export function registerKnowledgeRoutes(app, {
     if (!changed) return;
     activeChecks.add(id);
     try {
-      if (now - created > 24 * 3600000) throw new PublicError(422, '解析任务已超时，请重新上传。');
+      if (now - updated > 24 * 3600000) throw new PublicError(422, '解析任务已超时，请重新上传。');
       const parsed = await parser.check(batch, { allowEmptyText: imageExtensions.has(node.ext) });
       if (parsed !== null) {
         const text = await withPdfText(node, parsed);
+        const isImage = imageExtensions.has(node.ext);
+        const image = isImage && embedder.multimodal ? await loadImage(projectId, id) : null;
         const nextVersion = version + 1;
+        const shouldIndex = Boolean(text || image);
         const { changes } = store.run(
-          "UPDATE knowledge_nodes SET content_md = ?, state = ?, batch = NULL, error = NULL, index_version = ?, updated = ? WHERE id = ? AND index_version = ? AND state = 'parsing'",
-          text, text ? 'indexing' : 'ready', nextVersion, Date.now(), id, version
+          "UPDATE knowledge_nodes SET content_md = ?, state = ?, batch = NULL, error = NULL, image_ocr = ?, index_version = ?, updated = ? WHERE id = ? AND index_version = ? AND state = 'parsing'",
+          text, shouldIndex ? 'indexing' : 'ready', isImage ? 2 : 0, nextVersion, Date.now(), id, version
         );
-        if (changes && text) scheduleIndex({ projectId, nodeId: id, name, text, expectedVersion: nextVersion });
+        if (changes && shouldIndex) {
+          scheduleIndex({ projectId, nodeId: id, name, text, image, expectedVersion: nextVersion });
+        }
       }
     } catch (error) {
       if (error instanceof PublicError && error.statusCode < 500) {
@@ -162,14 +173,43 @@ export function registerKnowledgeRoutes(app, {
     }
   }
 
+  async function startImageOcr(node, projectId) {
+    const { changes } = store.run(
+      "UPDATE knowledge_nodes SET state = 'uploading', image_ocr = 1, error = NULL, updated = ? WHERE id = ? AND project_id = ? AND state IN ('ready', 'failed')",
+      Date.now(), node.id, projectId
+    );
+    if (!changes) return;
+    try {
+      const bytes = await readFile(safeBlobPath(blobRoot, node.blob_path));
+      const { batch } = await parser.submit(node.name, bytes);
+      store.run("UPDATE knowledge_nodes SET state = 'parsing', batch = ?, checked = 0, updated = ? WHERE id = ?", batch, Date.now(), node.id);
+    } catch (error) {
+      store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?",
+        error instanceof PublicError ? error.message : '无法提交图片 OCR，请重新索引。', Date.now(), node.id);
+    }
+  }
+
   // 获取完整目录树与文件列表，同时推进解析中的 MinerU 任务
   app.get(basePath + '/tree', async (request) => {
     const project = library(request);
     const pending = store.all(
-      "SELECT id, name, batch, created, index_version, ext, blob_path FROM knowledge_nodes WHERE project_id = ? AND state = 'parsing'",
+      "SELECT id, name, batch, updated, index_version, ext, blob_path FROM knowledge_nodes WHERE project_id = ? AND state = 'parsing'",
       project.id
     );
     await Promise.all(pending.map((row) => pollParsingNode(row, project.id)));
+    if (parser.enabled) {
+      const { count } = store.get(
+        "SELECT count(*) AS count FROM knowledge_nodes WHERE project_id = ? AND state IN ('uploading', 'parsing')", project.id
+      );
+      const slots = knowledgeConcurrentParseLimit - count;
+      if (slots > 0) {
+        const legacyImages = store.all(
+          "SELECT id, name, blob_path FROM knowledge_nodes WHERE project_id = ? AND node_type = 'file' AND ext = '.png' AND state = 'ready' AND image_ocr = 0 AND coalesce(content_md, '') = '' LIMIT ?",
+          project.id, slots
+        );
+        for (const node of legacyImages) void startImageOcr(node, project.id);
+      }
+    }
     const nodes = store.all(
       `SELECT ${nodeColumns} FROM knowledge_nodes
        WHERE project_id = ?
@@ -183,6 +223,11 @@ export function registerKnowledgeRoutes(app, {
       rerank: Boolean(reranker),
       nodes
     };
+  });
+
+  app.get(basePath + '/folders', async (request) => {
+    const project = library(request);
+    return store.all("SELECT id, name, parent_id FROM knowledge_nodes WHERE project_id = ? AND node_type = 'folder'", project.id);
   });
 
   // 新建文件夹
@@ -232,6 +277,15 @@ export function registerKnowledgeRoutes(app, {
     return node;
   });
 
+  app.get(basePath + '/items/:itemId/html-preview', async (request) => {
+    const project = library(request);
+    const row = store.get("SELECT ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'file'",
+      request.params.itemId, project.id);
+    if (!row?.blob_path || !htmlExtensions.has(row.ext)) throw new PublicError(404, '找不到 HTML 报告。');
+    const bytes = await readFile(safeBlobPath(blobRoot, row.blob_path));
+    return { html: knowledgeHtmlFragment(bytes) };
+  });
+
   // 重命名或移动目录位置
   app.patch(basePath + '/items/:itemId', async (request) => {
     const project = library(request);
@@ -257,7 +311,8 @@ export function registerKnowledgeRoutes(app, {
     }
 
     const now = Date.now();
-    const shouldReindex = nameChanged && existing.node_type !== 'folder' && existing.content_md && existing.state === 'ready';
+    const indexable = existing.content_md || (embedder.multimodal && imageExtensions.has(existing.ext));
+    const shouldReindex = nameChanged && indexable && existing.state === 'ready';
     const nextVersion = shouldReindex ? existing.index_version + 1 : existing.index_version;
     store.run(
       'UPDATE knowledge_nodes SET name = ?, parent_id = ?, index_version = ?, state = ?, updated = ? WHERE id = ?',
@@ -340,16 +395,23 @@ export function registerKnowledgeRoutes(app, {
   app.post(basePath + '/items/:itemId/reindex', async (request) => {
     const project = library(request);
     const node = store.get(
-      'SELECT id, node_type, name, content_md, index_version, ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      'SELECT id, node_type, name, content_md, index_version, ext, blob_path, state, image_ocr FROM knowledge_nodes WHERE id = ? AND project_id = ?',
       request.params.itemId, project.id
     );
     if (!node || node.node_type === 'folder') throw new PublicError(404, '找不到可重建索引的文件或文档。');
+    if (!['ready', 'failed'].includes(node.state)) throw new PublicError(409, '文件正在处理中，请稍后重试。');
+    if (imageExtensions.has(node.ext) && parser.enabled && node.image_ocr !== 2 && !node.content_md?.trim()) {
+      await startImageOcr(node, project.id);
+      return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, node.id);
+    }
     const visual = embedder.multimodal && imageExtensions.has(node.ext);
-    if (!node.content_md?.trim() && !visual) {
+    const text = htmlExtensions.has(node.ext) && node.blob_path
+      ? knowledgeHtmlText(knowledgeHtmlFragment(await readFile(safeBlobPath(blobRoot, node.blob_path))))
+      : await withPdfText(node, node.content_md ?? '');
+    if (!text.trim() && !visual) {
       throw new PublicError(409, '该条目还没有可索引的正文内容，请先等待解析完成或补充内容。');
     }
     const image = visual ? await loadImage(project.id, node.id) : null;
-    const text = await withPdfText(node, node.content_md ?? '');
     const nextVersion = node.index_version + 1;
     const { changes } = store.run(
       "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', error = NULL, index_version = ?, updated = ? WHERE id = ? AND index_version = ?",
@@ -378,6 +440,8 @@ export function registerKnowledgeRoutes(app, {
     if (!target) throw new PublicError(404, '找不到要删除的条目。');
     const subtree = collectSubtree(project.id, target.id);
     const nodeIds = subtree.map((n) => n.id);
+    const running = store.get("SELECT chat_id FROM messages WHERE project_id = ? AND state = 'running'", project.id);
+    if (running && nodeIds.includes(running.chat_id)) throw new PublicError(409, '请先停止该文档的 Agent，再删除文档。');
     const blobPaths = subtree.map((n) => n.blob_path).filter(Boolean);
 
     store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ?', target.id, project.id);
@@ -397,7 +461,7 @@ export function registerKnowledgeRoutes(app, {
     );
     if (!node || !node.blob_path) throw new PublicError(404, '找不到原始文件。');
     const filePath = safeBlobPath(blobRoot, node.blob_path);
-    const download = request.query?.download === '1';
+    const download = htmlExtensions.has(node.ext) || request.query?.download === '1';
     const disposition = download ? 'attachment' : 'inline';
     reply
       .header('Content-Type', node.mime || knowledgeMimeType(node.ext))
@@ -425,9 +489,112 @@ export function registerKnowledgeRoutes(app, {
     return parseXlsxPreview(bytes, anchors);
   });
 
+  async function saveKnowledgeFile(project, { name, ext = knowledgeFileType(name), parentId, bytes, extractedText, keepOnParseFailure = false }) {
+    name = validateNodeName(name, '文件名');
+    parentId = assertFolderParent(project.id, parentId);
+    if (!bytes.length || bytes.length > knowledgeUploadLimit) throw new PublicError(413, '文件大小超过限制或文件为空。');
+    const mime = knowledgeMimeType(ext);
+    const isImage = imageExtensions.has(ext);
+    const image = embedder.multimodal && isImage && !parser.enabled ? await prepareKnowledgeImage(bytes) : null;
+    const counts = store.get(
+      `SELECT count(*) AS total,
+       count(CASE WHEN state IN ('uploading', 'parsing') THEN 1 END) AS pending
+       FROM knowledge_nodes WHERE project_id = ?`,
+      project.id
+    );
+    if (counts.total >= knowledgeNodeLimit) {
+      throw new PublicError(409, `每个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
+    }
+    if (counts.pending >= knowledgeConcurrentParseLimit) {
+      throw new PublicError(409, `该知识库同时最多解析 ${knowledgeConcurrentParseLimit} 个文件，请等待已有任务完成。`);
+    }
+
+    const id = newId();
+    const relPath = join(project.id, id);
+    const fullPath = safeBlobPath(blobRoot, relPath);
+    const now = Date.now();
+
+    assertFolderParent(project.id, parentId);
+    store.run(
+      `INSERT INTO knowledge_nodes (id, project_id, parent_id, node_type, name, ext, mime, size, blob_path, state, created, updated)
+       VALUES (?, ?, ?, 'file', ?, ?, ?, ?, ?, 'uploading', ?, ?)`,
+      id, project.id, parentId, name, ext, mime, bytes.length, relPath, now, now
+    );
+
+    try {
+      await mkdir(join(blobRoot, project.id), { recursive: true });
+      await writeFile(fullPath, bytes);
+      if (!store.get('SELECT id FROM knowledge_nodes WHERE id = ?', id)) throw new PublicError(404, '目标目录已删除。');
+      let parsed;
+      try {
+        parsed = extractedText !== undefined ? { text: extractedText }
+          : image ? { text: '' } : await parser.submit(name, bytes);
+      } catch (error) {
+        if (!keepOnParseFailure) throw error;
+        const errorText = error instanceof PublicError ? error.message : '无法提取文件正文。';
+        store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?", errorText, Date.now(), id);
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+        return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id);
+      }
+      const { batch, text } = parsed;
+      if (batch) {
+        store.run(
+          "UPDATE knowledge_nodes SET state = 'parsing', batch = ?, image_ocr = ?, updated = ? WHERE id = ?",
+          batch, isImage ? 1 : 0, Date.now(), id
+        );
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+        return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id);
+      }
+
+      if (!text?.trim() && !image) {
+        store.run("UPDATE knowledge_nodes SET content_md = ?, state = 'ready', updated = ? WHERE id = ?", text, Date.now(), id);
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+        return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id);
+      }
+
+      // 写入本地提取的正文并尝试向量化入库
+      store.run(
+        "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', updated = ? WHERE id = ?",
+        text, Date.now(), id
+      );
+      try {
+        await indexKnowledgeNode({
+          store, vectorStore, embedder, newId,
+          projectId: project.id,
+          nodeId: id,
+          name,
+          text,
+          image,
+          expectedVersion: 1
+        });
+      } catch (indexError) {
+        const msg = indexError instanceof PublicError ? indexError.message : '向量化索引失败，请检查向量模型配置后重试。';
+        store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?", msg, Date.now(), id);
+      }
+      store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+      return store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id);
+    } catch (error) {
+      store.run('DELETE FROM knowledge_nodes WHERE id = ?', id);
+      await rm(fullPath, { force: true });
+      if (error instanceof PublicError) throw error;
+      throw new PublicError(502, '上传或解析服务暂时不可用，请重试。');
+    }
+  }
+
   // 上传原始文件到指定目录（支持拖拽直传）
   app.register(async (upload) => {
     upload.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
+    upload.post(basePath + '/image-search', { bodyLimit: knowledgeUploadLimit }, async (request) => {
+      const project = library(request);
+      limit('knowledge-search:' + project.user_id, 60, 600000);
+      if (!embedder.enabled || !embedder.multimodal) throw new PublicError(503, '图片搜索需要配置多模态向量模型。');
+      if (!Buffer.isBuffer(request.body) || !request.body.length) throw new PublicError(400, '请粘贴有效的图片。');
+      const folderId = assertFolderParent(project.id, request.query?.folderId);
+      const queryImage = await prepareKnowledgeImage(request.body);
+      return searchKnowledgeFiles({
+        store, vectorStore, embedder, projectId: project.id, folderId, query: '', queryImage
+      });
+    });
     upload.post(basePath + '/files', {
       bodyLimit: knowledgeUploadLimit,
       onRequest: async (request) => {
@@ -438,77 +605,11 @@ export function registerKnowledgeRoutes(app, {
       const project = library(request);
       const name = validateNodeName(request.query?.name, '文件名', 180);
       const ext = knowledgeFileType(name);
-      const mime = knowledgeMimeType(ext);
       const parentId = assertFolderParent(project.id, request.query?.parentId);
       const bytes = request.body;
       if (!Buffer.isBuffer(bytes) || !bytes.length) throw new PublicError(400, '请选择非空文件。');
 
-      const counts = store.get(
-        `SELECT count(*) AS total,
-         count(CASE WHEN state IN ('uploading', 'parsing') THEN 1 END) AS pending
-         FROM knowledge_nodes WHERE project_id = ?`,
-        project.id
-      );
-      if (counts.total >= knowledgeNodeLimit) {
-        throw new PublicError(409, `每个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
-      }
-      if (counts.pending >= knowledgeConcurrentParseLimit) {
-        throw new PublicError(409, `该知识库同时最多解析 ${knowledgeConcurrentParseLimit} 个文件，请等待已有任务完成。`);
-      }
-
-      const image = embedder.multimodal && imageExtensions.has(ext) ? await prepareKnowledgeImage(bytes) : null;
-      const id = newId();
-      const relPath = join(project.id, id + ext);
-      const fullPath = safeBlobPath(blobRoot, relPath);
-      const now = Date.now();
-
-      await mkdir(join(blobRoot, project.id), { recursive: true });
-      await writeFile(fullPath, bytes);
-
-      store.run(
-        `INSERT INTO knowledge_nodes (id, project_id, parent_id, node_type, name, ext, mime, size, blob_path, state, created, updated)
-         VALUES (?, ?, ?, 'file', ?, ?, ?, ?, ?, 'uploading', ?, ?)`,
-        id, project.id, parentId, name, ext, mime, bytes.length, relPath, now, now
-      );
-
-      try {
-        const { batch, text } = image ? { text: '' } : await parser.submit(name, bytes);
-        if (batch) {
-          store.run(
-            "UPDATE knowledge_nodes SET state = 'parsing', batch = ?, updated = ? WHERE id = ?",
-            batch, Date.now(), id
-          );
-          store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
-          return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
-        }
-
-        // 写入本地提取的正文并尝试向量化入库
-        store.run(
-          "UPDATE knowledge_nodes SET content_md = ?, state = 'indexing', updated = ? WHERE id = ?",
-          text, Date.now(), id
-        );
-        try {
-          await indexKnowledgeNode({
-            store, vectorStore, embedder, newId,
-            projectId: project.id,
-            nodeId: id,
-            name,
-            text,
-            image,
-            expectedVersion: 1
-          });
-        } catch (indexError) {
-          const msg = indexError instanceof PublicError ? indexError.message : '向量化索引失败，请检查向量模型配置后重试。';
-          store.run("UPDATE knowledge_nodes SET state = 'failed', error = ?, updated = ? WHERE id = ?", msg, Date.now(), id);
-        }
-        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
-        return reply.code(201).send(store.get(`SELECT ${nodeColumns} FROM knowledge_nodes WHERE id = ?`, id));
-      } catch (error) {
-        store.run('DELETE FROM knowledge_nodes WHERE id = ?', id);
-        await rm(fullPath, { force: true });
-        if (error instanceof PublicError) throw error;
-        throw new PublicError(502, '上传或解析服务暂时不可用，请重试。');
-      }
+      return reply.code(201).send(await saveKnowledgeFile(project, { name, ext, parentId, bytes, keepOnParseFailure: htmlExtensions.has(ext) }));
     });
   });
 
@@ -553,4 +654,6 @@ export function registerKnowledgeRoutes(app, {
       complete
     });
   });
+
+  return { saveKnowledgeFile };
 }

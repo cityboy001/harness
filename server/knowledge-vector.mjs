@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import * as lancedb from '@lancedb/lancedb';
 import { PublicError, TransientModelError } from './models.mjs';
 
@@ -188,14 +189,16 @@ function embeddingEndpoint(baseUrl) {
   return url;
 }
 
-async function requestOpenAiEmbeddings({ baseUrl, apiKey, model }, input, signal) {
+async function requestOpenAiEmbeddings({ baseUrl, apiKey, model, request }, input, { signal, background }) {
   const endpoint = embeddingEndpoint(baseUrl);
-  const timeout = AbortSignal.timeout(45000);
+  const timeoutMs = background && model === knowledgeMultimodalEmbeddingModel ? 90000 : 45000;
+  const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
 
   let response;
+  let body;
   try {
-    response = await fetch(endpoint, {
+    response = await request(endpoint, {
       method: 'POST',
       signal: combined,
       headers: {
@@ -204,20 +207,23 @@ async function requestOpenAiEmbeddings({ baseUrl, apiKey, model }, input, signal
       },
       body: JSON.stringify({ model, input })
     });
-  } catch (error) {
+    body = await response.text();
+  } catch {
     signal?.throwIfAborted();
     throw new TransientModelError(502, combined.aborted ? '向量服务请求超时，请重试。' : '与向量服务的连接中断。');
   }
 
-  const body = await response.text();
   if ([401, 403].includes(response.status)) {
     throw new PublicError(422, '向量服务拒绝了请求，请检查 EMBEDDING_API_KEY 和模型权限。');
   }
   if (response.status === 402) {
     throw new PublicError(429, '向量服务账户余额不足，请前往服务商充值后重试。');
   }
-  if ([429, 503, 504].includes(response.status)) {
-    throw new TransientModelError(response.status, '向量服务暂时无法接收请求，请稍后重试。');
+  if ([429, 502, 503, 504].includes(response.status)) {
+    const header = response.headers.get('Retry-After');
+    const retryAfter = !header ? 0 : /^\d+$/.test(header) ? Number(header) * 1000
+      : Math.max(0, Date.parse(header) - Date.now()) || 0;
+    throw new TransientModelError(response.status, '向量服务暂时无法接收请求，请稍后重试。', retryAfter);
   }
   if (response.status !== 200) {
     throw new PublicError(502, '向量服务返回 HTTP ' + response.status + '，请检查 EMBEDDING_BASE_URL 与 EMBEDDING_MODEL。');
@@ -243,12 +249,12 @@ async function requestOpenAiEmbeddings({ baseUrl, apiKey, model }, input, signal
 /**
  * 创建 OpenAI 兼容 Embedding 客户端；支持测试注入自定义 embedder。
  */
-export function makeEmbeddingClient({ baseUrl, apiKey, model, embedder } = {}) {
+export function makeEmbeddingClient({ baseUrl, apiKey, model, embedder, request = fetch } = {}) {
   const configured = Boolean(embedder || (baseUrl && apiKey && model));
   return {
     enabled: configured,
     multimodal: model === knowledgeMultimodalEmbeddingModel,
-    async embed(texts, { signal } = {}) {
+    async embed(texts, { signal, background = false } = {}) {
       if (!texts.length) return [];
       if (!configured) {
         throw new PublicError(503, '平台尚未配置向量模型（请在环境变量中设置 EMBEDDING_BASE_URL、EMBEDDING_API_KEY、EMBEDDING_MODEL）。');
@@ -265,7 +271,16 @@ export function makeEmbeddingClient({ baseUrl, apiKey, model, embedder } = {}) {
       for (let i = 0; i < texts.length; i += batchSize) {
         signal?.throwIfAborted();
         const slice = texts.slice(i, i + batchSize);
-        const batchVectors = await requestOpenAiEmbeddings({ baseUrl, apiKey, model }, slice, signal);
+        const config = { baseUrl, apiKey, model, request };
+        const options = { signal, background };
+        let batchVectors;
+        try {
+          batchVectors = await requestOpenAiEmbeddings(config, slice, options);
+        } catch (error) {
+          if (!background || !(error instanceof TransientModelError) || error.retryAfter > 10000) throw error;
+          await wait(Math.max(1000, error.retryAfter), undefined, { signal });
+          batchVectors = await requestOpenAiEmbeddings(config, slice, options);
+        }
         vectors.push(...batchVectors);
       }
       return vectors;
@@ -410,9 +425,9 @@ export function openKnowledgeVectorStore(dataDir, { model } = {}) {
       });
     },
 
-    async searchVectors({ projectId, nodeIds, queryVector, limit = 24 }) {
+    async searchVectors({ projectId, nodeIds, chunkIds, queryVector, limit = 24 }) {
       assertSafeId(projectId, '知识库');
-      if (!nodeIds?.length || !queryVector?.length) return [];
+      if (!nodeIds?.length || !queryVector?.length || chunkIds?.length === 0) return [];
       const safeIds = nodeIds.map((id) => assertSafeId(id, '节点'));
       const tableName = prefix + queryVector.length;
       const db = await getDb();
@@ -420,12 +435,14 @@ export function openKnowledgeVectorStore(dataDir, { model } = {}) {
       if (!names.includes(tableName)) return [];
       const table = await getTable(tableName);
 
-      if (safeIds.length <= 400) {
-        const inList = safeIds.map((id) => `'${id}'`).join(', ');
+      if (chunkIds || safeIds.length <= 400) {
+        const column = chunkIds ? 'chunk_id' : 'node_id';
+        const ids = chunkIds ? chunkIds.map(id => assertSafeId(id, '切片')) : safeIds;
+        const inList = ids.map((id) => `'${id}'`).join(', ');
         const rows = await table
           .vectorSearch(queryVector)
           .distanceType('cosine')
-          .where(`project_id = '${projectId}' AND node_id IN (${inList})`)
+          .where(`project_id = '${projectId}' AND ${column} IN (${inList})`)
           .select(['chunk_id', 'node_id', 'chunk_index', '_distance'])
           .limit(limit)
           .toArray();

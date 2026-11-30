@@ -9,6 +9,7 @@ import { createApp } from '../server/app.mjs';
 import { browserTest } from '../server/browser-runner.mjs';
 import { demoCompletion } from '../server/demo.mjs';
 import { isPublicAddress, parseEndpoint } from '../server/models.mjs';
+import { inspectPreviewData } from '../server/preview-data.mjs';
 
 const origin = 'http://localhost:3000';
 const passed = (actions) => ({ status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) });
@@ -475,6 +476,71 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   assert.equal((await request('GET', project, undefined, newSession)).statusCode, 404);
 });
 
+test('starting a preview switches projects for its owner at capacity and preserves preview data', async (t) => {
+  const data = await mkdtemp(join(tmpdir(), 'builder-preview-switch-'));
+  const app = await createApp({ data, origin, demo: true, maxPreviews: 2 });
+  t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  const request = (method, path, payload, cookie) => app.inject({
+    method, url: '/api/' + path, payload, headers: { origin, ...(cookie && { cookie }) }
+  });
+  async function register(name) {
+    const response = await request('POST', 'register', { name, password: 'preview-test' });
+    assert.equal(response.statusCode, 201, response.body);
+    return response.headers['set-cookie'].split(';')[0];
+  }
+  const owner = await register('preview-owner');
+  const other = await register('preview-other');
+  async function build(name, cookie) {
+    const created = await request('POST', 'projects', { name }, cookie);
+    assert.equal(created.statusCode, 201, created.body);
+    const path = 'projects/' + created.json().id;
+    const result = await request('POST', path + '/generate', { prompt: '生成待办网站', modelId: 'demo' }, cookie);
+    assert.equal(result.statusCode, 202, result.body);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const snapshot = (await request('GET', path, undefined, cookie)).json();
+      if (snapshot.messages[0].state !== 'running') {
+        assert.equal(snapshot.messages[0].state, 'complete', snapshot.messages[0].response);
+        return { path, ...snapshot.project };
+      }
+      await delay(30);
+    }
+    assert.fail('Generation did not finish');
+  }
+  const first = await build('项目 A', owner);
+  const second = await build('项目 B', owner);
+  const third = await build('其他账号项目', other);
+  assert.equal(first.preview, 'running');
+  assert.equal(second.preview, 'stopped');
+  assert.equal(third.preview, 'running');
+
+  const task = await request('POST', first.path + '/preview/request', {
+    method: 'POST', path: '/api/tasks', body: { title: '切换后保留' }, revision: first.revision
+  }, owner);
+  assert.equal(task.json().status, 201);
+  const secondStarted = await request('POST', second.path + '/preview/start', {}, owner);
+  assert.equal(secondStarted.statusCode, 200, secondStarted.body);
+  assert.equal(secondStarted.json().preview, 'running');
+  assert.equal((await request('GET', first.path, undefined, owner)).json().project.preview, 'stopped');
+  assert.equal((await request('GET', third.path, undefined, other)).json().project.preview, 'running');
+
+  const firstStarted = await request('POST', first.path + '/preview/start', {}, owner);
+  assert.equal(firstStarted.statusCode, 200, firstStarted.body);
+  assert.equal(firstStarted.json().preview, 'running');
+  assert.equal((await request('GET', second.path, undefined, owner)).json().project.preview, 'stopped');
+  const tasks = await request('POST', first.path + '/preview/request', {
+    method: 'GET', path: '/api/tasks', revision: first.revision
+  }, owner);
+  assert.equal(tasks.json().body[0].title, '切换后保留');
+
+  const projects = [first, second];
+  const simultaneous = await Promise.all(projects.map(({ path }) => request('POST', path + '/preview/start', {}, owner)));
+  for (const response of simultaneous) assert.equal(response.statusCode, 200, response.body);
+  const statuses = await Promise.all(projects.map(async ({ path }) =>
+    (await request('GET', path, undefined, owner)).json().project.preview));
+  assert.deepEqual(statuses.sort(), ['running', 'stopped']);
+  assert.equal((await request('GET', third.path, undefined, other)).json().project.preview, 'running');
+});
+
 test('compatible endpoints accept only public HTTPS destinations', () => {
   for (const address of ['127.0.0.1', '10.20.30.40', '169.254.169.254', '100.100.100.200', '198.18.0.1', '::1', '::ffff:127.0.0.1', '3fff::1', '2001:db8::1']) {
     assert.equal(isPublicAddress(address), false, address);
@@ -522,6 +588,67 @@ test('zero daily limits allow generation after previous usage', async (t) => {
     });
     assert.equal(result.statusCode, 202, result.body);
   }
+});
+
+test('the Agent reads its current preview database and excludes record values from the tool trace', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'builder-preview-data-'));
+  const observed = [];
+  const app = await createApp({ data, origin, deepseekKey: 'fixture', demo: true,
+    async completion(_model, messages, _tokens, { tools }) {
+      assert.ok(tools.some(({ function: tool }) => tool.name === 'inspect_preview_data'));
+      const results = messages.filter(({ role }) => role === 'tool');
+      if (results.length) observed.push(JSON.parse(results.at(-1).content));
+      const args = [{}, { collection: 'tasks', limit: 1 }, { collection: 'tasks', offset: 1, limit: 1 }];
+      if (results.length === args.length) return '{"answer":"已查看当前预览的数据。"}';
+      return { message: { tool_calls: [{ id: 'preview-data-' + results.length, type: 'function',
+        function: { name: 'inspect_preview_data', arguments: JSON.stringify(args[results.length]) } }] } };
+    }
+  });
+  t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  let cookie;
+  const request = (method, path, payload) => app.inject({
+    method, url: '/api/' + path, payload, headers: { origin, ...(cookie && { cookie }) }
+  });
+  cookie = (await request('POST', 'register', { name: 'preview-data-owner', password: 'preview-data-test' })).headers['set-cookie'].split(';')[0];
+  const path = 'projects/' + (await request('POST', 'projects', { name: '预览数据库' })).json().id;
+  async function generate(prompt, modelId) {
+    const started = await request('POST', path + '/generate', { prompt, modelId });
+    assert.equal(started.statusCode, 202, started.body);
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const snapshot = (await request('GET', path)).json();
+      const message = snapshot.messages.find(item => item.id === started.json().id);
+      if (message?.state !== 'running') {
+        assert.equal(message?.state, 'complete', message?.response);
+        return { project: snapshot.project, message };
+      }
+      await delay(25);
+    }
+    assert.fail('Generation did not finish');
+  }
+  const { project } = await generate('生成待办网站', 'demo');
+  for (const title of ['仅模型可读的第一条', '仅模型可读的第二条']) {
+    const result = await request('POST', path + '/preview/request', {
+      revision: project.revision, method: 'POST', path: '/api/tasks', body: { title }
+    });
+    assert.equal(result.json().status, 201, result.body);
+  }
+  const { message } = await generate('查看当前预览中的待办数据', 'platform');
+  assert.deepEqual(observed[0].collections, [{ name: 'tasks', recordCount: 2 }]);
+  assert.equal(observed[0].version, 'published');
+  assert.ok(observed[1].fields.some(({ name, types }) => name === 'title' && types.includes('string')));
+  assert.equal(observed[1].records[0].title, '仅模型可读的第一条');
+  assert.equal(observed[1].nextOffset, 1);
+  assert.equal(observed[2].records[0].title, '仅模型可读的第二条');
+  assert.equal(observed[2].nextOffset, null);
+  const trace = (await request('GET', path + '/messages/' + message.id + '/trace')).json();
+  assert.equal(trace.tools.length, 3);
+  assert.doesNotMatch(JSON.stringify(trace.tools), /仅模型可读/);
+  assert.equal(JSON.parse(trace.tools[1].result).returnedRecords, 1);
+  const directory = join(data, 'previews');
+  assert.throws(() => inspectPreviewData(directory, project.revision, { sql: 'DELETE FROM records' }), /只支持/);
+  assert.throws(() => inspectPreviewData(directory, '../platform', {}), /没有可查看/);
+  const id = observed[2].records[0].id;
+  assert.equal(inspectPreviewData(directory, project.revision, { collection: 'tasks', recordId: id }).records[0].id, id);
 });
 
 test('the agent opens and closes the workspace preview without changing the published revision', async t => {

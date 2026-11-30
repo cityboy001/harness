@@ -73,9 +73,12 @@ export function openStore(root, encryptionKey) {
     CREATE TABLE IF NOT EXISTS agent_tool_calls (
       id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
       tool_name TEXT NOT NULL, arguments TEXT NOT NULL, result TEXT, error TEXT,
-      state TEXT NOT NULL, started_at INTEGER NOT NULL, elapsed_ms INTEGER
+      state TEXT NOT NULL, started_at INTEGER NOT NULL, elapsed_ms INTEGER, agent TEXT
     );
     CREATE INDEX IF NOT EXISTS agent_tool_call_list ON agent_tool_calls(message_id, started_at);
+    CREATE TABLE IF NOT EXISTS agent_error_dismissals (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS generation_runs (
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
@@ -103,6 +106,10 @@ export function openStore(root, encryptionKey) {
     );
     CREATE TABLE IF NOT EXISTS knowledge_projects (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS default_knowledge_projects (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL UNIQUE REFERENCES knowledge_projects(project_id) ON DELETE CASCADE
     );
     DROP TABLE IF EXISTS knowledge_files;
     CREATE TABLE IF NOT EXISTS knowledge_nodes (
@@ -179,6 +186,28 @@ export function openStore(root, encryptionKey) {
   if (!messageColumns.has('agent_started_at')) db.exec('ALTER TABLE messages ADD COLUMN agent_started_at INTEGER');
   if (!messageColumns.has('agent_elapsed_ms')) db.exec('ALTER TABLE messages ADD COLUMN agent_elapsed_ms INTEGER');
   if (!messageColumns.has('chat_id')) db.exec('ALTER TABLE messages ADD COLUMN chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE');
+  if (!db.prepare('PRAGMA table_info(agent_tool_calls)').all().some(({ name }) => name === 'agent')) {
+    db.exec('ALTER TABLE agent_tool_calls ADD COLUMN agent TEXT');
+  }
+  const knowledgeColumns = new Set(db.prepare('PRAGMA table_info(knowledge_nodes)').all().map(({ name }) => name));
+  if (!knowledgeColumns.has('image_ocr')) db.exec('ALTER TABLE knowledge_nodes ADD COLUMN image_ocr INTEGER NOT NULL DEFAULT 0');
+  const chatColumns = new Set(db.prepare('PRAGMA table_info(project_chats)').all().map(({ name }) => name));
+  if (!chatColumns.has('document_id')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE project_chats ADD COLUMN document_id TEXT REFERENCES knowledge_nodes(id) ON DELETE CASCADE;
+      INSERT INTO project_chats (id, project_id, created, document_id)
+        SELECT n.id, n.project_id, min(m.created), n.id FROM knowledge_nodes n
+        JOIN messages m ON m.project_id = n.project_id
+        JOIN agent_run_context c ON c.message_id = m.id AND json_extract(c.context, '$.documentId') = n.id
+        WHERE n.node_type = 'doc' GROUP BY n.id;
+      UPDATE messages SET chat_id = (
+        SELECT json_extract(context, '$.documentId') FROM agent_run_context WHERE message_id = messages.id
+      ) WHERE EXISTS (
+        SELECT 1 FROM agent_run_context c JOIN project_chats d ON d.document_id = json_extract(c.context, '$.documentId')
+        WHERE c.message_id = messages.id AND d.project_id = messages.project_id
+      );
+      COMMIT;`);
+  }
   db.exec('CREATE INDEX IF NOT EXISTS chat_message_history ON messages(project_id, chat_id, created)');
   const attachmentColumns = new Set(db.prepare('PRAGMA table_info(chat_attachments)').all().map(({ name }) => name));
   if (!attachmentColumns.has('message_id')) {
@@ -187,6 +216,10 @@ export function openStore(root, encryptionKey) {
   if (!attachmentColumns.has('thumbnail')) {
     db.exec('ALTER TABLE chat_attachments ADD COLUMN thumbnail TEXT');
   }
+  if (!attachmentColumns.has('image_mime')) db.exec('ALTER TABLE chat_attachments ADD COLUMN image_mime TEXT');
+  if (!attachmentColumns.has('image_bytes')) db.exec('ALTER TABLE chat_attachments ADD COLUMN image_bytes BLOB');
+  const modelColumns = new Set(db.prepare('PRAGMA table_info(models)').all().map(({ name }) => name));
+  if (!modelColumns.has('image_input')) db.exec("ALTER TABLE models ADD COLUMN image_input TEXT NOT NULL DEFAULT 'auto'");
   db.exec('CREATE INDEX IF NOT EXISTS chat_attachment_message ON chat_attachments(message_id)');
   db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '上传被中断，请重新上传。' WHERE state = 'uploading'");
   db.exec("UPDATE knowledge_nodes SET state = 'failed', error = '向量索引被重启中断，请重新索引。' WHERE state = 'indexing'");

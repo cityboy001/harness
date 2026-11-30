@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { Bold, Download, FileText, List, LoaderCircle, Pencil } from 'lucide-vue-next';
-import { api, message, type ResearchReport } from './api';
+import { api, message, type ArtifactSelection, type ResearchReport } from './api';
+import TextSelectionAction from './TextSelectionAction.vue';
+import { reportSelectionPosition } from './selection-position';
 
 const props = defineProps<{ projectId: string; reportId: string }>();
+const emit = defineEmits<{ reference: [selection: ArtifactSelection] }>();
 const path = computed(() => props.reportId ? 'projects/' + props.projectId + '/reports/' + props.reportId : '');
 const report = ref<ResearchReport | null>(null);
 const editor = ref<HTMLElement | null>(null);
+const preview = ref<HTMLElement>();
 const editing = ref(false);
 const loading = ref(false);
 const saving = ref(false);
@@ -33,6 +37,14 @@ async function loadReport(target: string) {
   }
 }
 watch(path, loadReport, { immediate: true });
+
+function reference(text: string, range: Range) {
+  const position = preview.value && reportSelectionPosition(preview.value, range);
+  if (!position || !report.value) return;
+  const label = position.start === position.end ? '报告第 ' + (position.start + 1) + ' 块'
+    : '报告第 ' + (position.start + 1) + '–' + (position.end + 1) + ' 块';
+  emit('reference', { ...position, text, label, kind: 'report', artifactId: props.reportId, version: report.value.version });
+}
 
 function startEditing() {
   if (!report.value) return;
@@ -141,13 +153,14 @@ async function saveAndDownload() {
             @auxclick="($event.target as Element).closest('a') && $event.preventDefault()"
             @keydown.ctrl.s.prevent="save" @keydown.meta.s.prevent="save"></article>
         </template>
-        <article v-else class="report-content" v-html="report.html"></article>
+        <article v-else ref="preview" class="report-content" v-html="report.html"></article>
       </div>
       <div v-else-if="!path" class="empty-preview">
         <span class="large-icon"><FileText :size="26" /></span>
         <h2>选择一份报告</h2><p>点击对话里的报告链接，在这里预览、编辑和导出。</p>
       </div>
     </div>
+    <TextSelectionAction :root="preview" :disabled="editing" @reference="reference" />
   </section>
 </template>
 

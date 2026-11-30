@@ -87,14 +87,9 @@ test('file reader enforces batch, call count, unique file count and UTF-8 byte l
     await t.test(name, async () => {
       const manifest = { ...files, ...Object.fromEntries(paths.map((path) => [path, 'x'])), ...sources };
       const calls = inputs.map((batch, index) => call('batch-' + index, 'read_files', { paths: batch }));
-      let submitted = 0;
       await buildWebsite(model, 'Read the source.', manifest, async (_config, messages) => {
-        if (submitted < calls.length) {
-          const next = calls.slice(submitted, submitted + 4);
-          submitted += next.length;
-          return tools(...next);
-        }
         const results = toolResults(messages);
+        if (!results.length) return tools(...calls);
         assert.deepEqual(results.map(([id]) => id), calls.map(({ id }) => id));
         check(results.map(([, value]) => value));
         return done;
@@ -104,13 +99,12 @@ test('file reader enforces batch, call count, unique file count and UTF-8 byte l
 });
 
 test('tool dispatcher rejects an entire invalid batch before calling any valid tool', async (t) => {
-  const preview = call('preview', 'test_preview', { actions: [{ action: 'inspect' }] });
+  const preview = call('preview', 'run_playwright', { actions: [{ action: 'inspect' }] });
   for (const [name, batch] of [
     ['duplicate id', [preview, { ...preview }]],
     ['empty id', [preview, { ...preview, id: '' }]],
     ['unknown tool', [preview, call('unknown', 'other_tool', {})]],
-    ['known but unavailable tool', [preview, call('history', 'search_project_history', { query: 'test' })]],
-    ['5 calls', Array.from({ length: 5 }, (_, index) => ({ ...preview, id: 'call-' + index }))]
+    ['known but unavailable tool', [preview, call('history', 'search_project_history', { query: 'test' })]]
   ]) {
     await t.test(name, async () => {
       let modelCalls = 0;
@@ -151,6 +145,17 @@ test('browser actions validate and normalize all supported operation arguments',
   assert.equal(previewActions(Array(20).fill(valid[0])).length, 20);
   const longest = { action: 'assert_text', selector: 'x'.repeat(240), value: 'x'.repeat(300) };
   assert.equal(previewActionError([longest, { ...valid[7], minCount: 500 }]), null);
+  const align = { ...layout, metric: 'topAlignment', comparison: 'equals', tolerance: 1 };
+  assert.equal(previewActionError([align]), null);
+  assert.equal(previewActions([align])[0].limit, 0);
+  const shortcut = { action: 'press', value: 'n' };
+  assert.deepEqual(JSON.parse(JSON.stringify(previewActions([shortcut]))), [shortcut]);
+  assert.match(previewActionError([{ ...align, metric: 'horizontalGap' }]), /limit/);
+  const inset = { ...layout, metric: 'leftInset', reference: ' #toolbar ' };
+  assert.equal(previewActionError([inset]), null);
+  assert.equal(previewActions([inset])[0].reference, undefined);
+  const width = { ...layout, metric: 'widthDifference', comparison: 'min', limit: 1 };
+  assert.deepEqual(JSON.parse(JSON.stringify(previewActions([width]))), [width]);
   for (const [name, input, expected] of [
     ['not an array', {}, /步骤数组/], ['empty', [], /步骤数量/], ['21 steps', Array(21).fill(valid[0]), /步骤数量/],
     ['null step', [null], /必须是包含 action 的对象/], ['unknown action', [{ action: 'wait' }], /wait/],
@@ -171,6 +176,7 @@ test('browser actions validate and normalize all supported operation arguments',
     ['directional layout with fabricated limit', [{ ...layout, comparison: 'not_increase', limit: 1 }], /not_increase.*省略 limit/],
     ['directional layout with tolerance', [{ ...layout, comparison: 'not_increase', tolerance: 1 }], /tolerance.*equals/],
     ['inset with reference', [{ ...layout, metric: 'rightInset' }], /rightInset.*省略 reference/],
+    ['width comparison without a reference', [{ ...width, reference: undefined }], /widthDifference.*需要 reference/],
     ['absolute layout without a threshold', [{ ...layout, comparison: 'min' }], /limit/],
     ['invalid acceptance ID', [{ ...layout, acceptanceId: 'Gap!' }], /acceptanceId/]
   ]) {
@@ -192,12 +198,12 @@ test('preview calls pass the exact merged draft and return failed and passed ste
   const result = await buildWebsite(model, 'Add gallery loading.', files, async (_config, messages, _budget, options) => {
     const results = toolResults(messages);
     if (!results.length) {
-      assert.ok(options.tools.some((tool) => tool.function.name === 'test_preview'));
-      return tools(call('draft', 'test_preview', { actions: browserActions, changes }));
+      assert.ok(options.tools.some((tool) => tool.function.name === 'run_playwright'));
+      return tools(call('draft', 'run_playwright', { actions: browserActions, changes }));
     }
     assert.deepEqual(results[0], ['draft', { ...failed, candidate: 'candidate-1' }]);
     if (results.length === 1) {
-      return tools(call('retest', 'test_preview', { actions: browserActions, candidate: results[0][1].candidate }));
+      return tools(call('retest', 'run_playwright', { actions: browserActions, candidate: results[0][1].candidate }));
     }
     assert.deepEqual(results[1], ['retest', { ...passed, candidate: 'candidate-1' }]);
     return '{"candidate":"candidate-1","summary":"Gallery"}';
@@ -213,14 +219,25 @@ test('preview calls pass the exact merged draft and return failed and passed ste
   assert.equal(Object.hasOwn(files, 'gallery.js'), false);
 });
 
+test('a successful screenshot cannot replace a failed candidate assertion', async () => {
+  const browser = createBrowserTools(async (_files, [{ action }]) => action === 'screenshot'
+    ? { status: 'passed', steps: [{ action, ok: true }] }
+    : { status: 'failed', steps: [{ action, ok: false, error: 'Required text is missing' }] },
+  undefined, (input) => ({ files: input.files }), AbortSignal.timeout(1000));
+  const { candidate } = await browser.call({ files, actions: [{ action: 'assert_text', value: 'Required text' }] });
+  const capture = await browser.call({ candidate, actions: [{ action: 'screenshot' }] });
+  assert.equal(capture.status, 'passed');
+  await assert.rejects(browser.finish(candidate, { summary: 'Saved' }), /Required text is missing/);
+});
+
 test('invalid preview inputs are rejected before building or opening a candidate', async (t) => {
   const actions = [{ action: 'inspect' }];
   for (const [name, prior, input, expected] of [
     ['missing actions', undefined, { files }, /步骤数组/],
-    ['more than one draft field', undefined, { actions, files, candidate: 'candidate-1' }, /one draft field/],
-    ['new project with incremental changes', undefined, { actions, changes: files }, /one draft field/],
-    ['existing project with full replacement', files, { actions, files }, /one draft field/],
-    ['unknown candidate', files, { actions, candidate: 'candidate-99' }, /unknown/],
+    ['full draft with edits', undefined, { actions, files, edits: [] }, /files 仅用于/],
+    ['new project with incremental changes', undefined, { actions, changes: files }, /需要已有项目或候选/],
+    ['existing project with full replacement', files, { actions, files }, /files 仅用于/],
+    ['unknown candidate', files, { actions, candidate: 'candidate-99' }, /候选版本不存在/],
     ['missing first draft', undefined, { actions }, /needs draft files/]
   ]) {
     await t.test(name, async () => {
@@ -238,7 +255,7 @@ test('a preview tool call reports invalid draft files to the model without runni
   await buildWebsite(model, 'Add a gallery.', files, async (_config, messages) => {
     const results = toolResults(messages);
     if (!results.length) {
-      return tools(call('bad-draft', 'test_preview', {
+      return tools(call('bad-draft', 'run_playwright', {
         actions: [{ action: 'inspect' }], changes: { '../invalid.js': 'invalid path' }
       }));
     }
@@ -249,6 +266,29 @@ test('a preview tool call reports invalid draft files to the model without runni
     assert.equal(Object.hasOwn(result, 'candidate'), false);
     return done;
   }, { maxTokens, testBrowser() { assert.fail('Invalid draft cannot open the browser'); } });
+});
+
+test('acceptance caches passing cases for the same candidate and never transfers proof to a new candidate', async () => {
+  const calls = [];
+  let mobilePassed = false;
+  const browser = createBrowserTools(async (candidate, [{ action }], _signal, { viewport }) => {
+    calls.push([candidate['index.html'], viewport.width]);
+    const ok = viewport.width !== 375 || mobilePassed;
+    return { status: ok ? 'passed' : 'failed', steps: [{ action, ok, error: ok ? undefined : '手机端未通过' }] };
+  }, files, undefined, AbortSignal.timeout(3000), false, { requireAcceptance: true });
+  const candidate = browser.stage(files);
+  const actions = [{ action: 'assert_text', value: '项目内容' }];
+  const checks = [{ actions }, { actions, viewport: { width: 375, height: 812 } }];
+  assert.equal((await browser.verify(candidate, [{ actions: [{ action: 'inspect' }] }])).status, 'invalid');
+  assert.equal((await browser.verify(candidate, checks)).status, 'failed');
+  await assert.rejects(browser.finish(candidate, { summary: '检查' }), /尚未通过必需/);
+  assert.match((await browser.verify(candidate, checks.slice(0, 1))).error, /375 × 812.*必需验收/);
+  mobilePassed = true;
+  assert.equal((await browser.verify(candidate, checks)).status, 'passed');
+  assert.equal((await browser.finish(candidate, { summary: '检查' })).files, files);
+  const newer = browser.stage({ ...files, 'index.html': '<h1>New candidate</h1>' });
+  await assert.rejects(browser.finish(newer, { summary: '检查' }), /尚未通过必需/);
+  assert.deepEqual(calls.map(([, width]) => width), [1050, 375, 375]);
 });
 
 test('preview distinguishes unavailable, exhausted, and a different untested final version', async () => {

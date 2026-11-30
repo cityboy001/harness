@@ -10,6 +10,8 @@ import { createApp } from '../server/app.mjs';
 import { showReportCharts } from '../server/report-charts.mjs';
 import { cleanReport } from '../server/research.mjs';
 import { runResearchCode } from '../server/research-code.mjs';
+import { PublicError } from '../server/models.mjs';
+import { readUserWebLinks } from '../server/web-research.mjs';
 
 const sourceUrl = 'https://example.org/research';
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
@@ -59,7 +61,7 @@ async function fixture(t, { direct = false } = {}) {
         assert.ok(context.recentDialogue.some(({ answer }) => answer === '上一份报告引用了官方资料。'));
         return '我说上一份报告引用了官方资料。';
       }
-      assert.deepEqual(tools.map(({ function: fn }) => fn.name), direct ? ['run_code'] : ['search_web', 'read_web_page', 'run_code']);
+      assert.deepEqual(tools.map(({ function: fn }) => fn.name), direct ? ['run_code', 'ask_user'] : ['search_web', 'read_web_page', 'run_code', 'ask_user']);
       const results = messages.filter(({ role }) => role === 'tool');
       if (direct) {
         if (!results.length) return toolCall('run_code', { source: `
@@ -128,6 +130,79 @@ test('research workspace handles a greeting and contextual follow-ups as ordinar
     assert.ok(reply.response);
     assert.deepEqual(reply.agent_events, []);
   }
+});
+
+test('user links are read before the model, preserve parameters, and surface read errors', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'workbench-direct-links-'));
+  const origin = 'http://localhost:3000';
+  const good = 'https://example.org/wiki.pl?if=gb&chapter=120416&ref=a%2Bb(c)';
+  const blocked = 'https://example.org/blocked?chapter=120416';
+  const reads = [];
+  let modelCalls = 0;
+  const app = await createApp({
+    data, origin, deepseekKey: 'fixture',
+    async searchWeb() { assert.fail('Direct links must not require search'); },
+    async readResearchPage(url) {
+      reads.push(url);
+      if (url === blocked) throw new PublicError(502, '网站拒绝访问（HTTP 403）。');
+      assert.equal(url, good);
+      return { url, text: '这是目标网页的实际正文。' };
+    },
+    async completion(_model, messages) {
+      const request = messages.at(-1).content;
+      if (++modelCalls === 1) {
+        assert.deepEqual(reads, [good]);
+        assert.ok(request.includes(good));
+        assert.match(request, /这是目标网页的实际正文/);
+        return '<h1>资料摘要</h1><p>来自原文。</p><p><a href="' + good + '">原网页</a></p>';
+      }
+      assert.deepEqual(reads, [good, blocked]);
+      assert.ok(request.includes(blocked));
+      assert.match(request, /HTTP 403/);
+      return '无法总结该网页。';
+    }
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  let cookie;
+  const request = (method, path, payload) => app.inject({
+    method, url: '/api/' + path, payload, headers: { origin, ...(cookie && { cookie }) }
+  });
+  const register = await request('POST', 'register', { name: 'direct-links', password: 'test-password' });
+  cookie = register.headers['set-cookie'].split(';')[0];
+  async function submit(kind, prompt) {
+    const project = 'projects/' + (await request('POST', 'projects', { name: kind, kind })).json().id;
+    const start = await request('POST', project + '/generate', { prompt });
+    assert.equal(start.statusCode, 202, start.body);
+    const { id } = start.json();
+    let row;
+    for (let i = 0; i < 100; i++) {
+      row = (await request('GET', project)).json().messages.find(message => message.id === id);
+      if (row?.state !== 'running') break;
+      await delay(20);
+    }
+    assert.equal(row?.state, 'complete', row?.response);
+    const trace = (await request('GET', project + '/messages/' + id + '/trace')).json();
+    assert.deepEqual(trace.tools.map(step => step.name), ['read_web_page']);
+    return { row, trace };
+  }
+  const report = await submit('research', '请读[原文](' + good + ')，给我一份报告。');
+  assert.equal(report.row.result_type, 'report');
+  assert.equal(JSON.parse(report.trace.tools[0].arguments).url, good);
+  const denied = await submit('knowledge', '请读这个网页：<' + blocked + '>。');
+  assert.match(denied.row.response, /网站拒绝访问（HTTP 403）/);
+  assert.ok(denied.row.response.includes(blocked));
+  assert.equal(denied.trace.tools[0].state, 'failed');
+});
+
+test('direct webpage reading reports blocked local addresses and unsupported protocols', async () => {
+  const pages = await readUserWebLinks('https://127.0.0.1/example 和 http://example.org/?q=1', {
+    signal: new AbortController().signal
+  });
+  assert.match(pages[0].error, /公网 IP/);
+  assert.match(pages[1].error, /公开 HTTPS/);
 });
 
 test('research saves a private, editable report per turn and exports the saved HTML', async (t) => {
@@ -202,7 +277,7 @@ test('ReAct can calculate from a public API and cite it without a search configu
     if (snapshot.messages[0].state !== 'running') {
       assert.equal(snapshot.messages[0].state, 'complete', snapshot.messages[0].response);
       assert.deepEqual(snapshot.messages[0].agent_events.map(({ detail }) => detail), [
-        'run_code', '正在执行调研代码…', '正在访问 example.org'
+        '读取网页 · read_web_page', '正在读取用户提供的网页', 'run_code', '正在执行调研代码…', '正在访问 example.org'
       ]);
       const report = (await request('GET', project + '/reports/' + id, undefined, owner)).json();
       assert.match(report.html, /合计 42/);
@@ -272,6 +347,46 @@ test('the research workspace opens its conversation link, saves edits, and downl
     assert.equal(await reportLink.getAttribute('aria-current'), 'true');
     assert.equal(await title.evaluate(element => getComputedStyle(element).color), 'rgb(255, 255, 255)');
     assert.equal(await page.locator('.report-bar meter').evaluate(element => element.value), 42);
+    await title.evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    await page.getByRole('button', { name: '引用到对话' }).click();
+    assert.match(await page.locator('.composer .kb-selection-chip').innerText(), /报告第 1 块[\s\S]*调研结论/);
+    await page.getByRole('button', { name: '移除选区引用' }).click();
+
+    await page.locator('.report-content').evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    await page.getByRole('button', { name: '引用到对话' }).click();
+    const quote = page.locator('.composer .artifact-selection-reference');
+    for (const width of [1250, 800]) {
+      await page.setViewportSize({ width, height: 800 });
+      const layout = await quote.evaluate(element => {
+        const summary = element.querySelector('.kb-selection-summary');
+        const remove = element.querySelector('.kb-selection-remove');
+        const composer = element.closest('.composer');
+        return {
+          truncated: summary.scrollWidth > summary.clientWidth && getComputedStyle(summary).textOverflow === 'ellipsis',
+          fits: element.getBoundingClientRect().right <= composer.getBoundingClientRect().right,
+          separated: summary.getBoundingClientRect().right <= remove.getBoundingClientRect().left
+        };
+      });
+      assert.deepEqual(layout, { truncated: true, fits: true, separated: true });
+    }
+    await page.setViewportSize({ width: 1250, height: 800 });
+    const expectedQuote = await quote.locator('.kb-selection-summary').textContent();
+    await quote.locator('.kb-selection-chip').hover();
+    assert.equal(await page.getByRole('tooltip').locator('p').textContent(), expectedQuote);
+    await page.getByRole('button', { name: '移除选区引用' }).click();
+
     const reportViewport = page.getByRole('region', { name: '报告预览' });
     const toolbar = await page.locator('.topbar').boundingBox();
     assert.ok(await reportViewport.evaluate(element => element.scrollHeight > element.clientHeight));
@@ -305,4 +420,20 @@ test('the research workspace opens its conversation link, saves edits, and downl
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await reportViewport.evaluate(element =>
       element.scrollHeight > element.clientHeight && element.clientHeight <= Math.ceil(innerHeight * .7)));
+    await page.setViewportSize({ width: 1250, height: 800 });
+    await title.evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+    });
+    await page.getByRole('button', { name: '引用到对话' }).click();
+    await page.getByLabel('调研主题').fill('解释引用的标题');
+    await page.getByRole('button', { name: '发送' }).click();
+    const sentQuote = page.locator('.user-message .kb-selection-chip');
+    await sentQuote.waitFor();
+    await quote.waitFor({ state: 'detached' });
+    await page.reload();
+    await sentQuote.hover();
+    assert.equal(await page.getByRole('tooltip').locator('p').textContent(), '调研结论');
   });

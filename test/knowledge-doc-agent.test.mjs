@@ -53,6 +53,7 @@ test('document Agent saves edits and indexes content, keeps untouched blocks, an
   const base = '/projects/' + project.id;
   const node = (await request('POST', base + '/knowledge/docs', { name: '原始文档' })).json();
   const docPath = base + '/knowledge/items/' + node.id;
+  const documentChat = base + '?chat=' + node.id;
   const untouched = { type: 'paragraph', content: [{ type: 'text', text: '保留的内容', marks: [{ type: 'bold' }] }] };
   async function reset() {
     const saved = await request('PUT', docPath + '/doc', { contentJson: { type: 'doc', content: [paragraph('原始内容'), untouched] }, contentMd: '原始内容\n\n保留的内容' });
@@ -62,7 +63,7 @@ test('document Agent saves edits and indexes content, keeps untouched blocks, an
     const generated = await request('POST', base + '/generate', { modelId: 'platform', prompt: '把第一段改成标题', documentId: node.id, ...(selection ? { selection } : {}) });
     assert.equal(generated.statusCode, 202, generated.body);
     for (let i = 0; i < 1000; i++) {
-      const state = (await request('GET', base)).json().messages.at(-1);
+      const state = (await request('GET', documentChat)).json().messages.at(-1);
       if (state && state.state !== 'running') return state;
       await wait(30);
     }
@@ -107,6 +108,14 @@ test('document Agent saves edits and indexes content, keeps untouched blocks, an
   const otherProject = (await request('POST', '/projects', { name: '另一个知识库', kind: 'knowledge' })).json();
   const foreign = await request('POST', '/projects/' + otherProject.id + '/generate', { modelId: 'platform', prompt: '修改文档', documentId: node.id });
   assert.equal(foreign.statusCode, 404);
+  const otherDoc = (await request('POST', base + '/knowledge/docs', { name: '另一个文档' })).json();
+  assert.deepEqual((await request('GET', base + '?chat=' + otherDoc.id)).json().messages, []);
+  assert.deepEqual((await request('GET', base)).json().messages, []);
+
+  assert.equal((await request('DELETE', docPath)).statusCode, 200);
+  assert.equal((await request('GET', documentChat)).statusCode, 404);
+  assert.equal((await request('GET', base + '/messages/' + done.id + '/trace')).statusCode, 404);
+  assert.equal((await request('GET', base + '/knowledge/items/' + otherDoc.id)).statusCode, 200);
 });
 
 test('document tool stages changes until commit, enforces read/revision and cancellation', async () => {
@@ -183,6 +192,10 @@ test('document sidebar flushes manual edits and synchronizes Agent edits into th
   const editorBounds = await page.locator('.kb-doc-editor').boundingBox();
   const agentBounds = await panel.boundingBox();
   assert.ok(agentBounds.x >= editorBounds.x + editorBounds.width - 1);
+  const editorToolbar = await page.locator('.kb-doc-toolbar').boundingBox();
+  const agentToolbar = await panel.locator('.kb-sq-header').boundingBox();
+  assert.equal(agentToolbar.y, editorToolbar.y);
+  assert.equal(agentToolbar.height, editorToolbar.height);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   const progress = panel.locator('.agent-progress').first();
   await progress.locator(':scope > summary').click();
@@ -199,7 +212,7 @@ test('document sidebar flushes manual edits and synchronizes Agent edits into th
   assert.match(exported.reasoning, /模型返回的编辑分析/);
   await progress.locator(':scope > summary').click();
 
-  // 选中文字后点击探索 AI，打开面板、引用、预览与移除。
+  // 选中文字后点击引用，打开面板、预览与移除引用。
   await page.getByRole('button', { name: 'Agent', exact: true }).click();
   await panel.waitFor({ state: 'hidden' });
   async function selectParagraph() {
@@ -212,18 +225,20 @@ test('document sidebar flushes manual edits and synchronizes Agent edits into th
       selection.addRange(range);
       document.dispatchEvent(new Event('selectionchange'));
     });
-    await page.getByRole('button', { name: '探索 AI', exact: true }).waitFor();
+    await page.getByRole('button', { name: '引用', exact: true }).waitFor();
   }
   async function quoteParagraph() {
     await selectParagraph();
-    await page.getByRole('button', { name: '探索 AI', exact: true }).click();
+    const quote = page.getByRole('button', { name: '引用', exact: true });
+    assert.ok(await quote.evaluate(button => button === button.closest('.tiptap-toolbar')?.querySelector('button')));
+    await quote.click();
     await panel.waitFor();
   }
   await quoteParagraph();
   assert.equal(await panel.getByRole('textbox').evaluate(element => element === document.activeElement), true);
   assert.match(await panel.locator('.kb-selection-reference').innerText(), /Agent 更新的正文/);
   await panel.locator('.kb-selection-chip').hover();
-  assert.match(await panel.getByRole('tooltip').innerText(), /Agent 更新的正文/);
+  assert.match(await page.getByRole('tooltip').innerText(), /Agent 更新的正文/);
   await panel.getByRole('button', { name: '移除选区引用' }).click();
   assert.equal(await panel.locator('.kb-selection-reference').count(), 0);
   await quoteParagraph();
@@ -242,6 +257,31 @@ test('document sidebar flushes manual edits and synchronizes Agent edits into th
       + '\nBanner: ' + await page.locator('.kb-banner-error').allTextContents());
   });
   assert.equal(await page.locator('.ProseMirror h2').innerText(), 'Agent 更新的标题');
+
+  const workspace = '/projects/' + project.id;
+  const chatPath = workspace + '?chat=' + node.id;
+  const history = (await request('GET', chatPath)).json().messages;
+  assert.equal(history.length, 2);
+  assert.equal(history[1].document_selection.text, 'Agent 更新的正文');
+  await panel.locator('.composer .kb-selection-chip').waitFor({ state: 'detached' });
+  await page.reload();
+  await page.locator('.kb-tree-name').filter({ hasText: '测试文档' }).click();
+  await panel.locator('.user-message .kb-selection-chip').hover();
+  assert.equal(await page.getByRole('tooltip').locator('p').textContent(), 'Agent 更新的正文');
+  const clear = panel.getByRole('button', { name: '清空对话', exact: true });
+  await clear.click();
+  const confirm = page.getByRole('dialog', { name: '清空对话', exact: true });
+  assert.match(await confirm.innerText(), /文档正文会保留/);
+  await confirm.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal((await request('GET', chatPath)).json().messages.length, 2);
+  await clear.click();
+  await confirm.getByRole('button', { name: '清空对话', exact: true }).click();
+  await panel.getByRole('heading', { name: '一起完善这篇文档' }).waitFor();
+  assert.deepEqual((await request('GET', chatPath)).json().messages, []);
+  assert.equal((await request('GET', workspace + '/messages/' + history[0].id + '/trace')).statusCode, 404);
+  assert.equal(await page.locator('.ProseMirror p').innerText(), '仅修改引用段落');
+  assert.equal(new URL(page.url()).searchParams.has('chat'), false);
+
   await page.setViewportSize({ width: 800, height: 900 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(errors, []);

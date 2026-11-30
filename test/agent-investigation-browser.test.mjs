@@ -1,8 +1,152 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { test } from 'node:test';
 import { browserTest } from '../server/browser-runner.mjs';
+import { openBrowserSession } from '../server/browser-tester.mjs';
+import { buildWebsite } from '../server/generation.mjs';
+import { imageSize } from 'image-size';
 
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
+
+function launchTestPlaywright(files, context, signal) {
+  const child = spawn(process.execPath, ['server/browser-runner.mjs'], {
+    env: { ...process.env, BUILDER_TEST_CHROMIUM: executablePath }, stdio: ['pipe', 'pipe', 'inherit']
+  });
+  return openBrowserSession(child, { files, ...context }, signal);
+}
+
+test('Playwright scripts share a candidate session, return measurements and images, and reset for a new candidate', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 25000
+}, async () => {
+  const website = {
+    'index.html': '<label>备注<input></label><button>确认</button>' +
+      '<div style="height:1000px"></div><section id="panel" style="width:180px;height:75px">待检查区域</section>' +
+      '<script>document.querySelector("button").onclick = (event) => { event.target.textContent = "已确认"; };</script>',
+    'server.js': 'function handle() { return {status: 200, body: []}; }'
+  };
+  const events = [];
+  const sessions = [];
+  let formalRuns = 0;
+  const call = (id, name, args) => ({ message: { tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } }
+  ] } });
+  const result = await buildWebsite({ platform: true, model: 'deepseek-flash' }, '检查候选页面', website,
+    async (_config, messages, _budget, options) => {
+      assert.ok(options.tools.some(({ function: tool }) => tool.name === 'run_playwright'));
+      const outputs = messages.filter(({ role }) => role === 'tool');
+      const last = outputs.at(-1);
+      const value = last && JSON.parse(typeof last.content === 'string' ? last.content : last.content[0].text);
+      switch (outputs.length) {
+        case 0: return call('stage', 'stage_changes', { edits: [
+          { path: 'index.html', before: '待检查区域', after: '第一版' }
+        ] });
+        case 1: return call('batch', 'run_playwright', { candidate: value.candidate, source: `
+          await frame.getByRole('textbox').fill('保留这条备注');
+          await frame.getByRole('button', { name: '确认' }).click();
+          return { label: await frame.getByRole('button').innerText() };`
+        });
+        case 2:
+          assert.deepEqual(value, { status: 'passed', value: { label: '已确认' }, reused: false, candidate: 'candidate-1' });
+          return call('measure', 'run_playwright', { source: `
+            await page.setViewportSize({ width: 375, height: 812 });
+            const { width } = await frame.locator('#panel').boundingBox();
+            await screenshot('#panel');
+            return { width, note: await frame.getByRole('textbox').inputValue() };`
+          });
+        case 3: {
+          assert.equal(value.reused, true);
+          assert.deepEqual(value.value, { width: 180, note: '保留这条备注' });
+          assert.equal(value.screenshots[0].height, 75);
+          const { width, height } = imageSize(Buffer.from(last.content[1].image_url.url.split(',')[1], 'base64'));
+          assert.deepEqual({ width, height }, { width: 180, height: 75 });
+          return call('next', 'stage_changes', { base: 'candidate-1', edits: [
+            { path: 'index.html', before: '第一版', after: '第二版' }
+          ] });
+        }
+        case 4: return call('reset', 'run_playwright', {
+          source: "return { note: await frame.getByRole('textbox').inputValue(), panel: await frame.locator('#panel').textContent() };"
+        });
+        case 5:
+          assert.deepEqual(value, { status: 'passed', value: { note: '', panel: '第二版' }, reused: false, candidate: 'candidate-2' });
+          return call('accept', 'run_playwright', {
+            candidate: 'candidate-2', summary: '候选检查完成',
+            checks: [{ actions: [{ action: 'assert_text', selector: '#panel', value: '第二版' }] }]
+          });
+        default: assert.fail('Passing acceptance must deliver without another model call');
+      }
+    }, { maxTokens: 32000, react: true, onToolEvent: event => events.push(event),
+      openPlaywright(files, context, signal) {
+        const session = launchTestPlaywright(files, context, signal);
+        sessions.push(session);
+        return session;
+      },
+      testBrowser(files, actions, _signal, launch) {
+        formalRuns++;
+        return browserTest({ files, actions, ...launch }, { executablePath });
+      }
+    });
+  assert.match(result.summary, /^候选检查完成\n浏览器验证通过/);
+  assert.match(result.files['index.html'], /第二版/);
+  assert.equal(formalRuns, 1);
+  assert.equal(sessions.length, 2);
+  assert.ok(sessions.every(session => session.closed));
+  const measured = events.find(event => event.state === 'complete' && event.result.includes('screenshots'));
+  assert.ok(measured);
+  assert.doesNotMatch(measured.result, /_modelImages|base64|"data":/);
+});
+
+test('agent receives viewport and post-interaction screenshots while traces only contain metadata', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 20000
+}, async () => {
+  const website = {
+    'index.html': '<button>打开</button><div style="height:1000px"></div>' +
+      '<div id="panel" hidden style="width:180px;height:75px">已打开</div>' +
+      '<div id="below-fold" style="width:180px;height:75px">首屏以下</div>' +
+      '<script>document.querySelector("button").onclick = () => { document.querySelector("#panel").hidden = false; };</script>',
+    'server.js': 'function handle() { return {status: 200, body: []}; }'
+  };
+  const viewport = { width: 640, height: 480 };
+  const events = [];
+  const call = (id, name, args) => ({ message: { tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } }
+  ] } });
+  const result = await buildWebsite({ platform: true, model: 'deepseek-flash' }, '检查页面截图', website,
+    async (_config, messages, _budget, options) => {
+      const outputs = messages.filter(({ role }) => role === 'tool');
+      if (!outputs.length) {
+        assert.ok(!options.tools.some(({ function: tool }) => ['test_preview', 'capture_preview'].includes(tool.name)));
+        return call('before', 'run_playwright', { viewport, source: 'await screenshot();' });
+      }
+      for (const [index, message] of outputs.entries()) {
+        const [evidence, image] = message.content;
+        const metadata = JSON.parse(evidence.text);
+        assert.equal(metadata.status, 'passed');
+        assert.equal(image.type, 'image_url');
+        const bytes = Buffer.from(image.image_url.url.split(',')[1], 'base64');
+        const { width, height } = imageSize(bytes);
+        assert.deepEqual({ width, height }, index === 0 ? viewport : { width: 180, height: 75 });
+        assert.equal(metadata.screenshots[0].width, width);
+        assert.equal(metadata.screenshots[0].height, height);
+      }
+      if (outputs.length === 1) return call('below-fold', 'run_playwright', { source: 'await screenshot("#below-fold");' });
+      if (outputs.length === 2) return call('after', 'run_playwright', { source: `
+        await frame.getByRole('button', { name: '打开' }).click();
+        await frame.locator('#panel').waitFor({ state: 'visible' });
+        await screenshot('#panel');
+      ` });
+      return '{"answer":"截图检查完成"}';
+    }, { maxTokens: 32000, react: true, onToolEvent: (event) => events.push(event),
+      openPlaywright: launchTestPlaywright
+    });
+  assert.equal(result.summary, '截图检查完成');
+  const completed = events.filter(({ state }) => state === 'complete');
+  assert.equal(completed.length, 3);
+  for (const event of completed) {
+    const evidence = JSON.parse(event.result);
+    assert.equal(evidence.screenshots.length, 1);
+    assert.doesNotMatch(event.result, /_modelImages|base64|"data":/);
+  }
+});
 const files = {
   'index.html': '<form id="herb-form"><input id="name" name="name" required><button>保存</button></form><ul id="list"></ul><script src="app.js"></script>',
   'app.js': `
@@ -165,4 +309,36 @@ test('scoped assertions match rendered lines and explain a genuine layout failur
   assert.equal(result.status, 'failed');
   assert.equal(result.steps[0].ok, true, JSON.stringify(result.steps[0]));
   assert.match(result.steps[1].error, /index\.html.*#entry.*leftInset.*main.*实测 12 px.*至多为 0 px/);
+});
+
+test('layout checks the signed width difference between two cards', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 12000
+}, async () => {
+  const website = { ...files, 'index.html': '<main style="display:flex"><section id="primary" style="width:200px">' +
+    '主卡片</section><section id="secondary" style="width:120px">次卡片</section></main>' };
+  const width = { action: 'assert_layout', scope: 'main', selector: '#primary', reference: '#secondary',
+    metric: 'widthDifference', comparison: 'min', limit: 1 };
+  const result = await browserTest({ files: website, actions: [
+    { action: 'assert_layout', scope: 'main', selector: '#primary', reference: 'main',
+      metric: 'leftInset', comparison: 'equals', limit: 0 },
+    width,
+    { ...width, selector: '#secondary', reference: '#primary' }
+  ] }, { executablePath });
+  assert.equal(result.steps[0]?.ok, true, JSON.stringify(result));
+  assert.equal(result.steps[1]?.ok, true, JSON.stringify(result));
+  assert.equal(result.steps[1].measurement.value, 80);
+  assert.equal(result.steps[2]?.ok, false);
+  assert.equal(result.steps[2].measurement.value, -80);
+});
+
+test('a page shortcut can press a letter without an element selector', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 12000
+}, async () => {
+  const website = { ...files, 'index.html': '<h1>Overview</h1><script>' +
+    'document.addEventListener("keydown", event => { if (event.key === "n") previewLocation.navigate("entry.html"); });</script>',
+    'entry.html': '<h1>New entry</h1>' };
+  const result = await browserTest({ files: website, actions: [
+    { action: 'press', value: 'n' }, { action: 'assert_text', value: 'New entry' }
+  ] }, { executablePath });
+  assert.equal(result.status, 'passed', JSON.stringify(result));
 });

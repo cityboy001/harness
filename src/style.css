@@ -268,10 +268,11 @@ p { line-height: 1.65; }
 .ppt-stage { flex: 1; min-width: 0; min-height: 220px; display: flex; align-items: center; justify-content: center; padding: 18px; overflow: hidden; }
 .ppt-canvas-frame { position: relative; flex: none; border-radius: 7px; overflow: hidden; background: var(--surface); box-shadow: 0 10px 24px #20242c14; border: 1px solid var(--line); }
 .ppt-slide-editable { outline: 2px solid var(--accent); outline-offset: -2px; cursor: text; }
-.ppt-notes { flex-shrink: 0; display: flex; align-items: flex-start; gap: 12px; padding: 10px 16px; background: var(--surface); border-top: 1px solid var(--line); }
-.ppt-notes strong { flex-shrink: 0; font-size: .82rem; color: var(--muted); padding-top: 3px; }
-.ppt-notes p { flex: 1; margin: 0; font-size: .86rem; color: var(--ink); line-height: 1.5; max-height: 52px; overflow-y: auto; }
-.ppt-notes textarea { flex: 1; font-size: .86rem; resize: vertical; }
+.ppt-notes { flex-shrink: 0; display: flex; align-items: flex-start; gap: 12px; padding: 10px 16px; background: var(--surface); border-top: 1px solid var(--line); font-size: .86rem; line-height: 1.5; }
+.ppt-notes strong { flex-shrink: 0; color: var(--muted); }
+.ppt-notes:has(> textarea) strong { padding-block-start: 8px; }
+.ppt-notes p { flex: 1; min-width: 0; margin: 0; line-height: inherit; max-height: 52px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ppt-notes textarea { flex: 1; resize: vertical; }
 .ppt-thumbs { flex-shrink: 0; display: flex; gap: 8px; padding: 8px 14px 10px; overflow-x: auto; background: var(--sidebar); border-top: 1px solid var(--line); }
 .ppt-thumb { flex: none; width: 170px; padding: 5px; display: flex; flex-direction: column; gap: 5px; align-items: stretch; border-radius: 9px; border: 2px solid transparent; background: white; text-align: left; }
 .ppt-thumb:hover { border-color: #b7c2d4; }
@@ -505,7 +506,8 @@ p { line-height: 1.65; }
 .kb-file-table td { padding: 10px 12px; border-bottom: 1px solid #eef0f4; vertical-align: middle; }
 .kb-file-row { cursor: pointer; }
 .kb-file-row:hover { background: #f8f9fc; }
-.kb-file-table .col-name { display: flex; align-items: center; gap: 9px; min-width: 180px; }
+.kb-file-table .col-name { min-width: 180px; }
+.kb-row-name { display: flex; align-items: center; gap: 9px; }
 .kb-row-title { font-weight: 530; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 380px; }
 .kb-file-table .col-actions { width: 110px; text-align: right; white-space: nowrap; }
 .kb-type-tag {
@@ -525,35 +527,33 @@ p { line-height: 1.65; }
 .kb-document-workspace { flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
 .kb-document-workspace > .kb-doc-editor { min-width: 0; }
 .kb-document-agent { width: clamp(300px, 25vw, 380px); flex-shrink: 0; min-height: 0; border-left: 1px solid var(--line); display: flex; background: var(--surface); }
-.kb-document-agent .kb-sq-header { padding: 10px 12px; gap: 8px; }
+.kb-document-agent .kb-sq-header { padding-inline: 12px; gap: 8px; }
 .kb-agent-heading { display: inline-flex; align-items: center; gap: 6px; font-size: .88rem; }
 .kb-document-agent .kb-model-inline { margin-left: auto; }
 .kb-document-agent .kb-model-inline select { max-width: 130px; }
-.kb-document-agent .kb-qa-bar { padding: 8px 12px; }
-.kb-document-agent .kb-qa-bar > .meta { flex-basis: 100%; overflow-wrap: anywhere; }
+.kb-document-agent .kb-qa-bar { padding: 4px 12px; flex-wrap: nowrap; }
+.kb-document-agent .kb-qa-bar > .chat-switcher { flex-shrink: 0; }
+.kb-document-agent .kb-qa-bar > .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb-document-agent .kb-qa-thread { padding: 16px 12px; }
 .kb-document-agent .kb-qa-composer-wrap { padding: 10px 12px; }
 .kb-document-agent .kb-preview-empty { padding: 16px 0; }
 .kb-document-agent .ai-message { gap: 8px; }
 .kb-document-agent .composer-actions { flex-wrap: wrap; }
-.kb-selection-ai { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 4px; border: 0; border-radius: 4px; background: var(--tint); color: var(--accent); cursor: pointer; }
-.kb-selection-ai:hover { background: #e3dcfb; }
-.kb-selection-reference { position: relative; display: flex; align-items: center; justify-self: start; min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: 7px; background: var(--canvas); }
-.kb-selection-chip { min-height: 28px; min-width: 0; max-width: 100%; padding: 4px 6px; border: 0; background: transparent; font-size: .75rem; font-weight: 500; }
-.kb-selection-summary { min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
-.kb-selection-remove { min-height: 24px; flex-shrink: 0; padding: 3px; margin-right: 3px; border: 0; background: transparent; }
-.kb-selection-popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 20; width: 300px; max-width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 4px 16px #20242c18; font-size: .8rem; }
-.kb-selection-popover strong { color: var(--muted); font-size: .75rem; }
-.kb-selection-popover p { margin-top: 5px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.kb-selection-quote {
+  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 4px 8px;
+  border: 0; border-radius: 4px; background: var(--tint); color: var(--accent); font-size: .8rem; font-weight: 600; white-space: nowrap;
+}
+.kb-selection-quote:hover { background: #e3dcfb; }
 @media (max-width: 1000px) {
   .kb-document-workspace { flex-direction: column; }
   .kb-document-agent { width: 100%; height: 340px; max-height: 45%; border-left: 0; border-top: 1px solid var(--line); }
 }
 .kb-doc-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.kb-doc-toolbar, .kb-preview-toolbar {
+.kb-doc-toolbar, .kb-preview-toolbar, .kb-document-agent .kb-sq-header {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--canvas); flex-shrink: 0;
+  padding-block: 8px; border-bottom: 1px solid var(--line); background: var(--canvas); flex-shrink: 0;
 }
+.kb-doc-toolbar, .kb-preview-toolbar { padding-inline: 16px; }
 .kb-doc-status, .kb-doc-actions, .kb-preview-meta, .kb-preview-controls {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
@@ -561,9 +561,14 @@ p { line-height: 1.65; }
 .kb-doc-status .kb-row-error { margin-top: 0; max-width: none; }
 .kb-ok-icon { color: var(--green); }
 .kb-highlight-banner {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 8px 16px; background: #fffbeb; border-bottom: 1px solid #fde68a; font-size: .82rem; flex-shrink: 0;
 }
+.kb-highlight-banner-content {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; overflow-wrap: anywhere;
+}
+button.kb-highlight-dismiss { flex: 0 0 auto; width: 26px; min-height: 26px; padding: 0; }
+button.kb-highlight-dismiss:hover { background: #fef3c7; }
 .kb-highlight-banner mark, .kb-text-original mark, .kb-match-highlight mark {
   background: #fde047; color: #1c1917; padding: 1px 3px; border-radius: 3px;
 }
@@ -923,6 +928,11 @@ button.kb-pptx-thumb[aria-current="page"] {
 .dialog-heading, .dialog-actions, .saved-models { display: flex; align-items: center; gap: 8px; }
 .dialog-heading { justify-content: space-between; }
 .dialog-actions { justify-content: flex-end; margin-top: 3px; }
+.knowledge-copy-notice {
+  position: fixed; right: 16px; bottom: 16px; z-index: 30; max-width: min(420px, calc(100% - 32px));
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 8px 24px #20242c20;
+}
 .wrap, .saved-models { flex-wrap: wrap; }
 .error, .danger-text { color: var(--danger); }
 .error { overflow-wrap: anywhere; font-size: .89rem; }

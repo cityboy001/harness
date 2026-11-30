@@ -41,8 +41,10 @@ export function message(error: unknown) {
 
 export interface User { id: string; name: string }
 export type ProjectKind = 'website' | 'research' | 'ppt' | 'word' | 'knowledge';
-export interface Project { id: string; name: string; kind: ProjectKind; updated: number; revision: string | null; draftRevision?: string | null; hasSavedDraft?: boolean; preview: 'starting' | 'running' | 'stopped' }
-export interface Model { id: string; name: string; model: string; source: 'platform' | 'custom' | 'demo'; available: boolean; baseUrl?: string }
+export interface Project { id: string; name: string; kind: ProjectKind; defaultKnowledge?: boolean; updated: number; revision: string | null; draftRevision?: string | null; hasSavedDraft?: boolean; preview: 'starting' | 'running' | 'stopped' }
+export type ImageInputMode = 'auto' | 'native' | 'ocr';
+export const imageOnlyPrompt = '请描述本轮发来的图片内容。';
+export interface Model { id: string; name: string; model: string; source: 'platform' | 'custom' | 'demo'; available: boolean; baseUrl?: string; imageInput?: ImageInputMode }
 export type AgentRole = 'central' | 'frontend' | 'backend' | 'browser' | 'direct' | 'analyze' | 'read_project' | 'edit_project';
 export type AgentState = 'waiting' | 'running' | 'done' | 'failed';
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_run';
@@ -67,14 +69,41 @@ export type AgentEvent =
   | { kind: 'activity'; taskId?: string; detail: string; decision?: string; details?: string; elapsedMs?: number }
   | { kind: 'progress'; detail: string; details?: string; elapsedMs?: number; taskId?: never; decision?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
-export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; attachments?: ChatAttachment[] }
+export interface AgentQuestion {
+  id: string;
+  question: string;
+  kind: 'choice' | 'certificate';
+  mode: 'single' | 'multiple';
+  options: { id: string; label: string; description?: string }[];
+  allowOther: boolean;
+  detail?: string;
+  url?: string;
+}
+interface GeneratedDocumentSelection {
+  artifactId: string;
+  kind: 'report' | 'ppt' | 'word';
+  version: number;
+  text: string;
+  start: number;
+  end: number;
+  label: string;
+}
+export interface WebsiteSelection { artifactId: string; kind: 'website'; page: string; text: string; label: string }
+export type ArtifactSelection = GeneratedDocumentSelection | WebsiteSelection;
+export interface Conversation { id: string; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; agent_question?: AgentQuestion; artifact_selection?: ArtifactSelection; document_selection?: KnowledgeDocumentSelection; attachments?: ChatAttachment[] }
 export interface AgentToolCall {
   id: string; name: string; arguments: string; result: string | null; error: string | null;
   state: 'running' | 'complete' | 'failed' | 'stopped' | 'interrupted'; startedAt: number; elapsedMs: number | null;
+  failed?: boolean; agent?: string;
 }
 export interface AgentTrace {
-  message: { id: string; prompt: string; state: Conversation['state']; agent_elapsed_ms: number | null };
+  message: { id: string; prompt: string; response: string | null; model_name: string; created: number;
+    state: Conversation['state']; agent_elapsed_ms: number | null };
   context: Record<string, unknown> | null; reasoning: string; events: AgentEvent[]; tools: AgentToolCall[];
+}
+export interface AgentErrorRun {
+  id: string; projectId: string; projectName: string; chatId: string | null; chatTitle: string | null;
+  prompt: string; modelName: string; state: 'complete' | 'failed' | 'stopped'; created: number; failureCount: number;
 }
 export interface ProjectChat { id: string; title: string }
 export interface ChatChange { projectId: string; chatId: string; kind: 'rename' | 'delete' | 'clear' }
@@ -168,6 +197,7 @@ export interface ChatAttachment {
   state: 'uploading' | 'parsing' | 'ready' | 'failed';
   error: string | null;
   thumbnail?: string | null;
+  image_mime?: string | null;
 }
 export interface Revision { revision: string; version: number; files: Record<string, string> }
 export interface SharedRevision extends Revision { name: string }
@@ -237,6 +267,15 @@ export interface KnowledgeSearchFileResult {
   score: number;
   matches: KnowledgeSearchMatch[];
 }
+export function searchKnowledgeImage(projectId: string, folderId: string | null, image: File) {
+  const scope = folderId ? '?folderId=' + encodeURIComponent(folderId) : '';
+  return api<KnowledgeSearchResponse>('projects/' + projectId + '/knowledge/image-search' + scope, 'POST', image);
+}
+
+export function pastedImage(event: ClipboardEvent) {
+  return Array.from(event.clipboardData?.files ?? []).find(file => file.type.startsWith('image/'));
+}
+
 export interface KnowledgeSearchResponse {
   query: string;
   scopedCount: number;

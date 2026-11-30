@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
 import { runReAct } from './react-agent.mjs';
-import { createWebResearchTools } from './web-research.mjs';
+import { artifactSelectionInstructions } from './artifact-selection.mjs';
+import { createWebResearchTools, userWebPageInstructions, withWebPageContext } from './web-research.mjs';
 import {
   DEFAULT_WORD_THEME,
   MAX_WORD_SECTIONS,
@@ -139,7 +140,7 @@ const wordSystemPrompt = `你是专业 Word 文档设计与撰稿 Agent。你的
 ## 交互原则
 1. 普通问答、讨论文档提纲或解释现有内容时，直接用简体中文或 {"answer":"..."} 回复，不要修改文档。
 2. 当用户要求新建或修改 Word 文档时：
-   - 新建文档：先调用 set_doc_meta 确定标题、元信息与配色主题，再调用 upsert_section 逐章撰写（单轮可并行调用最多 4 个 upsert_section 加快速度）。正式文档通常 4-7 章，内容扎实、结构清晰、逻辑严密。
+   - 新建文档：先调用 set_doc_meta 确定标题、元信息与配色主题，再调用 upsert_section 逐章撰写。正式文档通常 4-7 章，内容扎实、结构清晰、逻辑严密。
    - 修改现有文档：只调用 upsert_section / remove_section / set_doc_meta 更新受影响的章节，不要无故重写未修改的章节；需要删除多个多余章节时，直接通过一次 remove_section({ indices: [...] }) 批量删除。
    - **必须先自检再交付**：所有修改完成后，必须调用无参数的 inspect_document 在真实 A4 浏览器中检查排版。若返回任何 errors（horizontal_overflow、out_of_bounds、element_overflow、narrow_table_cell、font_too_small），必须修复后重新调用 inspect_document，直到 ok=true 并获得有效 docId。
    - 最终交付只返回一个 JSON 对象：{"summary":"简短中文总结本次撰写或修改要点","docId":"doc-N"}。
@@ -168,11 +169,14 @@ const wordSystemPrompt = `你是专业 Word 文档设计与撰稿 Agent。你的
 export async function runWordTurn({
   prompt,
   previousDoc,
+  artifactSelection,
   recent = [],
   attachments = [],
   completion,
   search,
   read,
+  webPages = [],
+  askUser,
   signal,
   maxTokens,
   onProgress,
@@ -221,7 +225,7 @@ export async function runWordTurn({
   let verifiedCounter = 0;
   let verifiedSnapshot = null;
 
-  const web = search ? createWebResearchTools({ search, read, signal, onActivity: activity }) : null;
+  const web = search ? createWebResearchTools({ search, read, webPages, askUser, signal, onActivity: activity }) : null;
   const attachmentCtx = createAttachmentContext(attachments, { allowTools: true, onActivity: activity });
   const definitions = [
     ...wordTools,
@@ -366,10 +370,11 @@ export async function runWordTurn({
     });
   });
 
-  const userPayload = previousDoc || recent.length || attachmentCtx
+  const userPayload = previousDoc || recent.length || attachmentCtx || artifactSelection
     ? JSON.stringify({
         request: prompt,
         recentDialogue: recent,
+        ...(artifactSelection && { artifactSelection }),
         ...(attachmentCtx ? { uploadedAttachments: attachmentCtx.promptText } : {}),
         currentDoc: previousDoc
           ? {
@@ -393,8 +398,8 @@ export async function runWordTurn({
     : prompt;
 
   const messages = [
-    { role: 'system', content: wordSystemPrompt + (attachmentCtx ? '\n\n' + attachmentCtx.instructions : '') },
-    { role: 'user', content: userPayload }
+    { role: 'system', content: wordSystemPrompt + (artifactSelection ? '\n' + artifactSelectionInstructions : '') + (webPages.length ? '\n\n' + userWebPageInstructions : '') + (attachmentCtx ? '\n\n' + attachmentCtx.instructions : '') },
+    { role: 'user', content: withWebPageContext(userPayload, webPages) }
   ];
 
   const finishInstructions = '请结束工具调用并直接输出最终 JSON。若已通过全量 inspect_document 检查并获得 docId，请返回 {"summary":"简短中文总结","docId":"对应的docId"}；若只是回答问题，直接返回 {"answer":"中文回复"}。';
@@ -406,8 +411,8 @@ export async function runWordTurn({
     completion,
     signal,
     maxTokens,
+    askUser,
     maxToolTurns: 24 + (attachmentCtx?.toolDefinition ? attachmentToolLimit : 0),
-    maxCallsPerTurn: 12,
     onReasoning,
     onToolEvent,
     progress: () => toolOps + (web?.calls ?? 0) + (attachmentCtx?.calls ?? 0),

@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useId, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import KnowledgeImageThumbnail from './KnowledgeImageThumbnail.vue';
 import AgentRunDetails from '../AgentRunDetails.vue';
 import ChatSwitcher from '../ChatSwitcher.vue';
+import QuoteReference from '../QuoteReference.vue';
+import ChatAttachmentChips from '../ChatAttachmentChips.vue';
 import {
   CircleAlert, FileCode, FilePenLine, FileSpreadsheet, FileText, Folder,
   Image as ImageIcon, LoaderCircle, MessageSquare, Plus, Presentation,
-  Quote, RotateCw, Search, Send, Settings2, Sparkles, Square, X
+  RotateCw, Search, Send, Settings2, Sparkles, Square
 } from 'lucide-vue-next';
 import {
-  api, message, type Conversation, type KnowledgeNode,
-  type KnowledgeSearchResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange
+  api, imageOnlyPrompt, message, pastedImage, searchKnowledgeImage, type Conversation, type KnowledgeNode,
+  type KnowledgeSearchResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange, type ChatAttachment
 } from '../api';
 
 const props = defineProps<{
@@ -34,6 +36,8 @@ const props = defineProps<{
   creatingChat: boolean;
   activeGeneration: { id: string; chat_id: string | null; agent_progress: string | null } | null;
   workspaceError: string;
+  attachmentPending?: boolean;
+  hasReadyImage?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -47,26 +51,23 @@ const emit = defineEmits<{
   'stop-generation': [];
   'show-models': [];
   'clear-selection': [];
+  'paste-attachments': [event: ClipboardEvent];
+  'open-attachment': [file: ChatAttachment];
 }>();
 
 const subTab = ref<'search' | 'qa'>(props.initialSubTab ?? 'search');
 const searchQuery = ref(props.initialQuery ?? '');
+const imageQuery = ref<File>();
 const searching = ref(false);
 const searchError = ref('');
 const searchResult = ref<KnowledgeSearchResponse | null>(null);
 
 const qaPrompt = ref('');
 const qaInputRef = ref<HTMLTextAreaElement>();
-const selectionPreview = ref(false);
-const selectionPreviewId = useId();
-const selectionPreviewText = computed(() => {
-  const text = props.documentSelection?.text ?? '';
-  return text.length > 600 ? text.slice(0, 600) + '…' : text;
-});
-watch(() => props.documentSelection, () => { selectionPreview.value = false; });
 defineExpose({ focusPrompt: () => qaInputRef.value?.focus() });
 let pendingDocumentPrompt = '';
 let pendingDocumentPreviousId: string | undefined;
+let pendingDocumentSelection: KnowledgeDocumentSelection | undefined;
 const threadRef = ref<HTMLElement>();
 watch(() => props.selectedChat, () => {
   qaPrompt.value = '';
@@ -135,11 +136,13 @@ function iconForResult(nodeType: KnowledgeNode['node_type'], ext: string | null)
 
 async function runSearch() {
   const q = searchQuery.value.trim();
-  if (!q || searching.value) return;
+  const image = imageQuery.value;
+  if ((!q && !image) || searching.value) return;
   searching.value = true;
   searchError.value = '';
   try {
-    searchResult.value = await api<KnowledgeSearchResponse>(
+    searchResult.value = image ? await searchKnowledgeImage(props.projectId, props.scopeFolderId, image)
+      : await api<KnowledgeSearchResponse>(
       'projects/' + props.projectId + '/knowledge/search',
       'POST',
       {
@@ -155,13 +158,25 @@ async function runSearch() {
   }
 }
 
+function onSearchPaste(event: ClipboardEvent) {
+  const image = pastedImage(event);
+  if (!image) return;
+  event.preventDefault();
+  if (searching.value) return;
+  imageQuery.value = image;
+  searchQuery.value = '';
+  searchResult.value = null;
+  void runSearch();
+}
+
 function sendQa() {
-  const q = qaPrompt.value.trim();
-  if (!q || !activeModel.value?.available || props.sending || Boolean(props.activeGeneration)) return;
+  const q = qaPrompt.value.trim() || (props.hasReadyImage ? imageOnlyPrompt : '');
+  if (!q || !activeModel.value?.available || props.sending || props.loadingChat || props.attachmentPending || Boolean(props.activeGeneration)) return;
   emit('send-question', q, props.scopeFolderId);
   if (props.documentName) {
     pendingDocumentPrompt = q;
     pendingDocumentPreviousId = props.history.at(-1)?.id;
+    pendingDocumentSelection = props.documentSelection;
   } else qaPrompt.value = '';
 }
 
@@ -169,6 +184,8 @@ watch(() => props.history.at(-1), (item) => {
   if (pendingDocumentPrompt && item && item.id !== pendingDocumentPreviousId && item.prompt === pendingDocumentPrompt) {
     if (qaPrompt.value.trim() === pendingDocumentPrompt) qaPrompt.value = '';
     pendingDocumentPrompt = '';
+    if (item.document_selection && props.documentSelection === pendingDocumentSelection) emit('clear-selection');
+    pendingDocumentSelection = undefined;
   }
 });
 
@@ -215,6 +232,7 @@ function parseAnswerWithSources(raw: string): { body: string; sources: ParsedSou
 
 watch(() => props.initialQuery, (next) => {
   if (next && next.trim()) {
+    imageQuery.value = undefined;
     searchQuery.value = next.trim();
     subTab.value = 'search';
     void runSearch();
@@ -284,16 +302,17 @@ watch([
 
     <!-- 智能文件搜索（向量 + 字面混合召回 + LLM 过滤） -->
     <div v-if="subTab === 'search'" class="kb-search-panel">
-      <form class="kb-search-form" @submit.prevent="runSearch">
+      <form class="kb-search-form" @submit.prevent="runSearch" @paste="onSearchPaste">
         <Search :size="18" class="kb-search-form-icon" />
         <input
           v-model="searchQuery"
           type="text"
           maxlength="500"
-          placeholder="输入关键词或自然语言问题，搜索文档、PDF、图片内容、Excel、PPT 里的内容…"
+          :placeholder="imageQuery ? '已粘贴图片，也可输入文字切换搜索' : '输入关键词、自然语言问题，或粘贴图片…'"
+          @input="imageQuery = undefined"
           aria-label="智能搜索知识库"
         >
-        <button type="submit" class="primary" :disabled="searching || !searchQuery.trim() || (!rerankEnabled && !activeModel?.available)">
+        <button type="submit" class="primary" :disabled="searching || (!imageQuery && (!searchQuery.trim() || (!rerankEnabled && !activeModel?.available)))">
           <LoaderCircle v-if="searching" :size="15" class="spin" />
           <Sparkles v-else :size="15" />
           {{ searching ? 'RAG 检索与过滤中…' : '智能搜索' }}
@@ -367,11 +386,11 @@ watch([
     <!-- 知识库 AI 问答（复用项目对话历史，限定目录范围） -->
     <div v-else class="kb-qa-panel">
       <div class="kb-qa-bar">
-        <ChatSwitcher :project-id="projectId" project-kind="knowledge" :chats="chats" :selected-chat="selectedChat"
-          default-label="默认问答" select-label="切换问答会话" :creating-chat="creatingChat" :blocked="loadingChat || sending"
+        <ChatSwitcher :project-id="projectId" :chats="chats" :selected-chat="selectedChat" :document-name="documentName"
+          default-label="默认问答" select-label="切换问答会话" :creating-chat="creatingChat" :blocked="loadingChat || sending || Boolean(documentName && !history.length)"
           :active-generation="activeGeneration" @select-chat="emit('select-chat', $event)" @create-chat="emit('create-chat')"
           @changed="onChatChanged" />
-        <span class="meta">{{ documentName ? '当前文档：' : '资料检索范围：' }}<strong>{{ documentName || currentScopeLabel }}</strong></span>
+        <span class="meta" :title="documentName">{{ documentName ? '当前文档：' : '资料检索范围：' }}<strong>{{ documentName || currentScopeLabel }}</strong></span>
       </div>
 
       <div ref="threadRef" class="kb-qa-thread" aria-live="polite">
@@ -384,7 +403,12 @@ watch([
 
         <div v-for="item in history" :key="item.id" class="message-pair">
           <div class="user-turn">
-            <div class="user-message">{{ item.prompt }}</div>
+            <ChatAttachmentChips v-if="item.attachments?.length" :files="item.attachments" @open="emit('open-attachment', $event)" />
+            <div class="user-message">
+              <QuoteReference v-if="item.document_selection" class="message-reference"
+                label="选中文字" :text="item.document_selection.text" />
+              {{ item.prompt }}
+            </div>
           </div>
           <div class="ai-message">
             <span class="ai-icon"><Sparkles :size="15" /></span>
@@ -400,7 +424,7 @@ watch([
                 </button>
               </div>
 
-              <p v-else-if="item.state === 'running'" class="in-progress">
+              <p v-else-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress">
                 <LoaderCircle :size="15" class="spin" /> {{ item.agent_progress || '正在处理你的请求…' }}
               </p>
 
@@ -434,21 +458,14 @@ watch([
             v-model="qaPrompt"
             rows="3"
             maxlength="6000"
-            :placeholder="documentName ? '描述想如何修改这篇文档…' : `向「${currentScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`"
+            :placeholder="documentName ? '描述想如何修改这篇文档，或粘贴图片…' : `向「${currentScopeLabel}」提问…（Enter 发送，Shift+Enter 换行）`"
             aria-label="知识库问答输入"
             @keydown="onQaKeydown"
+            @paste="documentName && emit('paste-attachments', $event)"
           ></textarea>
-          <div v-if="documentSelection" class="kb-selection-reference"
-            @mouseenter="selectionPreview = true" @mouseleave="selectionPreview = false"
-            @focusin="selectionPreview = true" @focusout="selectionPreview = false">
-            <button type="button" class="kb-selection-chip" :aria-describedby="selectionPreview ? selectionPreviewId : undefined">
-              <Quote :size="13" /><span>选中文字</span><span class="kb-selection-summary">{{ documentSelection.text }}</span>
-            </button>
-            <button type="button" class="kb-selection-remove" aria-label="移除选区引用" @click="emit('clear-selection')"><X :size="13" /></button>
-            <div v-if="selectionPreview" :id="selectionPreviewId" role="tooltip" class="kb-selection-popover">
-              <strong>所选文本</strong><p>{{ selectionPreviewText }}</p>
-            </div>
-          </div>
+          <slot name="attachments" />
+          <QuoteReference v-if="documentSelection" label="选中文字" :text="documentSelection.text"
+            removable @remove="emit('clear-selection')" />
           <div class="composer-actions">
             <span class="meta">{{ documentName ? '直接编辑当前文档' : '按需检索所选目录' }}</span>
             <button v-if="activeGeneration && runningInAnotherChat" type="button" class="quiet" @click="emit('select-chat', activeGeneration.chat_id ?? '')">
@@ -457,7 +474,7 @@ watch([
             <button v-else-if="activeGeneration" type="button" class="stop-generation" :disabled="stopping" @click="emit('stop-generation')">
               <Square :size="14" /> {{ stopping ? '正在停止…' : '停止' }}
             </button>
-            <button v-else type="submit" class="primary send" :disabled="!qaPrompt.trim() || !activeModel?.available || sending || loadingChat">
+            <button v-else type="submit" class="primary send" :disabled="(!qaPrompt.trim() && !hasReadyImage) || !activeModel?.available || sending || loadingChat || attachmentPending">
               <Send :size="15" /> 发送
             </button>
           </div>

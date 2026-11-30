@@ -7,6 +7,8 @@ import { extractOfficeText } from './knowledge-office.mjs';
 import { imageExtensions } from './knowledge-image.mjs';
 export { imageExtensions } from './knowledge-image.mjs';
 import { buildEmbeddingInput, chunkDocumentText } from './knowledge-vector.mjs';
+import { parseDocument, DomUtils } from 'htmlparser2';
+import { cleanReport } from './report-content.mjs';
 
 // 个人知识库单文件上传上限 30 MB
 export const knowledgeUploadLimit = 30 * 1024 * 1024;
@@ -16,19 +18,17 @@ export const knowledgeConcurrentParseLimit = 5;
 const textLimit = 800000;
 const archiveLimit = 64 * 1024 * 1024;
 
-// 纯文本格式在站内直接解码读取
-export const textExtensions = new Set([
-  '.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.log'
-]);
-
 // 表格格式在站内通过 ExcelJS 解析（提取文字与渲染预览共用）
 export const spreadsheetExtensions = new Set(['.xlsx']);
 
 const officeDocumentExtensions = new Set(['.docx', '.pptx']);
 
-const legacyOfficeExtensions = new Set(['.doc', '.xls', '.ppt']);
+export const htmlExtensions = new Set(['.html', '.htm']);
+const binaryExtensions = new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz']);
 
 const mimeByExt = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
@@ -55,13 +55,8 @@ export function knowledgeFileType(name) {
   if (/[/\\\u0000-\u001f\u007f]/u.test(name)) {
     throw new PublicError(400, '文件名包含非法字符。');
   }
-  if (legacyOfficeExtensions.has(type)) {
+  if (['.doc', '.xls', '.ppt'].includes(type)) {
     throw new PublicError(400, `暂不支持旧版 ${type} 格式，请另存为 ${type}x 后上传，以确保可原样预览与精准检索。`);
-  }
-  const supported = textExtensions.has(type) || spreadsheetExtensions.has(type) ||
-    officeDocumentExtensions.has(type) || type === '.pdf' || imageExtensions.has(type);
-  if (!supported) {
-    throw new PublicError(400, '请选择 DOCX、XLSX、PPTX、PDF、图片或常见文本文件。');
   }
   return type;
 }
@@ -116,7 +111,9 @@ export async function supplementPdfText(text, bytes) {
 }
 
 function decodeText(bytes) {
-  for (const encoding of ['utf-8', 'gb18030']) {
+  const encodings = bytes[0] === 0xff && bytes[1] === 0xfe ? ['utf-16le']
+    : bytes[0] === 0xfe && bytes[1] === 0xff ? ['utf-16be'] : ['utf-8', 'gb18030'];
+  for (const encoding of encodings) {
     try {
       return new TextDecoder(encoding, { fatal: true }).decode(bytes);
     } catch {
@@ -124,6 +121,34 @@ function decodeText(bytes) {
     }
   }
   throw new PublicError(422, '无法识别文件编码，请将文件另存为 UTF-8 后重试。');
+}
+
+export function knowledgeHtmlFragment(bytes) {
+  const source = decodeText(bytes);
+  const root = parseDocument(source);
+  const body = DomUtils.findOne(node => node.name === 'body', root.children, true);
+  const article = body && DomUtils.findOne(node => node.name === 'article' && node.attribs?.class?.split(/\s+/u).includes('report-content'), body.children, true);
+  const container = article ?? body;
+  return cleanReport(container ? DomUtils.getInnerHTML(container, { encodeEntities: 'utf8' }) : source);
+}
+
+export function knowledgeHtmlText(html) {
+  return DomUtils.innerText(parseDocument(html.replace(/<\/(?:h[1-6]|p|li|tr|section|div|blockquote)>/giu, '$&\n')).children).trim();
+}
+
+function textPreview(ext, bytes) {
+  if (binaryExtensions.has(ext)) return null;
+  // These container signatures can appear under an arbitrary filename.
+  const signature = bytes.subarray(0, 8).toString('hex');
+  if (/^(?:504b(?:0304|0506|0708)|377abcaf271c|526172211a07|1f8b|d0cf11e0a1b11ae1|25504446|89504e47)/i.test(signature)) return null;
+  try {
+    const text = decodeText(bytes);
+    if (/[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/u.test(text)) return null;
+    return text.replace(/\r\n?/g, '\n').slice(0, textLimit);
+  } catch (error) {
+    if (error instanceof PublicError) return null;
+    throw error;
+  }
 }
 
 function formatCellValue(value) {
@@ -338,9 +363,7 @@ export function makeKnowledgeParser(key, request = fetch) {
     enabled: Boolean(key),
     async submit(name, bytes) {
       const type = knowledgeFileType(name);
-      if (textExtensions.has(type)) {
-        return { text: normalizeDocumentText(decodeText(bytes)) };
-      }
+      if (htmlExtensions.has(type)) return { text: knowledgeHtmlText(knowledgeHtmlFragment(bytes)) };
       if (spreadsheetExtensions.has(type)) {
         return { text: await extractXlsxText(bytes) };
       }
@@ -348,6 +371,7 @@ export function makeKnowledgeParser(key, request = fetch) {
         return { text: normalizeDocumentText(await extractOfficeText(type, bytes, textLimit)) };
       }
       const isImage = imageExtensions.has(type);
+      if (!isImage && type !== '.pdf') return { text: textPreview(type, bytes) };
       const data = await mineru('file-urls/batch', {
         files: [{ name, is_ocr: true }],
         model_version: isImage ? 'vlm' : 'pipeline'
@@ -377,7 +401,7 @@ export function makeKnowledgeParser(key, request = fetch) {
  * 将节点正文切片、调用 Embedding 模型并同步写入 SQLite 与 LanceDB。
  */
 export async function indexKnowledgeNode({
-  store, vectorStore, embedder, newId, projectId, nodeId, name, text, image, expectedVersion, signal
+  store, vectorStore, embedder, newId, projectId, nodeId, name, text, image, expectedVersion, signal, background = false
 }) {
   const normalized = String(text ?? '').trim();
   if (!normalized && !image) {
@@ -401,7 +425,7 @@ export async function indexKnowledgeNode({
     chunks.push({ id: newId(), chunkIndex: chunks.length, heading: '', content: '', charStart: 0, charEnd: 0 });
     inputs.push({ image });
   }
-  const vectors = await embedder.embed(inputs, { signal });
+  const vectors = await embedder.embed(inputs, { signal, background });
 
   // 写入前校验节点是否存在且版本未被更新，避免并发编辑覆盖新索引
   const latest = store.get('SELECT index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?', nodeId, projectId);

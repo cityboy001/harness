@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue';
-import { api, ApiError, type Revision } from './api';
+import { api, ApiError, type Revision, type WebsiteSelection } from './api';
 import { createPreviewDocument, previewRoute, previewSandbox, previewStorageUpdate } from './preview-document.js';
 
 const props = defineProps<{ requestPath: string; value: Revision; anonymous?: boolean }>();
-const emit = defineEmits<{ expired: [] }>();
+const emit = defineEmits<{ expired: []; reference: [selection: WebsiteSelection] }>();
 const frame = ref<HTMLIFrameElement | null>(null);
 const route = ref({ page: 'index.html', search: '' });
 const storage: Record<string, string> = Object.create(null);
@@ -19,7 +19,15 @@ function openFrame() {
   const attachedRoute = route.value;
   let active = 0;
   port1.onmessage = async ({ data }) => {
-    if (!data || typeof data !== 'object') return;
+    if (channel !== port1 || !data || typeof data !== 'object') return;
+    if (data.type === 'reference') {
+      const text = typeof data.text === 'string' && data.text.trim();
+      if (!props.anonymous && text && text.length <= 12000) {
+        emit('reference', { kind: 'website', artifactId: props.value.revision, page: attachedRoute.page,
+          label: '网页 · ' + attachedRoute.page, text });
+      }
+      return;
+    }
     if (data.type === 'storage') {
       previewStorageUpdate(storage, data);
       return;
@@ -46,7 +54,8 @@ function openFrame() {
       active--;
     }
   };
-  frame.value?.contentWindow?.postMessage({ type: 'builder-preview', ...attachedRoute, storage, files: { ...props.value.files } }, '*', [port2]);
+  frame.value?.contentWindow?.postMessage({ type: 'builder-preview', ...attachedRoute, storage,
+    files: { ...props.value.files }, references: !props.anonymous }, '*', [port2]);
 }
 
 onBeforeUnmount(() => channel?.close());

@@ -3,18 +3,19 @@ import { readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import Fastify, { LogController } from 'fastify';
-import { chatCompletion, isDeepSeek, parseEndpoint, PublicError, retryModelCompletion } from './models.mjs';
+import { chatCompletion, isDeepSeek, parseEndpoint, PublicError, retryModelCompletion, supportsImageInput, UnsupportedImageInputError } from './models.mjs';
 import { buildWebsite, GenerationTimeoutError } from './generation.mjs';
 import { makeCodeRunner } from './code-runner.mjs';
 import { loadProjectMemory } from './project-memory.mjs';
-import { makeBrowserTester } from './browser-tester.mjs';
+import { makeBrowserSession, makeBrowserTester } from './browser-tester.mjs';
 import { previewInput } from './preview-requests.mjs';
 import { checkPassword, cookieValue, hashPassword, openStore, sessionLifetime, token } from './storage.mjs';
 import { makePreviews } from './preview.mjs';
+import { inspectPreviewData } from './preview-data.mjs';
 import { demoCompletion } from './demo.mjs';
 import { cleanReport, quickResearchReply, reportDocument, runResearchTurn } from './research.mjs';
 import { showReportCharts } from './report-charts.mjs';
-import { deepSeekWebTools } from './web-research.mjs';
+import { deepSeekWebTools, readUserWebLinks } from './web-research.mjs';
 import { normalizeDeck } from './ppt-deck.mjs';
 import { closePptBrowser } from './ppt-browser.mjs';
 import { exportDeckToPdf, exportDeckToPptx } from './ppt-export.mjs';
@@ -22,14 +23,16 @@ import { quickPptReply, runPptTurn } from './ppt.mjs';
 import { normalizeWordDoc } from './word-doc.mjs';
 import { exportWordToDocx, exportWordToPdf } from './word-export.mjs';
 import { quickWordReply, runWordTurn } from './word.mjs';
-import { makeKnowledgeParser } from './knowledge.mjs';
+import { knowledgeHtmlText, makeKnowledgeParser } from './knowledge.mjs';
 import { makeKnowledgeImageLoader } from './knowledge-image.mjs';
 import { makeEmbeddingClient, makeRerankClient, openKnowledgeVectorStore } from './knowledge-vector.mjs';
 import { runKnowledgeAgent } from './knowledge-agent.mjs';
-import { createAgentTrace } from './agent-trace.mjs';
+import { createAgentTrace, reportedToolFailure } from './agent-trace.mjs';
+import { createAgentQuestionSession } from './agent-questions.mjs';
+import { readArtifactSelection } from './artifact-selection.mjs';
 import { registerKnowledgeRoutes } from './knowledge-routes.mjs';
 import { makeDocumentParser } from './document-parser.mjs';
-import { registerAttachmentRoutes } from './attachments.mjs';
+import { addUserContext, registerAttachmentRoutes, resolveChatAttachments } from './attachments.mjs';
 import { makeWorkspaceEvents } from './workspace-events.mjs';
 
 const id = () => randomUUID().replaceAll('-', '');
@@ -37,7 +40,7 @@ const dayKey = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 1
 const sessionKey = (request) => cookieValue(request.headers.cookie);
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const assetTypes = { js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml' };
-const selectProjects = `SELECT projects.*, CASE
+const selectProjects = `SELECT projects.*, default_knowledge_projects.project_id IS NOT NULL AS default_knowledge, CASE
   WHEN research_projects.project_id IS NOT NULL THEN 'research'
   WHEN ppt_projects.project_id IS NOT NULL THEN 'ppt'
   WHEN word_projects.project_id IS NOT NULL THEN 'word'
@@ -48,7 +51,8 @@ END AS kind
   LEFT JOIN research_projects ON research_projects.project_id = projects.id
   LEFT JOIN ppt_projects ON ppt_projects.project_id = projects.id
   LEFT JOIN word_projects ON word_projects.project_id = projects.id
-  LEFT JOIN knowledge_projects ON knowledge_projects.project_id = projects.id`;
+  LEFT JOIN knowledge_projects ON knowledge_projects.project_id = projects.id
+  LEFT JOIN default_knowledge_projects ON default_knowledge_projects.project_id = projects.id`;
 
 function field(value, label, max, min = 1) {
   const result = typeof value === 'string' ? value.trim() : '';
@@ -89,6 +93,7 @@ export async function createApp(config) {
   });
   const shareWindow = config.shareWindow ?? 86400000;
   const tasks = new Map();
+  const agentQuestions = new Map();
   let closing = false;
   const draftPreviews = new Map();
   const completion = config.completion ?? chatCompletion;
@@ -112,6 +117,7 @@ export async function createApp(config) {
     request: config.rerankFetch
   });
   const testBrowser = config.testBrowser ?? makeBrowserTester(config.browserLauncher);
+  const openPlaywright = config.openPlaywright ?? makeBrowserSession(config.browserLauncher);
   const prefix = config.basePath ?? '';
   const platform = { id: 'platform', name: 'DeepSeek', model: config.deepseekModel || 'deepseek-flash', source: 'platform', available: Boolean(config.deepseekKey) };
   const demo = { id: 'demo', name: '待办演示', model: '内置示例', source: 'demo', available: true };
@@ -145,7 +151,7 @@ export async function createApp(config) {
     return account;
   }
   function project(projectId, owner) {
-    const found = store.get(selectProjects + ' WHERE projects.id = ? AND user_id = ?', projectId, owner);
+    const found = store.get(selectProjects + ' WHERE projects.id = ? AND projects.user_id = ?', projectId, owner);
     if (!found) throw new PublicError(404, '项目不存在。');
     return found;
   }
@@ -153,10 +159,23 @@ export async function createApp(config) {
   function projectChat(projectId, value) {
     if (value == null) return null;
     const chat = field(value, '对话', 64);
-    if (!store.get('SELECT id FROM project_chats WHERE id = ? AND project_id = ?', chat, projectId)) {
+    if (!store.get('SELECT id FROM project_chats WHERE id = ? AND project_id = ?', chat, projectId)
+      && !documentExists(projectId, chat)) {
       throw new PublicError(404, '找不到这条对话。');
     }
     return chat;
+  }
+  function documentExists(projectId, documentId) {
+    return store.get("SELECT id, ext FROM knowledge_nodes WHERE id = ? AND project_id = ? AND (node_type = 'doc' OR (node_type = 'file' AND ext IN ('.html', '.htm')))", documentId, projectId);
+  }
+  function ensureDefaultKnowledge(owner) {
+    store.transaction(() => {
+      if (store.get('SELECT project_id FROM default_knowledge_projects WHERE user_id = ?', owner)) return;
+      const projectId = id();
+      store.run('INSERT INTO projects VALUES (?, ?, ?, ?, NULL)', projectId, owner, '默认知识库', Date.now());
+      store.run('INSERT INTO knowledge_projects VALUES (?)', projectId);
+      store.run('INSERT INTO default_knowledge_projects VALUES (?, ?)', owner, projectId);
+    });
   }
   function revision(item) {
     if (!item.active_revision) throw new PublicError(409, '请先生成一个网站版本。');
@@ -194,6 +213,7 @@ export async function createApp(config) {
   expiryTimer.unref();
   const projectView = (item) => ({
     id: item.id, name: item.name, kind: item.kind, updated: item.updated, revision: item.active_revision, preview: preview.status(item.id),
+    ...(item.default_knowledge ? { defaultKnowledge: true } : {}),
     draftRevision: activeDraft(item)?.id ?? null, hasSavedDraft: Boolean(savedDraft(item))
   });
   function activeDraft(item) {
@@ -214,7 +234,7 @@ export async function createApp(config) {
       const { files } = store.get('SELECT draft_files AS files FROM generation_runs WHERE message_id = ?', saved.message_id);
       if (item.active_revision) await preview.stop(item.id);
       signal?.throwIfAborted();
-      await startDraft(item, { ...saved, files }, signal);
+      await startDraft(item, { ...saved, files }, signal, { replaceOther: true });
     } else {
       const draft = activeDraft(item);
       if (draft) {
@@ -225,7 +245,7 @@ export async function createApp(config) {
         signal?.throwIfAborted();
         const current = project(item.id, item.user_id);
         return { current, revision: revision(current) };
-      }, signal);
+      }, signal, { replaceOther: true });
     }
     return projectView(project(item.id, item.user_id));
   }
@@ -238,12 +258,12 @@ export async function createApp(config) {
     return projectView(project(item.id, item.user_id));
   }
 
-  async function startDraft(item, saved, signal) {
+  async function startDraft(item, saved, signal, options) {
     const key = 'draft:' + saved.message_id;
     const draft = { id: saved.id, key, files: saved.files, baseRevision: item.active_revision };
     const current = { ...item, id: key, active_revision: draft.id };
     const previous = draftPreviews.get(item.id);
-    if (previous && (previous.key !== key || previous.id !== draft.id)) {
+    if (previous && (previous.key !== key || previous.id !== draft.id || preview.status(previous.key) === 'stopped')) {
       await preview.delete(previous.key, () => [{ id: previous.id }]);
       if (draftPreviews.get(item.id) === previous) draftPreviews.delete(item.id);
     }
@@ -256,7 +276,7 @@ export async function createApp(config) {
         }
         draftPreviews.set(item.id, draft);
       }
-    }), signal);
+    }), signal, options);
     return draft;
   }
   function modelRow(modelId, owner) {
@@ -264,7 +284,8 @@ export async function createApp(config) {
     if (!model) throw new PublicError(404, '模型配置不存在。');
     return model;
   }
-  const modelView = (row) => ({ id: row.id, name: row.name, baseUrl: row.base_url, model: row.model, source: 'custom', available: true });
+  const modelView = (row) => ({ id: row.id, name: row.name, baseUrl: row.base_url, model: row.model,
+    imageInput: row.image_input, source: 'custom', available: true });
   function modelConfig(modelId, owner) {
     if (modelId === 'platform') {
       if (!config.deepseekKey) throw new PublicError(503, '平台 DeepSeek Key 尚未配置，请切换至自带模型。');
@@ -281,7 +302,9 @@ export async function createApp(config) {
     const key = typeof value?.key === 'string' && value.key.trim() ? field(value.key, 'API Key', 1024) : '';
     if (!key && (!existing || existing.base_url !== baseUrl)) throw new PublicError(400, '请为该接口地址填写 API Key。');
     if (/[\r\n]/.test(key)) throw new PublicError(400, 'API Key 不能包含换行。');
-    return { name, model, baseUrl, key };
+    const imageInput = value.imageInput ?? existing?.image_input ?? 'auto';
+    if (!['auto', 'native', 'ocr'].includes(imageInput)) throw new PublicError(400, '图片输入方式无效。');
+    return { name, model, baseUrl, key, imageInput };
   }
   const cookie = (value, age) => 'builder_session=' + (value ?? '') + '; Path=' + (prefix || '') +
     '/; HttpOnly; SameSite=Lax; Max-Age=' + age + (config.origin.startsWith('https:') ? '; Secure' : '');
@@ -303,7 +326,7 @@ export async function createApp(config) {
     app.log.error({ name: error.name, code: error.code }, 'Unhandled request error');
     return reply.code(500).send({ error: '服务暂时不可用，请稍后重试。' });
   });
-  registerKnowledgeRoutes(app, {
+  const { saveKnowledgeFile } = registerKnowledgeRoutes(app, {
     root: prefix + '/api', store, ownedProject, newId: id, limit,
     parser: makeKnowledgeParser(config.mineruKey, config.mineruFetch),
     embedder: knowledgeEmbedder,
@@ -314,9 +337,9 @@ export async function createApp(config) {
     modelConfig,
     completeText
   });
+  const attachmentParser = makeDocumentParser(config.mineruKey, config.mineruFetch);
   registerAttachmentRoutes(app, {
-    root: prefix + '/api', store, ownedProject, projectChat, newId: id, limit,
-    parser: makeDocumentParser(config.mineruKey, config.mineruFetch)
+    root: prefix + '/api', store, ownedProject, projectChat, documentExists, newId: id, limit, parser: attachmentParser
   });
   route('GET', '/session', async (request) => ({ user: store.session(sessionKey(request)) ?? null, platform }));
   route('POST', '/register', async (request, reply) => {
@@ -329,6 +352,7 @@ export async function createApp(config) {
     if (store.get('SELECT id FROM users WHERE name = ?', name)) throw new PublicError(409, '这个用户名已被使用。');
     const account = { id: id(), name };
     store.run('INSERT INTO users VALUES (?, ?, ?)', account.id, name, hashed);
+    ensureDefaultKnowledge(account.id);
     store.endSession(sessionKey(request));
     return reply.code(201).header('Set-Cookie', cookie(store.createSession(account.id), sessionLifetime)).send({ user: account });
   });
@@ -339,6 +363,7 @@ export async function createApp(config) {
     if (typeof password !== 'string' || !password.length || password.length > 128) throw new PublicError(400, '请输入有效密码。');
     const account = store.get('SELECT * FROM users WHERE name = ?', name);
     if (!await checkPassword(password, account?.password)) throw new PublicError(401, '用户名或密码不正确。');
+    ensureDefaultKnowledge(account.id);
     store.endSession(sessionKey(request));
     return reply.header('Set-Cookie', cookie(store.createSession(account.id), sessionLifetime)).send({ user: { id: account.id, name: account.name } });
   });
@@ -346,14 +371,17 @@ export async function createApp(config) {
     store.endSession(sessionKey(request));
     return reply.header('Set-Cookie', cookie(null, 0)).send({ ok: true });
   });
-  route('GET', '/projects', async (request) =>
-    store.all(selectProjects + ' WHERE user_id = ? ORDER BY updated DESC', user(request).id).map(projectView));
+  route('GET', '/projects', async (request) => {
+    const owner = user(request).id;
+    ensureDefaultKnowledge(owner);
+    return store.all(selectProjects + ' WHERE projects.user_id = ? ORDER BY projects.updated DESC', owner).map(projectView);
+  });
   route('POST', '/projects', async (request, reply) => {
     const owner = user(request).id;
     const name = field(request.body?.name, '项目名称', 60);
     const kind = request.body?.kind ?? 'website';
     if (!['website', 'research', 'ppt', 'word', 'knowledge'].includes(kind)) throw new PublicError(400, '项目类型无效。');
-    if (store.get('SELECT count(*) AS count FROM projects WHERE user_id = ?', owner).count >= 30) throw new PublicError(409, '项目数量已达上限。');
+    if (store.get('SELECT count(*) AS count FROM projects WHERE user_id = ? AND id NOT IN (SELECT project_id FROM default_knowledge_projects)', owner).count >= 30) throw new PublicError(409, '项目数量已达上限。');
     const item = { id: id(), name, kind, user_id: owner, updated: Date.now(), active_revision: null };
     store.transaction(() => {
       store.run('INSERT INTO projects VALUES (?, ?, ?, ?, NULL)', item.id, owner, name, item.updated);
@@ -365,19 +393,22 @@ export async function createApp(config) {
     return reply.code(201).send(projectView(item));
   });
   function readWorkspace(item, chat, messageIds) {
-    const chats = store.all("SELECT id, coalesce(title, '新对话') AS title FROM project_chats WHERE project_id = ? ORDER BY created DESC, rowid DESC", item.id);
+    const chats = store.all("SELECT id, coalesce(title, '新对话') AS title FROM project_chats WHERE project_id = ? AND (document_id IS NULL OR document_id = ?) ORDER BY created DESC, rowid DESC", item.id, chat);
+    if (chat && !chats.some(row => row.id === chat) && documentExists(item.id, chat)) chats.unshift({ id: chat, title: '文档对话' });
     const activeGeneration = store.get("SELECT id, chat_id, agent_progress FROM messages WHERE project_id = ? AND state = 'running'", item.id) ?? null;
     const placeholders = messageIds?.map(() => '?').join(', ');
     const filter = placeholders ? ' AND messages.id IN (' + placeholders + ')' : '';
     const records = messageIds?.length === 0 ? [] : store.all(`SELECT messages.id, prompt, model_id, model_name, state, response, created, result_type, agent_progress, agent_events,
       agent_started_at, agent_elapsed_ms,
+      (SELECT json_extract(context, '$.artifactSelection') FROM agent_run_context WHERE message_id = messages.id) AS artifact_selection,
+      (SELECT json_extract(context, '$.selection') FROM agent_run_context WHERE message_id = messages.id) AS document_selection,
       message_reasoning.message_id IS NOT NULL AS has_reasoning,
       EXISTS (SELECT 1 FROM generation_runs r
         WHERE r.message_id = messages.id AND r.base_revision IS ? AND r.draft_files IS NOT NULL) AS has_checkpoint FROM messages
       LEFT JOIN message_reasoning ON message_reasoning.message_id = messages.id
       WHERE project_id = ? AND chat_id IS ?${filter} ORDER BY created, messages.rowid`, item.active_revision, item.id, chat, ...(messageIds ?? []));
-    const attachedRows = item.kind === 'knowledge' || !records.length ? [] : store.all(
-      `SELECT id, message_id, name, size, created, state, error, thumbnail FROM chat_attachments
+    const attachedRows = !records.length ? [] : store.all(
+      `SELECT id, message_id, name, size, created, state, error, thumbnail, image_mime FROM chat_attachments
        WHERE project_id = ? AND chat_id IS ? AND message_id IS NOT NULL
        ${placeholders ? 'AND message_id IN (' + placeholders + ')' : ''}
        ORDER BY created ASC, rowid ASC`,
@@ -391,10 +422,13 @@ export async function createApp(config) {
       else attachmentsByMessage.set(mid, [meta]);
     }
     const now = Date.now();
-    return { project: projectView(item), chats, activeGeneration, researchSearchAvailable: Boolean(config.searchWeb ?? config.deepseekKey), messages: records.map(({ agent_events, agent_started_at, agent_elapsed_ms, ...record }) => ({
+    return { project: projectView(item), chats, activeGeneration, researchSearchAvailable: Boolean(config.searchWeb ?? config.deepseekKey), messages: records.map(({ agent_events, agent_started_at, agent_elapsed_ms, artifact_selection, document_selection, ...record }) => ({
       ...record,
       agent_events: agent_events ? JSON.parse(agent_events) : [],
+      ...(artifact_selection ? { artifact_selection: JSON.parse(artifact_selection) } : {}),
+      ...(document_selection ? { document_selection: JSON.parse(document_selection) } : {}),
       attachments: attachmentsByMessage.get(record.id) ?? [],
+      ...(agentQuestions.has(record.id) ? { agent_question: agentQuestions.get(record.id).view } : {}),
       agent_elapsed_ms: record.state === 'running' && agent_started_at !== null ? Math.max(0, now - agent_started_at) : agent_elapsed_ms
     })) };
   }
@@ -470,6 +504,42 @@ export async function createApp(config) {
     if (!row) throw new PublicError(404, '找不到该条对话。');
     return row;
   });
+  route('GET', '/agent-errors', async (request) => {
+    const owner = user(request);
+    const before = request.query?.before;
+    if (before !== undefined && (typeof before !== 'string' || !/^[1-9]\d{0,15}$/.test(before) || !Number.isSafeInteger(Number(before)))) {
+      throw new PublicError(400, '分页位置无效。');
+    }
+    const pageSize = 30;
+    const rows = store.all(`SELECT m.rowid AS cursor, m.id, p.id AS projectId, p.name AS projectName,
+      m.chat_id AS chatId, c.title AS chatTitle, substr(m.prompt, 1, 350) AS prompt, m.model_name AS modelName,
+      m.state, m.created,
+      (SELECT count(*) FROM agent_tool_calls t WHERE t.message_id = m.id AND ${reportedToolFailure}) AS failureCount
+      FROM messages m JOIN projects p ON p.id = m.project_id
+      LEFT JOIN project_chats c ON c.id = m.chat_id
+      WHERE p.user_id = ? AND m.state IN ('complete','failed','stopped')
+        AND NOT EXISTS (SELECT 1 FROM agent_tool_calls t WHERE t.message_id = m.id AND t.state = 'running')
+        AND EXISTS (SELECT 1 FROM agent_tool_calls t WHERE t.message_id = m.id AND ${reportedToolFailure})
+        AND NOT EXISTS (SELECT 1 FROM agent_error_dismissals d WHERE d.message_id = m.id)
+        ${before === undefined ? '' : 'AND m.rowid < ?'}
+      ORDER BY m.rowid DESC LIMIT ?`, owner.id, ...(before === undefined ? [] : [Number(before)]), pageSize + 1);
+    const page = rows.slice(0, pageSize);
+    return {
+      runs: page.map(({ cursor, ...run }) => run),
+      next: rows.length > pageSize ? String(page.at(-1).cursor) : null
+    };
+  });
+  route('DELETE', '/agent-errors/:messageId', async (request) => {
+    const owner = user(request);
+    const run = store.get(`SELECT m.id FROM messages m JOIN projects p ON p.id = m.project_id
+      WHERE m.id = ? AND p.user_id = ? AND m.state IN ('complete','failed','stopped')
+        AND NOT EXISTS (SELECT 1 FROM agent_tool_calls t WHERE t.message_id = m.id AND t.state = 'running')
+        AND EXISTS (SELECT 1 FROM agent_tool_calls t WHERE t.message_id = m.id AND ${reportedToolFailure})`,
+    request.params.messageId, owner.id);
+    if (!run) throw new PublicError(404, '找不到该条工具失败记录。');
+    store.run('INSERT OR IGNORE INTO agent_error_dismissals (message_id) VALUES (?)', run.id);
+    return { ok: true };
+  });
   route('GET', '/projects/:id/messages/:messageId/trace', async (request) => {
     const item = ownedProject(request);
     const entry = store.get(`SELECT m.id, m.prompt, m.model_id, m.model_name, m.state, m.response, m.created,
@@ -478,9 +548,11 @@ export async function createApp(config) {
       LEFT JOIN agent_run_context c ON c.message_id = m.id WHERE m.id = ? AND m.project_id = ?`, request.params.messageId, item.id);
     if (!entry) throw new PublicError(404, '找不到该条对话。');
     const { context, reasoning, agent_events, ...message } = entry;
-    const tools = store.all('SELECT * FROM agent_tool_calls WHERE message_id = ? ORDER BY started_at, rowid', entry.id)
-      .map(({ id, tool_name, arguments: args, result, error, state, started_at, elapsed_ms }) => ({
-        id, name: tool_name, arguments: args, result, error, state, startedAt: started_at, elapsedMs: elapsed_ms
+    const tools = store.all(`SELECT t.*, ${reportedToolFailure} AS is_failure
+      FROM agent_tool_calls t WHERE t.message_id = ? ORDER BY t.started_at, t.rowid`, entry.id)
+      .map(({ id, tool_name, arguments: args, result, error, state, started_at, elapsed_ms, agent, is_failure }) => ({
+        id, name: tool_name, arguments: args, result, error, state, startedAt: started_at, elapsedMs: elapsed_ms,
+        failed: Boolean(is_failure), ...(agent && { agent })
       }));
     return { message, context: context ? JSON.parse(context) : null, reasoning: reasoning ?? '',
       events: agent_events ? JSON.parse(agent_events) : [], tools };
@@ -493,6 +565,7 @@ export async function createApp(config) {
   });
   route('DELETE', '/projects/:id', async (request) => {
     const item = ownedProject(request);
+    if (item.default_knowledge) throw new PublicError(409, '默认知识库不能删除。');
     const running = store.get("SELECT id FROM messages WHERE project_id = ? AND state = 'running'", item.id);
     const job = running && tasks.get(running.id);
     job?.controller.abort();
@@ -641,13 +714,56 @@ export async function createApp(config) {
       .header('Content-Disposition', "attachment; filename=document.docx; filename*=UTF-8''" + fileName + '.docx')
       .send(docx);
   });
+  route('POST', '/projects/:id/generated-files/:messageId/copy', async (request, reply) => {
+    const source = ownedProject(request);
+    const target = project(field(request.body?.knowledgeId, '知识库', 64), source.user_id);
+    if (target.kind !== 'knowledge') throw new PublicError(404, '知识库不存在。');
+    limit('knowledge-upload:' + source.user_id, 60, 3600000);
+    let title;
+    let ext;
+    let bytes;
+    let extractedText;
+    if (source.kind === 'research') {
+      const { report } = ownedReport(request);
+      title = source.name;
+      ext = '.html';
+      bytes = Buffer.from(reportDocument(report.html));
+      extractedText = knowledgeHtmlText(report.html);
+    } else if (source.kind === 'ppt') {
+      const { deck } = ownedPptDeck(request);
+      title = deck.title || source.name;
+      ext = '.pptx';
+      bytes = await exportDeckToPptx(deck);
+    } else if (source.kind === 'word') {
+      const { doc } = ownedWordDoc(request);
+      title = doc.title || source.name;
+      ext = '.docx';
+      bytes = await exportWordToDocx(doc);
+    } else {
+      throw new PublicError(404, '找不到可复制的生成文件。');
+    }
+    const baseName = title.replace(/[/\\\u0000-\u001f\u007f]/gu, '_').trim().slice(0, 150) || '生成文件';
+    const node = await saveKnowledgeFile(target, {
+      name: baseName + ext, ext, bytes, extractedText, parentId: request.body?.parentId, keepOnParseFailure: true
+    });
+    return reply.code(201).send(node);
+  });
   route('POST', '/projects/:id/generate', async (request, reply) => {
     const item = ownedProject(request);
     const research = item.kind === 'research';
     const ppt = item.kind === 'ppt';
     const word = item.kind === 'word';
     const knowledge = item.kind === 'knowledge';
-    const chat = projectChat(item.id, request.body?.chatId);
+    const knowledgeDocumentId = knowledge && request.body?.documentId != null
+      ? field(request.body.documentId, '编辑文档', 64) : null;
+    const knowledgeDocument = knowledgeDocumentId && documentExists(item.id, knowledgeDocumentId);
+    if (knowledgeDocumentId && !knowledgeDocument) {
+      throw new PublicError(404, '找不到可编辑的当前文档。');
+    }
+    const chat = knowledgeDocumentId ?? projectChat(item.id, request.body?.chatId);
+    if (knowledge && chat && !knowledgeDocumentId && documentExists(item.id, chat)) {
+      throw new PublicError(400, '文档对话需要指定当前文档。');
+    }
     const resumeId = request.body?.resumeMessageId == null ? null : field(request.body.resumeMessageId, '生成记录', 64);
     const resume = resumeId && store.get(`SELECT m.*, r.base_revision, r.draft_files FROM messages m JOIN generation_runs r ON r.message_id = m.id
       WHERE m.id = ? AND m.project_id = ? AND m.chat_id IS ? AND m.state IN ('failed', 'stopped')
@@ -656,17 +772,41 @@ export async function createApp(config) {
       throw new PublicError(409, '当前版本没有可继续的候选。');
     }
     const prompt = resume ? resume.prompt : field(request.body?.prompt, '需求', 6000);
-    const quickReply = research ? quickResearchReply(prompt) : ppt ? quickPptReply(prompt) : word ? quickWordReply(prompt) : undefined;
+    const suppliedSelection = request.body?.artifactSelection;
+    let artifactTarget;
+    if (item.kind === 'website' && suppliedSelection?.kind === 'website') {
+      const artifactId = field(suppliedSelection.artifactId, '引用版本', 64);
+      const page = field(suppliedSelection.page, '引用页面', 180);
+      const text = field(suppliedSelection.text, '网页选区', 12000);
+      const candidate = savedDraft(item);
+      const source = artifactId === item.active_revision
+        ? revision(item)
+        : candidate?.id === artifactId
+          ? store.get('SELECT draft_files AS files FROM generation_runs WHERE message_id = ?', candidate.message_id)
+          : undefined;
+      if (!source || !page.endsWith('.html') || !Object.hasOwn(browserFiles(source.files), page)) {
+        throw new PublicError(409, '引用的网页版本已更新，请重新选择。');
+      }
+      artifactTarget = { reference: { kind: 'website', artifactId, page, text, label: '网页 · ' + page } };
+    } else {
+      artifactTarget = readArtifactSelection(store, item, chat, suppliedSelection);
+    }
+    const artifactSelection = artifactTarget?.reference;
+    const hasDraftAttachments = Boolean(store.get(
+      "SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND state = 'ready' LIMIT 1",
+      item.id, chat
+    ));
+    const quickReply = artifactSelection || hasDraftAttachments ? undefined : research ? quickResearchReply(prompt)
+      : ppt ? quickPptReply(prompt) : word ? quickWordReply(prompt) : undefined;
     const modelId = resume ? resume.model_id : field(request.body?.modelId ?? 'platform', '模型', 64);
     if (item.kind !== 'website' && modelId === 'demo') throw new PublicError(400, research ? '请选择支持联网调研的模型。' : '请选择支持对话生成的模型。');
+    if (modelId === 'demo' && store.get(
+      "SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND image_mime IS NOT NULL LIMIT 1",
+      item.id, chat
+    )) throw new PublicError(400, '请选择对话模型来处理这张图片。');
     const knowledgeFolderId = knowledge && typeof request.body?.folderId === 'string' && request.body.folderId.trim()
       ? field(request.body.folderId, '搜索目录', 64)
       : null;
-    const knowledgeDocumentId = knowledge && request.body?.documentId != null
-      ? field(request.body.documentId, '编辑文档', 64) : null;
-    if (knowledgeDocumentId && !store.get("SELECT id FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'doc'", knowledgeDocumentId, item.id)) {
-      throw new PublicError(404, '找不到可编辑的当前文档。');
-    }
     let knowledgeSelection = null;
     if (knowledge && request.body?.selection != null) {
       const value = request.body.selection;
@@ -677,7 +817,7 @@ export async function createApp(config) {
       }
       knowledgeSelection = { text: value.text, from: value.from, to: value.to, startBlock: value.startBlock, endBlock: value.endBlock };
     }
-    if (!knowledge && !resume && store.get(
+    if (!resume && store.get(
       "SELECT id FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND state IN ('uploading', 'parsing') LIMIT 1",
       item.id, chat
     )) {
@@ -687,7 +827,7 @@ export async function createApp(config) {
     const webKey = isDeepSeek(model) ? model.key : config.deepseekKey;
     const web = config.searchWeb === undefined && webKey ? deepSeekWebTools(webKey) : undefined;
     const search = config.searchWeb ?? web?.search;
-    const read = config.readResearchPage ?? web?.read;
+    const read = config.readResearchPage;
     const messageId = resumeId ?? id();
     const startedAt = Date.now();
     const started = performance.now();
@@ -707,9 +847,13 @@ export async function createApp(config) {
       } else if (!quickReply) {
         quota(item.user_id + ':' + (modelId === 'demo' ? 'demo' : 'custom'), config.dailyCustom ?? 30);
       }
+      if (knowledgeDocumentId) {
+        store.run(`INSERT INTO project_chats (id, project_id, title, created, document_id) VALUES (?, ?, '文档对话', ?, ?)
+          ON CONFLICT(id) DO NOTHING`, chat, item.id, startedAt, knowledgeDocumentId);
+      }
       store.run('INSERT INTO messages (id, project_id, chat_id, prompt, model_id, model_name, state, created, agent_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
         messageId, item.id, chat, prompt, modelId, model.name, 'running', startedAt, startedAt);
-      if (!knowledge) {
+      if (!knowledge || knowledgeDocumentId) {
         // 将本轮待发送的已就绪附件绑定到该条用户消息，发送后从输入框清空
         store.run(
           "UPDATE chat_attachments SET message_id = ? WHERE project_id = ? AND chat_id IS ? AND message_id IS NULL AND state = 'ready'",
@@ -723,12 +867,16 @@ export async function createApp(config) {
     });
     const notify = () => workspaceEvents.notify(item.id, messageId, chat);
     notify();
-    const attachments = knowledge ? [] : store.all(
-      "SELECT id, message_id, name, size, text FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state = 'ready' ORDER BY created ASC, rowid ASC",
+    const attachedFiles = (knowledge && !knowledgeDocumentId) || modelId === 'demo' ? [] : store.all(
+      "SELECT id, message_id, name, size, text, image_mime, batch FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state = 'ready' ORDER BY created ASC, rowid ASC",
       item.id, chat
     ).map((row) => ({ ...row, currentTurn: row.message_id === messageId }));
     const controller = new AbortController();
     const { signal } = controller;
+    const askUser = modelId === 'demo' ? undefined : createAgentQuestionSession({
+      messageId, pending: agentQuestions, signal, notify,
+      onWaiting: waiting => setProgress(waiting ? '等待你的确认…' : '正在继续处理…')
+    });
     function setProgress(stage) {
       if (signal.aborted) return;
       store.run("UPDATE messages SET agent_progress = ? WHERE id = ? AND state = 'running'", stage || null, messageId);
@@ -751,7 +899,7 @@ export async function createApp(config) {
       const onActivity = (detail, decision) => recordEvent({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
       const trace = createAgentTrace({ store, messageId, notify, onActivity, onProgress: setProgress, context: {
         projectId: item.id, projectKind: item.kind, chatId: chat, modelId, prompt,
-        documentId: knowledgeDocumentId, folderId: knowledgeFolderId, selection: knowledgeSelection,
+        documentId: knowledgeDocumentId, folderId: knowledgeFolderId, selection: knowledgeSelection, artifactSelection,
         webSearchAvailable: Boolean(search)
       } });
       const onReasoning = trace.onReasoning;
@@ -775,7 +923,52 @@ export async function createApp(config) {
         }
       }
       const flushReasoning = trace.flush;
+      let webPages = [];
+      function withWebReadErrors(value) {
+        const errors = webPages.filter(page => page.error &&
+          !(value?.includes(page.error) && (!page.requestedUrl || value.includes(page.requestedUrl))));
+        if (!errors.length) return value;
+        const notes = errors.map(page => '• ' + (page.requestedUrl ? page.requestedUrl + '：' : '') + page.error);
+        return [value, '网页读取结果\n' + notes.join('\n')].filter(Boolean).join('\n\n');
+      }
       try {
+        const attachmentOptions = {
+          store, parser: attachmentParser, signal,
+          onOcr: () => setProgress('正在用 MinerU 识别图片…')
+        };
+        const { attachments, images } = await resolveChatAttachments(attachedFiles, {
+          ...attachmentOptions, nativeImages: supportsImageInput(model.model, model.imageInput)
+        });
+        const userContext = {
+          images, prompt, websiteSelection: artifactSelection?.kind === 'website' ? artifactSelection : undefined,
+          attachments: knowledgeDocumentId ? attachments : []
+        };
+        let ocrFallback;
+        const turnCompletion = async (selected, messages, maxTokens, options) => {
+          if (ocrFallback) await ocrFallback;
+          try {
+            return await completion(selected, addUserContext(messages, userContext), maxTokens, options);
+          } catch (error) {
+            if (!(error instanceof UnsupportedImageInputError) || !images.length || model.imageInput === 'native') throw error;
+            ocrFallback ??= resolveChatAttachments(attachedFiles.filter(file => file.image_mime), {
+              ...attachmentOptions, nativeImages: false
+            }).then(result => {
+              userContext.images = [];
+              userContext.attachments = [...userContext.attachments, ...result.attachments];
+            });
+            await ocrFallback;
+            return completion(selected, addUserContext(messages, userContext), maxTokens, options);
+          }
+        };
+        if (!quickReply && modelId !== 'demo') {
+          webPages = await readUserWebLinks(prompt, {
+            read, askUser, signal, onToolEvent,
+            onActivity(detail, host) {
+              setProgress(detail + '…');
+              return onActivity(detail, host);
+            }
+          });
+        }
         if (knowledge) {
           setProgress('正在理解你的请求…');
           const recent = store.all(`SELECT substr(prompt, 1, 700) AS request, substr(response, 1, 900) AS answer FROM messages
@@ -789,21 +982,22 @@ export async function createApp(config) {
             projectId: item.id,
             folderId: knowledgeFolderId,
             documentId: knowledgeDocumentId,
+            htmlDocument: Boolean(knowledgeDocument?.ext), blobRoot: knowledgeBlobRoot,
             selection: knowledgeSelection,
             newId: id,
             prompt,
             recent,
             signal,
             complete: completeText(model),
-            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options,
+            completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options,
               (attempt, reason) => { setProgress(`正在第 ${attempt} 次重试模型请求…`); onActivity('重试模型请求', reason); }),
-            search, read, onReasoning, onToolEvent, onActivity,
+            search, read, webPages, askUser, onReasoning, onToolEvent, onActivity,
             onProgress: (stage) => { setProgress(stage); recordEvent({ kind: 'progress', detail: stage }); }
           });
           signal.throwIfAborted();
           store.transaction(() => {
             store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-              answer, elapsed(), messageId);
+              withWebReadErrors(answer), elapsed(), messageId);
             store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
           });
           return;
@@ -817,16 +1011,16 @@ export async function createApp(config) {
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在理解请求…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runResearchTurn({
-            prompt, previous: previous?.html.slice(0, 24000), recent, attachments, search, read,
+            prompt, previous: artifactTarget?.content ?? previous?.html.slice(0, 24000), artifactSelection, recent, attachments, search, read, webPages, askUser,
             fetchCodePage: config.fetchResearchCodePage, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
-            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
+            completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options)
           });
           signal.throwIfAborted();
           store.transaction(() => {
             if (result.type === 'report') store.run('INSERT INTO reports (message_id, html) VALUES (?, ?)', messageId, result.html);
             store.run("UPDATE messages SET state = 'complete', result_type = ?, response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-              result.type, result.text ?? null, elapsed(), messageId);
+              result.type, withWebReadErrors(result.text) ?? null, elapsed(), messageId);
             store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
           });
           return;
@@ -834,22 +1028,22 @@ export async function createApp(config) {
         if (ppt) {
           const previousRow = !quickReply && store.get(`SELECT ppt_decks.deck FROM ppt_decks JOIN messages ON messages.id = ppt_decks.message_id
             WHERE project_id = ? AND chat_id IS ? ORDER BY messages.created DESC, messages.rowid DESC LIMIT 1`, item.id, chat);
-          const previousDeck = previousRow ? JSON.parse(previousRow.deck) : undefined;
+          const previousDeck = artifactTarget?.content ?? (previousRow ? JSON.parse(previousRow.deck) : undefined);
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在规划 PPT 结构与视觉主题…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runPptTurn({
-            prompt, previousDeck, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
+            prompt, previousDeck, artifactSelection, recent, attachments, search, read, webPages, askUser, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
-            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
+            completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options)
           });
           flushReasoning();
           signal.throwIfAborted();
           store.transaction(() => {
             if (result.type === 'ppt') store.run('INSERT INTO ppt_decks (message_id, deck) VALUES (?, ?)', messageId, JSON.stringify(result.deck));
             store.run("UPDATE messages SET state = 'complete', result_type = ?, response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-              result.type, result.type === 'ppt' ? result.summary : result.text ?? null, elapsed(), messageId);
+              result.type, withWebReadErrors(result.type === 'ppt' ? result.summary : result.text) ?? null, elapsed(), messageId);
             store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
           });
           return;
@@ -857,22 +1051,22 @@ export async function createApp(config) {
         if (word) {
           const previousRow = !quickReply && store.get(`SELECT word_docs.doc FROM word_docs JOIN messages ON messages.id = word_docs.message_id
             WHERE project_id = ? AND chat_id IS ? ORDER BY messages.created DESC, messages.rowid DESC LIMIT 1`, item.id, chat);
-          const previousDoc = previousRow ? JSON.parse(previousRow.doc) : undefined;
+          const previousDoc = artifactTarget?.content ?? (previousRow ? JSON.parse(previousRow.doc) : undefined);
           const recent = quickReply ? [] : store.all(`SELECT substr(prompt, 1, 1500) AS request, substr(response, 1, 2000) AS answer,
             result_type AS result FROM messages WHERE project_id = ? AND chat_id IS ? AND state = 'complete'
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在规划 Word 文档结构与样式…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runWordTurn({
-            prompt, previousDoc, recent, attachments, search, read, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
+            prompt, previousDoc, artifactSelection, recent, attachments, search, read, webPages, askUser, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
-            completion: (messages, maxTokens, options) => retryModelCompletion(completion, model, messages, maxTokens, options)
+            completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options)
           });
           flushReasoning();
           signal.throwIfAborted();
           store.transaction(() => {
             if (result.type === 'word') store.run('INSERT INTO word_docs (message_id, doc) VALUES (?, ?)', messageId, JSON.stringify(result.doc));
             store.run("UPDATE messages SET state = 'complete', result_type = ?, response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-              result.type, result.type === 'word' ? result.summary : result.text ?? null, elapsed(), messageId);
+              result.type, withWebReadErrors(result.type === 'word' ? result.summary : result.text) ?? null, elapsed(), messageId);
             store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
           });
           return;
@@ -898,7 +1092,7 @@ export async function createApp(config) {
           const stage = ++modelTurns === 1 ? '正在等待模型返回首个结果…' : '正在等待模型返回下一步结果…';
           setProgress(stage);
           if (modelTurns === 1) recordEvent({ kind: 'progress', detail: stage });
-          return retryModelCompletion(completion, model, messages, maxTokens, options, (attempt, reason) => {
+          return retryModelCompletion(turnCompletion, model, messages, maxTokens, options, (attempt, reason) => {
             const detail = `正在第 ${attempt} 次重试模型请求…`;
             setProgress(detail);
             onActivity(detail, reason);
@@ -906,9 +1100,17 @@ export async function createApp(config) {
         };
         const output = await buildWebsite(model, request, draftFiles ?? baseline, provider, {
             memory, attachments, signal, timeoutMs: config.generationTimeoutMs, react: true, runCode: makeCodeRunner(config.codeLauncher),
-            search, readWebPage: read,
-            testBrowser, requireBrowser: Boolean(testBrowser) && modelId !== 'demo',
+            search, readWebPage: read, webPages, askUser,
+            testBrowser, openPlaywright, requireBrowser: Boolean(testBrowser) && modelId !== 'demo',
             resumeDraft: Boolean(draftFiles), comparisonFiles: baseline ?? null,
+            async readPreviewData(args, toolSignal) {
+              await draftStart;
+              toolSignal.throwIfAborted();
+              const current = project(item.id, item.user_id);
+              const draft = activeDraft(current);
+              const data = inspectPreviewData(join(config.data, 'previews'), draft?.id ?? current.active_revision, args);
+              return { ...data, version: draft ? 'draft' : 'published' };
+            },
             async controlPreview(action, useDraft, toolSignal) {
               await draftStart;
               toolSignal.throwIfAborted();
@@ -954,7 +1156,7 @@ export async function createApp(config) {
           if (saved?.draft_id) throw new PublicError(422, '本轮未提交已验证的版本，已保留候选。\n\n' + output.summary);
           store.transaction(() => {
             store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-              output.summary, elapsed(), messageId);
+              withWebReadErrors(output.summary), elapsed(), messageId);
             store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
           });
           return;
@@ -971,7 +1173,7 @@ export async function createApp(config) {
           store.run('INSERT INTO revisions VALUES (?, ?, ?, ?)', next, item.id, (prior?.version ?? 0) + 1, JSON.stringify(output.files));
           store.run('UPDATE projects SET active_revision = ?, updated = ? WHERE id = ?', next, Date.now(), item.id);
           store.run("UPDATE messages SET state = 'complete', result_type = 'revision', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-            output.summary, elapsed(), messageId);
+            withWebReadErrors(output.summary), elapsed(), messageId);
           store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
         }), signal, !previewClosed);
       } catch (error) {
@@ -999,7 +1201,7 @@ export async function createApp(config) {
           else app.log.error(context, 'Generation failed');
         }
         store.run("UPDATE messages SET state = 'failed', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
-          response, elapsed(), messageId);
+          withWebReadErrors(response), elapsed(), messageId);
       } finally {
         trace.finish();
         notify();
@@ -1009,6 +1211,17 @@ export async function createApp(config) {
     tasks.set(messageId, { task, controller });
     task.finally(() => tasks.delete(messageId)).catch((error) => app.log.error({ code: error.code }, 'Could not finish task'));
     return reply.code(202).send({ id: messageId });
+  });
+  route('POST', '/projects/:id/messages/:messageId/questions/:questionId', async (request) => {
+    const item = ownedProject(request);
+    const row = store.get('SELECT id, state FROM messages WHERE id = ? AND project_id = ?', request.params.messageId, item.id);
+    if (!row) throw new PublicError(404, '找不到该对话。');
+    const pending = agentQuestions.get(row.id);
+    if (row.state !== 'running' || pending?.view.id !== request.params.questionId) {
+      throw new PublicError(409, '这个问题已回答或不再等待回答。');
+    }
+    pending.answer(request.body);
+    return { ok: true };
   });
   route('POST', '/projects/:id/messages/:messageId/stop', async (request, reply) => {
     const item = ownedProject(request);
@@ -1118,7 +1331,8 @@ export async function createApp(config) {
     const value = readModel(request.body);
     if (store.get('SELECT count(*) AS count FROM models WHERE user_id = ?', account.id).count >= 12) throw new PublicError(409, '已达到模型配置上限。');
     const modelId = id();
-    store.run('INSERT INTO models VALUES (?, ?, ?, ?, ?, ?)', modelId, account.id, value.name, value.baseUrl, value.model, store.encrypt(value.key, modelId, account.id));
+    store.run('INSERT INTO models (id, user_id, name, base_url, model, secret, image_input) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      modelId, account.id, value.name, value.baseUrl, value.model, store.encrypt(value.key, modelId, account.id), value.imageInput);
     return reply.code(201).send(modelView(modelRow(modelId, account.id)));
   });
   route('PUT', '/models/:id', async (request) => {
@@ -1126,7 +1340,8 @@ export async function createApp(config) {
     const row = modelRow(request.params.id, account.id);
     const value = readModel(request.body, row);
     const secret = value.key ? store.encrypt(value.key, row.id, account.id) : row.secret;
-    store.run('UPDATE models SET name = ?, base_url = ?, model = ?, secret = ? WHERE id = ?', value.name, value.baseUrl, value.model, secret, row.id);
+    store.run('UPDATE models SET name = ?, base_url = ?, model = ?, secret = ?, image_input = ? WHERE id = ?',
+      value.name, value.baseUrl, value.model, secret, value.imageInput, row.id);
     return modelView(modelRow(row.id, account.id));
   });
   route('DELETE', '/models/:id', async (request) => {

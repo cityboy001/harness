@@ -5,11 +5,12 @@ import {
 } from 'lucide-vue-next';
 import {
   api, message, uploadFile, type Conversation, type KnowledgeNode,
-  type KnowledgeNodeDetail, type KnowledgeTreeResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange
+  type KnowledgeNodeDetail, type KnowledgeTreeResponse, type Model, type ProjectChat, type KnowledgeDocumentSelection, type ChatChange, type ChatAttachment
 } from './api';
 import KnowledgeTree from './knowledge/KnowledgeTree.vue';
 import KnowledgeFolderView from './knowledge/KnowledgeFolderView.vue';
 import KnowledgeFilePreview from './knowledge/KnowledgeFilePreview.vue';
+import KnowledgeHtmlPane from './knowledge/KnowledgeHtmlPane.vue';
 import KnowledgeSearchQa from './knowledge/KnowledgeSearchQa.vue';
 import KnowledgeSearchModal from './knowledge/KnowledgeSearchModal.vue';
 import KnowledgeViewStatus from './knowledge/KnowledgeViewStatus.vue';
@@ -42,19 +43,23 @@ const props = defineProps<{
   creatingChat: boolean;
   activeGeneration: { id: string; chat_id: string | null; agent_progress: string | null } | null;
   workspaceError: string;
+  attachmentPending: boolean;
+  hasReadyImage: boolean;
 }>();
 
 const emit = defineEmits<{
   'update:selectedModel': [modelId: string];
   'select-chat': [chatId: string];
+  'document-chat': [documentId: string | null];
   'create-chat': [];
   'chat-changed': [change: ChatChange];
   'send-question': [prompt: string, folderId: string | null, retryModel?: string, documentId?: string, selection?: KnowledgeDocumentSelection];
   'stop-generation': [];
   'show-models': [];
+  'paste-attachments': [event: ClipboardEvent];
+  'open-attachment': [file: ChatAttachment];
 }>();
 
-const acceptTypes = '.docx,.xlsx,.pptx,.pdf,.png,.jpg,.jpeg,.webp,.gif,.bmp,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log';
 const maxUploadSize = 30 * 1024 * 1024;
 const basePath = computed(() => 'projects/' + props.projectId + '/knowledge');
 
@@ -63,7 +68,6 @@ const filePicker = ref<HTMLInputElement>();
 
 const nodes = ref<KnowledgeNode[]>([]);
 const mineruEnabled = ref(false);
-const imageEmbedding = ref(false);
 const embeddingEnabled = ref(false);
 const rerankEnabled = ref(false);
 const loading = ref(true);
@@ -127,6 +131,7 @@ const searchModalQuery = ref('');
 // 当前选中节点（null 表示根目录）
 const selectedNodeId = ref<string | null>(null);
 const selectedDetail = ref<KnowledgeNodeDetail | null>(null);
+
 const docEditorRef = ref<{ flush: (selection?: KnowledgeDocumentSelection) => Promise<void> }>();
 const docAgentRef = ref<{ focusPrompt: () => void }>();
 const docAgentSelection = ref<KnowledgeDocumentSelection>();
@@ -137,7 +142,8 @@ function onChatChanged(change: ChatChange) {
 const docAgentOpen = ref(true);
 const docAgentPreparing = ref(false);
 const docAgentRefreshing = ref(false);
-const docAgentBusy = computed(() => docAgentPreparing.value || docAgentRefreshing.value || props.sending || Boolean(props.activeGeneration));
+const docAgentBusy = computed(() => docAgentPreparing.value || docAgentRefreshing.value || props.sending ||
+  Boolean(props.activeGeneration && props.activeGeneration.chat_id === selectedNodeId.value));
 
 async function openSelectionAgent(selection: KnowledgeDocumentSelection) {
   docAgentSelection.value = selection;
@@ -148,13 +154,22 @@ async function openSelectionAgent(selection: KnowledgeDocumentSelection) {
 
 watch([selectedNodeId, () => props.selectedChat], () => { docAgentSelection.value = undefined; });
 
+function isHtmlReport(node: KnowledgeNode | null | undefined): boolean {
+  return node?.node_type === 'file' && (node.ext === '.html' || node.ext === '.htm');
+}
+function hasDocumentAgent(node: KnowledgeNode | null | undefined): boolean {
+  return node?.node_type === 'doc' || isHtmlReport(node);
+}
+
 async function sendDocumentQuestion(prompt: string, folderId: string | null, retryModel?: string) {
-  const documentId = selectedDetail.value?.node_type === 'doc' ? selectedDetail.value.id : null;
-  if (!documentId || !docEditorRef.value || docAgentBusy.value || props.loadingChat) return;
+  const detail = selectedDetail.value;
+  const documentId = detail?.id;
+  if (!documentId || !hasDocumentAgent(detail) || (!isHtmlReport(detail) && !docEditorRef.value) || docAgentBusy.value || props.loadingChat || props.activeGeneration) return;
   docAgentPreparing.value = true;
   try {
     const selection = docAgentSelection.value;
-    await docEditorRef.value.flush(selection);
+    if (!isHtmlReport(detail)) await docEditorRef.value?.flush(selection);
+    if (documentChatId.value !== documentId || props.selectedChat !== documentId) return;
     emit('send-question', prompt, folderId, retryModel, documentId, selection);
   } catch (cause) {
     bannerError.value = message(cause);
@@ -165,7 +180,7 @@ async function sendDocumentQuestion(prompt: string, folderId: string | null, ret
 
 watch(() => props.history.map(item => item.id + ':' + item.state).join('|'), async () => {
   const latest = props.history.at(-1);
-  if (selectedDetail.value?.node_type === 'doc' && !props.activeGeneration && latest && latest.state !== 'running') {
+  if (documentChatId.value === props.selectedChat && selectedDetail.value && hasDocumentAgent(selectedDetail.value) && !props.activeGeneration && latest && latest.state !== 'running') {
     if (latest.state === 'complete') docAgentSelection.value = undefined;
     docAgentRefreshing.value = true;
     try {
@@ -177,6 +192,7 @@ watch(() => props.history.map(item => item.id + ':' + item.state).join('|'), asy
 const loadingDetail = ref(false);
 const highlightText = ref('');
 const sourceExcerpt = ref('');
+const hitHintVisible = ref(false);
 const uploadTargetFolderId = ref<string | null>(null);
 
 // 左侧目录树拖动调宽
@@ -199,6 +215,21 @@ let pollTimer: ReturnType<typeof setInterval>;
 
 const nodeMap = computed(() => new Map(nodes.value.map((n) => [n.id, n])));
 const selectedNode = computed(() => (selectedNodeId.value ? nodeMap.value.get(selectedNodeId.value) ?? null : null));
+const documentChatId = computed(() => rightView.value === 'browse' &&
+  selectedNode.value && hasDocumentAgent(selectedNode.value) ? selectedNode.value.id : null);
+watch(documentChatId, (id) => emit('document-chat', id), { flush: 'sync' });
+
+function openKnowledgeChat(chatId: string) {
+  const node = nodeMap.value.get(chatId);
+  if (node && hasDocumentAgent(node)) {
+    docAgentOpen.value = true;
+    selectNode(node);
+    return;
+  }
+  rightView.value = 'ai';
+  aiSubTab.value = 'qa';
+  emit('select-chat', chatId);
+}
 
 const activeFolderId = computed<string | null>(() => {
   if (!selectedNode.value) return null;
@@ -299,7 +330,6 @@ async function refreshTree() {
     mineruEnabled.value = data.mineru;
     embeddingEnabled.value = data.embedding;
     rerankEnabled.value = Boolean(data.rerank);
-    imageEmbedding.value = Boolean(data.imageEmbedding);
     nodes.value = data.nodes;
 
     // 同步更新当前打开节点的最新状态，若刚解析/索引完成则自动刷新详情正文
@@ -309,12 +339,13 @@ async function refreshTree() {
         selectedNodeId.value = null;
         clearNodeDetail();
       } else if (selectedDetail.value && selectedDetail.value.id === fresh.id) {
-        const becameReady = selectedDetail.value.state !== 'ready' && fresh.state === 'ready';
+        const processingFinished = selectedDetail.value.state !== fresh.state &&
+          (fresh.state === 'ready' || fresh.state === 'failed');
         selectedDetail.value = {
           ...selectedDetail.value,
           ...fresh
         };
-        if (becameReady && fresh.node_type === 'file') {
+        if (processingFinished && fresh.node_type === 'file') {
           void loadNodeDetail(fresh.id);
         }
       }
@@ -354,15 +385,17 @@ function selectRoot() {
   clearNodeDetail();
   highlightText.value = '';
   sourceExcerpt.value = '';
+  hitHintVisible.value = false;
 }
 
 function selectNode(node: KnowledgeNode, highlight = '', excerpt = '') {
-  rightView.value = 'browse';
   if (selectedNodeId.value !== node.id) clearNodeDetail();
   selectedNodeId.value = node.id;
+  rightView.value = 'browse';
   treeRef.value?.ensureExpanded(node.node_type === 'folder' ? node.id : node.parent_id);
   highlightText.value = highlight;
   sourceExcerpt.value = excerpt;
+  hitHintVisible.value = Boolean(highlight || excerpt);
   if (node.node_type === 'folder') return;
 
   if (node.node_type === 'doc') prepareDocEditor();
@@ -510,8 +543,10 @@ async function moveNode(nodeId: string, targetFolderId: string | null) {
 
 async function deleteNode(node: KnowledgeNode) {
   const tip = node.node_type === 'folder'
-    ? `确定删除文件夹「${node.name}」及其内部全部文件和索引吗？此操作不可恢复。`
-    : `确定删除「${node.name}」及其向量索引吗？`;
+    ? `确定删除文件夹「${node.name}」及其内部全部文件、索引和文档 Agent 对话吗？此操作不可恢复。`
+    : node.node_type === 'doc'
+      ? `确定删除「${node.name}」？文档的 Agent 对话也会一并删除。`
+      : `确定删除「${node.name}」及其向量索引吗？`;
   if (!window.confirm(tip)) return;
   bannerError.value = '';
   try {
@@ -687,7 +722,6 @@ onUnmounted(() => {
     <input
       ref="filePicker"
       type="file"
-      :accept="acceptTypes"
       multiple
       hidden
       @change="onFilePicked"
@@ -743,7 +777,7 @@ onUnmounted(() => {
         </nav>
 
         <div class="kb-head-right">
-          <button v-if="rightView === 'browse' && selectedDetail?.node_type === 'doc'" type="button" class="quiet"
+          <button v-if="rightView === 'browse' && hasDocumentAgent(selectedDetail)" type="button" class="quiet"
             :aria-pressed="docAgentOpen" @click="docAgentOpen = !docAgentOpen"><Sparkles :size="14" /> Agent</button>
           <div class="kb-view-switch" role="tablist" aria-label="知识库主视图">
             <button type="button" :aria-pressed="rightView === 'browse'" @click="rightView = 'browse'">
@@ -779,7 +813,7 @@ onUnmounted(() => {
       </div>
 
       <div v-if="!mineruEnabled && rightView === 'browse'" class="kb-banner-info">
-        <span>未配置 MinerU。{{ imageEmbedding ? 'PDF 解析' : 'PDF 解析和图片 OCR' }}需要 MinerU。</span>
+        <span>未配置 MinerU。PDF 解析和图片 OCR 需要 MinerU。</span>
       </div>
 
       <div class="kb-main-body">
@@ -806,7 +840,7 @@ onUnmounted(() => {
           @update:scope-folder-id="searchScopeFolderId = $event"
           @update:selected-model="emit('update:selectedModel', $event)"
           @open-hit="openHitNode"
-          @select-chat="emit('select-chat', $event)"
+          @select-chat="openKnowledgeChat"
           @create-chat="emit('create-chat')"
           @chat-changed="onChatChanged"
           @send-question="(p, fid, rm) => emit('send-question', p, fid, rm)"
@@ -816,15 +850,19 @@ onUnmounted(() => {
 
         <KnowledgeViewStatus v-else-if="loading || (loadingDetail && !selectedDetail)" />
 
-        <div v-else-if="selectedDetail && selectedDetail.node_type === 'doc'" class="kb-document-workspace">
-        <KnowledgeDocEditor
+        <div v-else-if="selectedDetail && hasDocumentAgent(selectedDetail)" class="kb-document-workspace">
+        <KnowledgeHtmlPane v-if="isHtmlReport(selectedDetail)" :key="selectedDetail.id"
+          :project-id="projectId" :node="selectedDetail" :agent-busy="docAgentBusy" @ask-selection="openSelectionAgent" @reindex="reindexNode" />
+        <KnowledgeDocEditor v-else
           ref="docEditorRef"
           :key="selectedDetail.id"
           :project-id="projectId"
           :node="selectedDetail"
           :highlight-text="highlightText"
           :source-excerpt="sourceExcerpt"
+          :hit-hint-visible="hitHintVisible"
           :agent-busy="docAgentBusy"
+          @dismiss-hit-hint="hitHintVisible = false"
           @saved="patchNodeInList"
           @reindex="reindexNode"
           @ask-selection="openSelectionAgent"
@@ -838,16 +876,21 @@ onUnmounted(() => {
             :document-selection="docAgentSelection"
             :embedding-enabled="embeddingEnabled" :rerank-enabled="rerankEnabled"
             :models="models" :selected-model="selectedModel"
-            :chats="chats" :selected-chat="selectedChat" :history="history"
-            :loading-chat="loadingChat" :sending="sending || docAgentPreparing" :stopping="stopping"
+            :chats="[]" :selected-chat="selectedChat" :history="selectedChat === selectedDetail.id ? history : []"
+            :loading-chat="loadingChat || selectedChat !== selectedDetail.id" :sending="sending || docAgentPreparing" :stopping="stopping"
             :creating-chat="creatingChat" :active-generation="activeGeneration" :workspace-error="workspaceError"
+            :attachment-pending="attachmentPending"
+            :has-ready-image="hasReadyImage"
             @update:selected-model="emit('update:selectedModel', $event)"
-            @select-chat="emit('select-chat', $event)" @create-chat="emit('create-chat')"
-            @chat-changed="onChatChanged"
+            @select-chat="openKnowledgeChat" @chat-changed="onChatChanged"
             @send-question="sendDocumentQuestion" @stop-generation="emit('stop-generation')"
             @show-models="emit('show-models')" @open-hit="openHitNode"
             @clear-selection="docAgentSelection = undefined"
-          />
+            @paste-attachments="emit('paste-attachments', $event)"
+            @open-attachment="emit('open-attachment', $event)"
+          >
+            <template #attachments><slot name="document-attachments" /></template>
+          </KnowledgeSearchQa>
         </aside>
         </div>
 
@@ -859,6 +902,8 @@ onUnmounted(() => {
           :loading-detail="loadingDetail"
           :highlight-text="highlightText"
           :source-excerpt="sourceExcerpt"
+          :hit-hint-visible="hitHintVisible"
+          @dismiss-hit-hint="hitHintVisible = false"
           @reindex="reindexNode"
         />
 

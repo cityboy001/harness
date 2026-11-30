@@ -1,4 +1,4 @@
-import { createBrowserTools } from './generation-browser.mjs';
+import { createBrowserTools, normalizeBrowserContext } from './generation-browser.mjs';
 import { ModelOutputLimitError, PublicError } from './models.mjs';
 import { runReAct } from './react-agent.mjs';
 
@@ -47,8 +47,8 @@ export const mergeDelegatedTool = {
   }
 };
 
-export function createDelegation({ files, candidateFiles, createReader, definitions, testBrowser, comparisonFiles, runCode,
-  completion, signal, budget, maxTokens, activity, filePath, editPatch, mergePatches, currentFiles, stageCandidate, parseOutput }) {
+export function createDelegation({ files, candidateFiles, createReader, definitions, testBrowser, openPlaywright, comparisonFiles, runCode,
+  completion, signal, budget, maxTokens, activity, filePath, editPatch, mergePatches, currentFiles, stageCandidate, parseOutput, onToolEvent }) {
   let launched = 0;
   const batches = new Map();
   let sequence = 0;
@@ -117,12 +117,26 @@ export function createDelegation({ files, candidateFiles, createReader, definiti
         return { error: lastPatchError };
       }
     }
-    if (testBrowser && (snapshot || writePaths.length)) {
-      addTool('test_preview', 1, async args => {
+    if ((testBrowser || openPlaywright) && (snapshot || writePaths.length)) {
+      addTool('run_playwright', 1, async args => {
         if (!workingFiles?.['index.html'] || !workingFiles['server.js']) return JSON.stringify({ error: '当前文件缺少可运行的网站入口。' });
-        const browser = createBrowserTools(testBrowser, workingFiles, undefined, signal, false, { comparisonFiles });
-        return JSON.stringify(await browser.call(args));
-      }, 'actions', ['page', 'viewport']);
+        if (args?.source !== undefined) {
+          if (!openPlaywright || typeof args.source !== 'string' || !args.source.trim() || Buffer.byteLength(args.source) > 16000) {
+            return JSON.stringify({ error: '脚本不可用或 source 无效，可使用 checks 检查当前工作副本。' });
+          }
+          const launch = normalizeBrowserContext(args, workingFiles);
+          if (launch.error) return JSON.stringify(launch);
+          const browserSession = openPlaywright(workingFiles, launch);
+          try {
+            const { screenshots, ...result } = await browserSession.run(args.source);
+            return JSON.stringify(result);
+          } finally {
+            browserSession.close();
+          }
+        }
+        const browser = createBrowserTools(testBrowser, workingFiles, undefined, signal, false, { comparisonFiles, allowScreenshots: false });
+        return JSON.stringify(await browser.verify(undefined, args?.checks));
+      });
     }
     if (runCode) addTool('run_code', 1, async args => JSON.stringify(await runCode(args?.source, signal)));
 
@@ -135,6 +149,7 @@ export function createDelegation({ files, candidateFiles, createReader, definiti
           { role: 'user', content: JSON.stringify({ title: task.title, objective: task.objective, paths: readPaths, writePaths }) }
         ],
         definitions: availableTools, handlers, completion, signal, maxTokens: allocation.remaining,
+        onToolEvent: onToolEvent && (event => onToolEvent({ ...event, agent: task.title })),
         maxToolTurns: availableTools.length ? (writePaths.length ? 8 : 4) : 0, budget: allocation, progress: () => calls,
         ...(writePaths.length && { readReserve: 384 }),
         finishInstructions: writePaths.length

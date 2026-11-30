@@ -107,16 +107,18 @@ function mapMineruError(code, msg) {
 }
 
 export function makeDocumentParser(key, request = fetch) {
-  const fetchTimed = (url, options) =>
-    request(url, { redirect: 'error', signal: AbortSignal.timeout(25000), ...options });
+  const fetchTimed = (url, options = {}, signal) => {
+    const timeout = AbortSignal.timeout(25000);
+    return request(url, { redirect: 'error', ...options, signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
+  };
 
-  async function mineru(path, body) {
+  async function mineru(path, body, signal) {
     if (!key) throw new PublicError(503, '平台尚未配置 MINERU_API_KEY，当前只能直接读取文本文件。');
     const response = await fetchTimed('https://mineru.net/api/v4/' + path, {
       method: body ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
       ...(body && { body: JSON.stringify(body) })
-    });
+    }, signal);
     const value = await response.json().catch(() => null);
     if (!response.ok || !value || value.code !== 0 || !value.data) {
       throw mapMineruError(value?.code, value?.msg);
@@ -126,7 +128,7 @@ export function makeDocumentParser(key, request = fetch) {
 
   return {
     enabled: Boolean(key),
-    async submit(name, bytes) {
+    async submit(name, bytes, { signal } = {}) {
       const type = attachmentFileType(name);
       if (textExtensions.has(type)) {
         return { text: normalizeDocumentText(decodeText(bytes)) };
@@ -135,17 +137,17 @@ export function makeDocumentParser(key, request = fetch) {
       const data = await mineru('file-urls/batch', {
         files: [{ name, is_ocr: isImage }],
         model_version: isImage ? 'vlm' : 'pipeline'
-      });
+      }, signal);
       if (typeof data.batch_id !== 'string' || !/^[\da-z-]{1,100}$/i.test(data.batch_id) || !data.file_urls?.[0]) {
         throw new PublicError(502, 'MinerU 未返回有效的上传任务。');
       }
       // MinerU 文档明确要求上传到 OSS 签名链接时不设置 Content-Type 头
-      const upload = await fetchTimed(storageUrl(data.file_urls[0]), { method: 'PUT', body: bytes });
+      const upload = await fetchTimed(storageUrl(data.file_urls[0]), { method: 'PUT', body: bytes }, signal);
       if (!upload.ok) throw new PublicError(502, '文件未能上传到 MinerU，请重试。');
       return { batch: data.batch_id };
     },
-    async check(batch) {
-      const data = await mineru('extract-results/batch/' + encodeURIComponent(batch));
+    async check(batch, { signal } = {}) {
+      const data = await mineru('extract-results/batch/' + encodeURIComponent(batch), undefined, signal);
       const result = data.extract_result?.[0];
       if (!result) return null;
       if (result.state === 'failed') {
@@ -155,7 +157,7 @@ export function makeDocumentParser(key, request = fetch) {
         throw new PublicError(422, 'MinerU 解析失败：' + reason);
       }
       if (result.state !== 'done') return null;
-      const response = await fetchTimed(storageUrl(result.full_zip_url));
+      const response = await fetchTimed(storageUrl(result.full_zip_url), undefined, signal);
       if (!response.ok) throw new PublicError(502, '暂时无法下载 MinerU 的解析结果。');
       return readMarkdownFromZip(response.body);
     }
