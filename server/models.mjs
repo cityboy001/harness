@@ -110,7 +110,8 @@ function decodeModelJson(value) {
 
 const maxToolArgumentBytes = 128 * 1024;
 export function toolArgumentLimit(name) {
-  if (name === 'stage_changes' || name === 'submit_patch' || name === 'run_playwright') return maxToolArgumentBytes;
+  if (name === 'stage_changes') return Infinity;
+  if (name === 'submit_patch' || name === 'run_playwright') return maxToolArgumentBytes;
   if (name === 'run_code' || name === 'upsert_slide' || name === 'upsert_section' || name === 'edit_document') return 64 * 1024;
   if (name === 'set_deck_theme' || name === 'set_doc_meta') return 16 * 1024;
   return 8 * 1024;
@@ -158,7 +159,8 @@ export async function readCompletionStream(response, onReasoning) {
       if (typeof part.function?.name === 'string') call.function.name += part.function.name;
       if (typeof part.function?.arguments === 'string' && !call.argumentOverflow) {
         const args = call.function.arguments + part.function.arguments;
-        if (Buffer.byteLength(args) > maxToolArgumentBytes) {
+        // The name can arrive in fragments. Do not truncate a stage_changes payload.
+        if (!'stage_changes'.startsWith(call.function.name) && Buffer.byteLength(args) > maxToolArgumentBytes) {
           call.argumentOverflow = true;
           call.function.arguments = '{}';
         } else {

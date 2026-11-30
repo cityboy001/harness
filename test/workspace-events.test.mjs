@@ -46,8 +46,8 @@ test('workspace events send changed messages, isolate chats and recover from mis
   assert.equal((await request('GET', events, undefined, other)).statusCode, 404);
   assert.equal((await request('GET', events + '?chat=missing', undefined, owner)).statusCode, 404);
 
-  async function connect(suffix = '') {
-    const response = await fetch(config.origin + '/api/' + events + suffix, {
+  async function connect(suffix = '', path = events) {
+    const response = await fetch(config.origin + '/api/' + path + suffix, {
       headers: { cookie: owner }, signal: AbortSignal.timeout(8500)
     });
     assert.match(response.headers.get('content-type'), /^text\/event-stream/);
@@ -70,7 +70,7 @@ test('workspace events send changed messages, isolate chats and recover from mis
         buffer += decoder.decode(value, { stream: true });
       }
     }
-    return { next, close: () => reader.cancel() };
+    return { next, close: () => reader.cancel(), readToEnd: () => reader.read() };
   }
   const selected = await connect('?chat=' + chat);
   const main = await connect();
@@ -80,6 +80,14 @@ test('workspace events send changed messages, isolate chats and recover from mis
   const start = await request('POST', project + '/generate', { chatId: chat, prompt: '请说明样本数据的主要趋势' }, owner);
   assert.equal(start.statusCode, 202, start.body);
   const id = start.json().id;
+  const traceEvents = project + '/messages/' + id + '/trace/events';
+  assert.equal((await request('GET', traceEvents)).statusCode, 401);
+  assert.equal((await request('GET', traceEvents, undefined, other)).statusCode, 404);
+  assert.equal((await request('GET', project + '/messages/missing/trace/events', undefined, owner)).statusCode, 404);
+  const trace = await connect('', traceEvents);
+  const liveTrace = await trace.next();
+  assert.equal(liveTrace.type, 'snapshot');
+  assert.equal(liveTrace.data.message.state, 'running');
   const running = await selected.next();
   assert.equal(running.type, 'update');
   assert.equal(running.data.activeGeneration.id, id);
@@ -91,6 +99,13 @@ test('workspace events send changed messages, isolate chats and recover from mis
   await selected.close();
   await firstCompletion.promise;
   finish('样本数据逐渐增加。');
+  const finalTrace = await trace.next();
+  assert.equal(finalTrace.type, 'update');
+  assert.equal(finalTrace.data.message.state, 'complete');
+  assert.equal(finalTrace.data.message.response, '样本数据逐渐增加。');
+  assert.equal((await trace.readToEnd()).done, true);
+  const restoredTrace = await connect('', traceEvents);
+  assert.deepEqual((await restoredTrace.next()).data, finalTrace.data);
   const completed = await main.next();
   assert.equal(completed.data.activeGeneration, null);
   assert.deepEqual(completed.data.messages, []);

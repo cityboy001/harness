@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { buildWebsite, mergeWorkerChanges, validateProjectFiles } from '../server/generation.mjs';
 import { ModelOutputLimitError, PublicError, readCompletionStream, retryModelCompletion, TransientModelError } from '../server/models.mjs';
+import { playwrightInstructions } from '../server/browser-tool-guide.mjs';
 
 const project = {
   'index.html': '<h1>Old title</h1>',
@@ -102,7 +103,8 @@ test('static files support the reported page size and each worker retains a sepa
   ]);
   validateProjectFiles(merged.files);
   assert.equal(merged.files['menu.js'].length + merged.files['admin.js'].length, 70000);
-  assert.throws(() => mergeWorkerChanges(result.files, [{ 'server.js': ' '.repeat(24001) }]), /server\.js.*24001.*24000/);
+  const withBackend = mergeWorkerChanges(result.files, [{ 'server.js': ' '.repeat(24001) }]);
+  assert.equal(withBackend.files['server.js'].length, 24001);
 });
 
 test('a worker can correct an ambiguous edit without starting another repair round', async () => {
@@ -181,6 +183,31 @@ test('an existing file cannot be replaced before it has been read', async () => 
     /没有先读取/);
 });
 
+test('stage_changes can overwrite and delete unread files in the current project and an existing candidate', async () => {
+  let turn = 0;
+  const result = await buildWebsite({ platform: true }, '直接更新文件', project, async (_, messages) => {
+    turn++;
+    assert.doesNotMatch(messages[0].content, /整文件替换或删除前先读取/);
+    assert.equal(messages.some(message => message.tool_calls?.some(call => call.function.name === 'read_files')), false);
+    if (turn > 1) {
+      const saved = JSON.parse(messages.at(-1).content);
+      assert.equal(saved.status, 'ok');
+      assert.equal(saved.candidate, `candidate-${turn - 1}`);
+    }
+    if (turn === 3) return '{"candidate":"candidate-2","summary":"已直接更新"}';
+    const args = turn === 1
+      ? { changes: { 'index.html': '<h1>第一版</h1>', 'obsolete.js': null } }
+      : { base: 'candidate-1', changes: { 'index.html': '<h1>第二版</h1>', 'unused.css': null } };
+    return { message: { tool_calls: [{ id: `unread-${turn}`, type: 'function',
+      function: { name: 'stage_changes', arguments: JSON.stringify(args) } }] } };
+  }, { maxTokens: 32000, react: true });
+  assert.equal(result.files['index.html'], '<h1>第二版</h1>');
+  assert.equal(Object.hasOwn(result.files, 'obsolete.js'), false);
+  assert.equal(Object.hasOwn(result.files, 'unused.css'), false);
+  assert.equal(result.files['server.js'], project['server.js']);
+  assert.equal(project['index.html'], '<h1>Old title</h1>');
+});
+
 test('exact patch size counts submitted text rather than the full files it touches', async () => {
   const files = { ...project, 'one.css': '/* blue */' + ' '.repeat(34000),
     'two.css': '/* blue */' + ' '.repeat(34000) };
@@ -222,6 +249,133 @@ test('one acceptance call covers both viewports and delivers without another mod
   assert.equal(browserCalls, 2);
   assert.equal(output.files['unused.css'], '.card { margin-top: 0; }');
   assert.match(output.summary, /已对齐桌面卡片/);
+});
+
+test('stage_changes accepts edits with a summary and identifies unknown fields for a retry', async () => {
+  const patch = { edits: [{ path: 'index.html', before: 'Old title', after: 'New title' }], summary: '更新标题' };
+  let turn = 0;
+  const result = await buildWebsite({ platform: true }, '更新标题', project, async (_config, messages) => {
+    turn++;
+    if (turn === 3) {
+      const { status, candidate } = JSON.parse(messages.at(-1).content);
+      assert.equal(status, 'ok');
+      return JSON.stringify({ candidate, summary: patch.summary });
+    }
+    if (turn === 2) {
+      const { error } = JSON.parse(messages.at(-1).content);
+      assert.match(error, /不支持参数 note/);
+      assert.doesNotMatch(error, /Old title|ToolNode/);
+    }
+    return { message: { tool_calls: [{ id: 'stage-' + turn, type: 'function', function: {
+      name: 'stage_changes', arguments: JSON.stringify(turn === 1 ? { ...patch, note: 'test' } : patch)
+    } }] } };
+  }, { maxTokens: 32000, react: true });
+  assert.match(result.files['index.html'], /New title/);
+});
+
+test('stage_changes accepts 31 edits in one atomic submission', async () => {
+  const edits = Array.from({ length: 31 }, (_, i) => ({ path: 'index.html', before: `old-${i};`, after: `new-${i};` }));
+  const website = { ...project, 'index.html': edits.map(edit => edit.before).join('') };
+  let turn = 0;
+  const output = await buildWebsite({ platform: true }, '批量更新', website, async (_, messages, _budget, options) => {
+    turn++;
+    assert.equal(options.tools.find(tool => tool.function.name === 'stage_changes').function.parameters.properties.edits.maxItems, undefined);
+    assert.doesNotMatch(messages[0].content, /每次 edits 最多 24|每次提交的补丁最多|每批最多 24/);
+    if (turn === 2) {
+      const result = JSON.parse(messages.at(-1).content);
+      assert.equal(result.status, 'ok');
+      assert.equal(result.candidate, 'candidate-1');
+      return '{"candidate":"candidate-1","summary":"已更新"}';
+    }
+    return { message: { tool_calls: [{ id: `split-${turn}`, type: 'function',
+      function: { name: 'stage_changes', arguments: JSON.stringify({ edits }) } }] } };
+  }, { maxTokens: 32000, react: true });
+  assert.equal(output.files['index.html'], edits.map(edit => edit.after).join(''));
+});
+
+test('nested tool schema failures return field details without echoing patch contents or a framework stack', async () => {
+  let turn = 0;
+  const events = [];
+  await buildWebsite({ platform: true }, '更新标题', project, async (_, messages) => {
+    if (++turn === 2) {
+      const result = JSON.parse(messages.at(-1).content);
+      assert.match(result.error, /stage_changes.*未执行/);
+      assert.match(result.error, /after/);
+      assert.doesNotMatch(result.error, /private-source-marker|ToolNode|kwargs/);
+      return '{"answer":"需要补齐 after 字段"}';
+    }
+    return { message: { tool_calls: [{ id: 'nested-schema', type: 'function', function: {
+      name: 'stage_changes', arguments: JSON.stringify({ edits: [{ path: 'index.html', before: 'private-source-marker' }] })
+    } }] } };
+  }, { maxTokens: 32000, react: true, onToolEvent: event => events.push(event) });
+  assert.equal(events.at(-1).state, 'failed');
+  assert.match(events.at(-1).error, /after/);
+});
+
+test('stage_changes tolerates one extra closing brace without repairing malformed patch contents', async () => {
+  const patch = JSON.stringify({ edits: [{ path: 'index.html', before: 'Old title', after: 'New title' }] });
+  let turn = 0;
+  const result = await buildWebsite({ platform: true }, '更新标题', project, async (_config, messages) => {
+    turn++;
+    if (turn === 3) {
+      assert.equal(messages.findLast(({ role }) => role === 'assistant').tool_calls[0].function.arguments, patch);
+      const { status, candidate } = JSON.parse(messages.at(-1).content);
+      assert.equal(status, 'ok');
+      assert.equal(candidate, 'candidate-1');
+      return JSON.stringify({ candidate });
+    }
+    if (turn === 2) assert.match(JSON.parse(messages.at(-1).content).error, /完整的 JSON/);
+    return { message: { tool_calls: [{ id: 'stage-' + turn, type: 'function', function: {
+      name: 'stage_changes', arguments: turn === 1 ? patch + '}}' : patch + '}'
+    } }] } };
+  }, { maxTokens: 32000, react: true });
+  assert.match(result.files['index.html'], /New title/);
+});
+
+test('an empty edit keeps its candidate and exhausted diagnostics still allow formal acceptance', async () => {
+  let turn = 0;
+  const call = (name, args) => ({ message: { tool_calls: [{ id: 'call-' + turn, type: 'function',
+    function: { name, arguments: JSON.stringify(args) } }] } });
+  const result = await buildWebsite({ platform: true }, '修改标题并验收', project, async (_config, messages) => {
+    turn++;
+    if (turn === 1) return call('stage_changes', { edits: [{ path: 'index.html', before: 'Old title', after: 'New title' }] });
+    if (turn === 2) return call('stage_changes', { base: 'candidate-1', edits: [] });
+    if (turn === 3) assert.deepEqual(JSON.parse(messages.at(-1).content), { status: 'unchanged', candidate: 'candidate-1' });
+    if (turn <= 10) return call('run_playwright', { source: 'return ' + turn });
+    if (turn === 11) return call('run_playwright', { source: 'return 11' });
+    assert.match(JSON.parse(messages.at(-1).content).error, /checks/);
+    return call('run_playwright', { checks: [{ actions: [{ action: 'assert_text', value: 'New title' }] }] });
+  }, { maxTokens: 32000, react: true,
+    openPlaywright: () => ({ run: async () => ({ status: 'passed', value: 1 }), close() {} }),
+    testBrowser: async () => ({ status: 'passed', steps: [{ action: 'assert_text', ok: true }] })
+  });
+  assert.equal(turn, 12);
+  assert.match(result.files['index.html'], /New title/);
+});
+
+test('checks automatically deliver a resumed draft but never publish an unchanged ordinary starting project', async (t) => {
+  for (const resumed of [true, false]) await t.test(resumed ? 'resumed draft' : 'ordinary starting project', async () => {
+    let modelCalls = 0;
+    let browserCalls = 0;
+    const result = await buildWebsite({ platform: true }, '重新验收', project, async (_, messages) => {
+      modelCalls++;
+      if (modelCalls === 1) return { message: { tool_calls: [{ id: 'resume-check', type: 'function', function: {
+        name: 'run_playwright', arguments: JSON.stringify({ checks: [{ actions: [{ action: 'assert_text', value: 'Old title' }] }], summary: '已重新验收候选' })
+      } }] } };
+      assert.equal(JSON.parse(messages.at(-1).content).status, 'passed');
+      return '{"answer":"当前项目检查完成"}';
+    }, { maxTokens: 32000, react: true, resumeDraft: resumed, requireBrowser: true,
+      testBrowser: async (files, actions) => {
+        browserCalls++;
+        assert.deepEqual(files, project);
+        return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) };
+      }
+    });
+    assert.equal(browserCalls, 1);
+    assert.equal(modelCalls, resumed ? 1 : 2);
+    assert.deepEqual(result.files, resumed ? project : null);
+    if (resumed) assert.match(result.summary, /^已重新验收候选.*浏览器验证通过/s);
+  });
 });
 
 test('passing diagnostic scripts cannot publish before the trusted browser checks pass', async () => {
@@ -460,6 +614,7 @@ test('ReAct plans, reads, stages, tests and repairs a candidate using browser fe
   const checked = [];
   const events = [];
   const progressDetails = new Map();
+  const progressStages = [];
   const first = '<h1>Incomplete</h1>';
   const final = '<h1>Ready</h1>';
   const config = { platform: true };
@@ -488,7 +643,10 @@ test('ReAct plans, reads, stages, tests and repairs a candidate using browser fe
     react: true, maxTokens: 32000, requireBrowser: true,
     onCandidate: files => staged.push(files['index.html']),
     onActivity: item => events.push(item),
-    onProgress: stage => detail => progressDetails.set(stage, detail),
+    onProgress: stage => {
+      progressStages.push(stage);
+      return detail => progressDetails.set(stage, detail);
+    },
     testBrowser(files) {
       const html = files['index.html'];
       checked.push(html);
@@ -501,13 +659,16 @@ test('ReAct plans, reads, stages, tests and repairs a candidate using browser fe
   assert.equal(result.files['index.html'], final);
   assert.equal(progressDetails.get('正在读取相关文件…'), 'index.html · 已读取');
   assert.match(progressDetails.get('正在验收候选网站…'), /index.html.*通过/);
-  assert.match(progressDetails.get('正在检查候选网站…'), /采用已执行的候选测试结果/);
+  assert.equal(progressStages.includes('正在检查候选网站…'), false);
+  assert.equal(progressStages.filter(stage => stage === '正在验收候选网站…').length, 2);
   assert.deepEqual(events.map(e => e.detail), ['计划', '已保存候选 candidate-1', '浏览器检查未通过',
     '已保存候选 candidate-2', '浏览器检查通过']);
 });
 
-test('ReAct accepts a streamed stage larger than 8 KiB and recovers from an oversized tool call', async () => {
-  const payload = JSON.stringify({ files: { ...project, 'index.html': '<!--' + '分类'.repeat(4500) + '--><h1>菜单</h1>' } });
+test('stage_changes accepts over 128 KiB, over 24 files and more than five saved candidates', async () => {
+  const extraFiles = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`part-${i}.js`, '/*' + '分类'.repeat(750) + '*/']));
+  const payload = JSON.stringify({ files: { ...project, ...extraFiles, 'index.html': '<h1>菜单 1</h1>' } });
+  assert.ok(Buffer.byteLength(payload) > 128 * 1024);
   const toolResponse = async (id, name, args) => {
     const event = value => 'data: ' + JSON.stringify(value) + '\n\n';
     const makeDelta = toolCall => event({ choices: [{ delta: { tool_calls: [{ index: 0, ...toolCall }] } }] });
@@ -520,27 +681,25 @@ test('ReAct accepts a streamed stage larger than 8 KiB and recovers from an over
     ];
     return readCompletionStream(Readable.from(wire));
   };
-  const oversized = await toolResponse('too-large', 'stage_changes', JSON.stringify({ files: { 'index.html': '食'.repeat(45000) } }));
+  const oversized = await toolResponse('too-large', 'run_playwright', JSON.stringify({ source: '食'.repeat(45000) }));
   assert.equal(oversized.message.tool_calls[0].argumentOverflow, true);
-  assert.equal(oversized.message.tool_calls[0].function.arguments, '{}');
   const valid = await toolResponse('valid', 'stage_changes', payload);
   assert.equal(valid.message.tool_calls[0].function.arguments, payload);
   assert.equal(valid.message.tool_calls[0].argumentOverflow, undefined);
   let turn = 0;
   let staged = 0;
   const result = await buildWebsite({ platform: true }, '制作菜单页', undefined, async (_, messages) => {
-    if (++turn === 1) return oversized;
-    if (turn === 2) {
-      assert.match(JSON.parse(messages.at(-1).content).error, /参数超过大小上限/);
-      assert.equal(messages.at(-2).tool_calls[0].argumentOverflow, undefined);
-      assert.equal(staged, 0);
-      return valid;
-    }
+    if (++turn === 1) return valid;
     const { candidate } = JSON.parse(messages.at(-1).content);
+    assert.equal(candidate, `candidate-${turn - 1}`);
+    if (turn <= 6) return toolResponse(`next-${turn}`, 'stage_changes', JSON.stringify({
+      base: candidate, edits: [{ path: 'index.html', before: `菜单 ${turn - 1}`, after: `菜单 ${turn}` }]
+    }));
     return JSON.stringify({ candidate, summary: '已保存菜单页' });
   }, { react: true, maxTokens: 32000, onCandidate() { staged++; } });
-  assert.match(result.files['index.html'], /<h1>菜单<\/h1>/);
-  assert.equal(staged, 2);
+  assert.match(result.files['index.html'], /<h1>菜单 6<\/h1>/);
+  assert.equal(Object.keys(result.files).length, Object.keys(project).length + 30);
+  assert.equal(staged, 7);
 });
 
 test('LangChain ReAct debits one 32000-token budget across tool calls and format correction', async () => {
@@ -604,7 +763,7 @@ test('ReAct delegates parallel scoped helpers and debits their actual usage from
   const answer = (content, tokens) => ({ usage: { completion_tokens: tokens }, message: { content } });
   const output = await buildWebsite({ platform: true }, '检查网站', project, async (_config, messages, tokens, options) => {
     const results = messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-    if (!messages[0].content.includes('临时建站辅助 Agent')) {
+    if (!messages[0].content.startsWith('你是临时建站辅助 Agent')) {
       budgetRequests.push(tokens);
       if (!results.length) return call('delegate', 'delegate_tasks', { tasks: delegated }, 1000);
       assert.deepEqual(results[0].results, [
@@ -615,6 +774,7 @@ test('ReAct delegates parallel scoped helpers and debits their actual usage from
     }
     const { title } = JSON.parse(messages[1].content);
     const tools = options.tools.map(t => t.function.name);
+    if (tools.includes('run_playwright')) assert.ok(messages[0].content.includes(playwrightInstructions));
     assert.ok(!tools.some(t => ['delegate_tasks', 'stage_changes', 'open_preview', 'close_preview'].includes(t)));
     if (!firstRound.has(title)) {
       assert.equal(tokens, 6000);
@@ -671,7 +831,7 @@ test('parallel editors submit scoped patches and the main agent merges and tests
   let parentTurn = 0;
   const output = await buildWebsite({ platform: true }, '分别修改脚本和样式', files, async (_, messages, _budget, options) => {
     const results = messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-    if (messages[0].content.includes('临时建站辅助 Agent')) {
+    if (messages[0].content.startsWith('你是临时建站辅助 Agent')) {
       const { writePaths: [path] } = JSON.parse(messages[1].content);
       assert.ok(options.tools.some(t => t.function.name === 'submit_patch'));
       if (!results.length) return call('read_files', { paths: [path] });
@@ -724,7 +884,7 @@ test('merging a delegated patch rejects a file changed since delegation', async 
   const saved = [];
   await buildWebsite({ platform: true }, '修改脚本', files, async (_, messages) => {
     const results = messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-    if (messages[0].content.includes('临时建站辅助 Agent')) {
+    if (messages[0].content.startsWith('你是临时建站辅助 Agent')) {
       if (!results.length) return call('child-read', 'read_files', { paths: ['app.js'] });
       if (results.length === 1) return call('child-write', 'submit_patch', { changes: { 'app.js': 'child();' } });
       return '辅助改动已完成';
@@ -753,7 +913,7 @@ test('editor helpers accumulate small patches, preserve a partial patch after tr
   const activity = [];
   const output = await buildWebsite({ platform: true }, '并行添加页面文件', project, async (_, messages, tokens, options) => {
     const observations = messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-    if (!messages[0].content.includes('临时建站辅助 Agent')) {
+    if (!messages[0].content.startsWith('你是临时建站辅助 Agent')) {
       switch (++parent) {
         case 1: return call('delegate', 'delegate_tasks', { tasks: [
           { title: '脚本', objective: '新增两个脚本', paths: [], writePaths: ['a.js', 'b.js'] },

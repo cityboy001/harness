@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import { maxScreenshotBytes, maxScreenshotsPerCall } from './generation-browser.mjs';
+import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshotsPerCall } from './generation-browser.mjs';
 
 const unavailable = { status: 'unavailable', error: 'The isolated browser was unavailable for this attempt.' };
 const sessionUnavailable = { status: 'unavailable', error: '隔离 Chromium 会话已结束或超时。可重开会话，页面状态会重置。' };
-const sessionOutputLimit = 24000 + maxScreenshotsPerCall * Math.ceil(maxScreenshotBytes / 3) * 4;
+const sessionOutputLimit = 24000 + maxPlaywrightScreenshotPayloadBytes;
 
 export function openBrowserSession(child, input, signal) {
   let closed = false;

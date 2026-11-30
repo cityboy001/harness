@@ -24,6 +24,8 @@ SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>`
 
 脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
 
+发布脚本同时更新浏览器验收镜像 `ai-site-builder-browser:1` 和真实预览镜像 `ai-site-builder-preview:1`，并在真实预览镜像内加载超过 24 KB 的后端、执行请求。只同步宿主机 `server/guest.mjs` 或只重建浏览器镜像不会更新真实预览沙箱。两种镜像均保留本次发布前的 rollback 标签，自动回滚时与应用一起恢复。
+
 第一次发布 `run_playwright` 时，在服务器上将仓库的 `deploy/browser-test-launcher` 安装到 `/usr/local/sbin/ai-site-builder-browser-test`，保持 root 所有和 0755 权限。启动器的运行上限改为 184 秒，给同一轮 Agent 的后续脚本留出等待时间。单次验收仍用原来的 34 秒服务端上限。
 
 ## 1. 本地构建并上传

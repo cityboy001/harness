@@ -161,7 +161,9 @@ for await (const line of lines) {
     database.exec('BEGIN IMMEDIATE');
     try {
       if (command.type === 'load') {
-        if (typeof command.source !== 'string' || Buffer.byteLength(command.source) > 24000) throw new Error('Invalid backend source');
+        if (typeof command.source !== 'string') throw new Error('server.js 源码必须是字符串。');
+        const sourceBytes = Buffer.byteLength(command.source);
+        if (sourceBytes > 240000) throw new Error(`server.js 源码为 ${sourceBytes} 字节，超过项目 240000 字节上限。`);
         if (command.setup) evaluate(command.source);
         websiteSource = command.source;
         output = { ok: true };

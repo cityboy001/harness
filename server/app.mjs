@@ -540,12 +540,11 @@ export async function createApp(config) {
     store.run('INSERT OR IGNORE INTO agent_error_dismissals (message_id) VALUES (?)', run.id);
     return { ok: true };
   });
-  route('GET', '/projects/:id/messages/:messageId/trace', async (request) => {
-    const item = ownedProject(request);
+  function readTrace(projectId, messageId) {
     const entry = store.get(`SELECT m.id, m.prompt, m.model_id, m.model_name, m.state, m.response, m.created,
       m.agent_elapsed_ms, m.agent_events, r.body AS reasoning, c.context FROM messages m
       LEFT JOIN message_reasoning r ON r.message_id = m.id
-      LEFT JOIN agent_run_context c ON c.message_id = m.id WHERE m.id = ? AND m.project_id = ?`, request.params.messageId, item.id);
+      LEFT JOIN agent_run_context c ON c.message_id = m.id WHERE m.id = ? AND m.project_id = ?`, messageId, projectId);
     if (!entry) throw new PublicError(404, '找不到该条对话。');
     const { context, reasoning, agent_events, ...message } = entry;
     const tools = store.all(`SELECT t.*, ${reportedToolFailure} AS is_failure
@@ -556,6 +555,28 @@ export async function createApp(config) {
       }));
     return { message, context: context ? JSON.parse(context) : null, reasoning: reasoning ?? '',
       events: agent_events ? JSON.parse(agent_events) : [], tools };
+  }
+  route('GET', '/projects/:id/messages/:messageId/trace', async (request) =>
+    readTrace(ownedProject(request).id, request.params.messageId));
+  app.get(prefix + '/api/projects/:id/messages/:messageId/trace/events', { exposeHeadRoute: false }, (request, reply) => {
+    const item = ownedProject(request);
+    const { messageId } = request.params;
+    if (!store.get('SELECT id FROM messages WHERE id = ? AND project_id = ?', messageId, item.id)) {
+      throw new PublicError(404, '找不到该条对话。');
+    }
+    const session = sessionKey(request);
+    const snapshot = () => readTrace(item.id, messageId);
+    reply.header('Content-Type', 'text/event-stream; charset=utf-8');
+    reply.header('Content-Encoding', 'identity');
+    reply.header('Cache-Control', 'no-store, no-transform');
+    reply.header('X-Accel-Buffering', 'no');
+    reply.hijack();
+    reply.raw.writeHead(200, reply.getHeaders());
+    workspaceEvents.subscribe(item.id, reply.raw, {
+      messageId, snapshot, update: snapshot,
+      authorized: () => store.session(session)?.id === item.user_id,
+      finished: trace => trace.message.state !== 'running'
+    });
   });
   route('PATCH', '/projects/:id', async (request) => {
     const item = ownedProject(request);
@@ -1086,7 +1107,7 @@ export async function createApp(config) {
         const context = previousAttempt?.response
           ? '\n\n上次执行结果（供参考）：' + previousAttempt.response.slice(0, 1200)
           : '';
-        const request = prompt + (draftFiles ? '\n\n当前文件是上次保存的未发布候选。继续完成原需求；若已完成修改，提交空 changes 以重新检查该候选。' : '') + context;
+        const request = prompt + (draftFiles ? '\n\n当前文件是上次保存的未发布候选，已登记为本轮候选。继续完成原需求；若已完成修改，直接用 run_playwright 的 checks 重新验收，无需重复保存。验收通过后系统自动交付。' : '') + context;
         let modelTurns = 0;
         const provider = modelId === 'demo' ? demoCompletion : (model, messages, maxTokens, options) => {
           const stage = ++modelTurns === 1 ? '正在等待模型返回首个结果…' : '正在等待模型返回下一步结果…';

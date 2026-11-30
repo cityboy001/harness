@@ -1,7 +1,7 @@
-import { createAgent, createMiddleware } from 'langchain';
+import { createAgent, createMiddleware, ToolInvocationError } from 'langchain';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
-import { DynamicStructuredTool } from '@langchain/core/tools';
+import { DynamicStructuredTool, ToolInputParsingException } from '@langchain/core/tools';
 import { traceAgentTool } from './agent-trace.mjs';
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 
@@ -83,7 +83,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   const toolErrors = new Map();
   const toolArguments = new Map();
   const seenCallIds = new Set();
-  const names = new Set(definitions.map(tool => tool.function.name));
+  const schemas = new Map(definitions.map(({ function: tool }) => [tool.name, tool.parameters]));
   let toolQueue = Promise.resolve();
   const toolImages = new Map();
 
@@ -127,7 +127,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     const calls = message.tool_calls ?? [];
     if (!Array.isArray(calls) ||
         new Set(calls.map(call => call?.id)).size !== calls.length ||
-        calls.some(call => typeof call?.id !== 'string' || !call.id || !names.has(call.function?.name))) {
+        calls.some(call => typeof call?.id !== 'string' || !call.id || !schemas.has(call.function?.name))) {
       throw new PublicError(422, '模型请求了无效的工具操作。');
     }
     if (finishOnly && calls.length) throw new PublicError(422, '模型在结束读文件和测试后仍未提交有效修改，请重试。');
@@ -145,17 +145,42 @@ export async function runReAct({ messages, definitions, handlers, completion, si
         if (id !== call.id) call = { ...call, id };
         const { name, arguments: raw } = call.function;
         toolArguments.set(call.id, typeof raw === 'string' ? raw : JSON.stringify(raw));
+        let payload = raw;
         let args;
         if (call.argumentOverflow || (typeof raw === 'string' && bytes(raw) > toolArgumentLimit(name))) {
           toolErrors.set(call.id, '工具参数超过大小上限，本次调用未执行。请缩小参数后再提交。' +
             (name === 'submit_patch' ? '请用局部 edits 减小补丁大小。'
               : '修改文件时使用局部 edits，或分批调用 stage_changes 并传入上次保存的候选 ID。'));
         } else {
-          try { args = JSON.parse(raw); } catch { /* Handled as a tool result. */ }
-          if (!args || typeof args !== 'object' || Array.isArray(args)) toolErrors.set(call.id, '工具参数必须是有效的 JSON 对象。');
+          try { args = JSON.parse(payload); } catch {
+            // Recover only an extra closing brace after a complete stage_changes object.
+            if (name === 'stage_changes' && typeof raw === 'string' && raw.trimEnd().endsWith('}')) {
+              const trimmed = raw.trimEnd().slice(0, -1);
+              try {
+                args = JSON.parse(trimmed);
+                payload = trimmed;
+              } catch { /* Return the normal argument error. */ }
+            }
+          }
+          if (!args || typeof args !== 'object' || Array.isArray(args)) toolErrors.set(call.id, name === 'stage_changes'
+            ? 'stage_changes 参数必须是一个完整的 JSON 对象。请检查引号、换行转义和括号。'
+            : '工具参数必须是有效的 JSON 对象。');
+          else {
+            const schema = schemas.get(name);
+            for (const [key, field] of Object.entries(schema?.properties ?? {})) {
+              if (Array.isArray(args[key]) && Number.isInteger(field.maxItems) && args[key].length > field.maxItems) {
+                toolErrors.set(call.id, `${name}.${key} 本次有 ${args[key].length} 条，单次最多 ${field.maxItems} 条；本次调用未执行。请减少条目后重试。`);
+              }
+            }
+            if (schema?.additionalProperties === false && schema.properties && !schema.patternProperties) {
+              const unknown = Object.keys(args).filter(key => !Object.hasOwn(schema.properties, key));
+              if (unknown.length) toolErrors.set(call.id,
+                `${name} 不支持参数 ${unknown.join('、').slice(0, 180)}。可用参数：${Object.keys(schema.properties).join('、')}。请修正后重试。`);
+            }
+          }
         }
         parsed.push({ id: call.id, name, args: toolErrors.has(call.id) ? {} : args, type: 'tool_call' });
-        return { id: call.id, type: 'function', function: { name, arguments: toolErrors.has(call.id) ? '{}' : raw } };
+        return { id: call.id, type: 'function', function: { name, arguments: toolErrors.has(call.id) ? '{}' : payload } };
       });
     }
     return new AIMessage({ content: typeof message.content === 'string' ? message.content : '',
@@ -181,7 +206,17 @@ export async function runReAct({ messages, definitions, handlers, completion, si
           const error = toolErrors.get(request.toolCall.id);
           if (error) return new ToolMessage({ tool_call_id: request.toolCall.id,
             name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) });
-          const result = await handler(request);
+          let result;
+          try {
+            result = await handler(request);
+          } catch (error) {
+            signal.throwIfAborted();
+            const parsing = ToolInvocationError.isInstance(error) ? error.toolError : error;
+            if (!(parsing instanceof ToolInputParsingException)) throw error;
+            // Return schema details without echoing the entire patch or framework stack.
+            return new ToolMessage({ tool_call_id: request.toolCall.id, name: request.toolCall.name, status: 'error',
+              content: JSON.stringify({ error: `${request.toolCall.name} 参数不符合工具 schema，本次未执行。请按字段说明修正后重试。\n${parsing.message.slice(0, 1800)}` }) });
+          }
           const images = ['test_preview', 'capture_preview', 'run_playwright'].includes(request.toolCall.name) ? takeToolImages(result) : [];
           if (images.length) toolImages.set(result.tool_call_id ?? request.toolCall.id, images);
           return result;
@@ -208,7 +243,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
   });
   const tools = definitions.map(({ function: definition }) => new DynamicStructuredTool({
     name: definition.name, description: definition.description, schema: definition.parameters,
-    func: handlers.get(definition.name)
+    func: handlers.get(definition.name), verboseParsingErrors: true
   }));
   const systemPrompt = messages[0].content + (askUser ? '\n' + askUserInstructions : '');
   const agent = createAgent({ model, tools, systemPrompt, middleware: [middleware], version: 'v1' });

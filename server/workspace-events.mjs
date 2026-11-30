@@ -4,7 +4,7 @@ const batchMs = 120;
 export function makeWorkspaceEvents(log) {
   const projects = new Map();
 
-  function subscribe(projectId, response, { authorized, snapshot, update }) {
+  function subscribe(projectId, response, { authorized, snapshot, update, messageId, finished }) {
     let group = projects.get(projectId);
     if (!group) {
       group = { clients: new Set(), messages: new Map(), timer: undefined };
@@ -31,10 +31,15 @@ export function makeWorkspaceEvents(log) {
       response.end();
       return false;
     }
+    let previous;
     function deliver(event, read) {
       try {
         if (!checkSession()) return;
-        send('event: ' + event + '\ndata: ' + JSON.stringify(read()) + '\n\n');
+        const result = read();
+        const data = JSON.stringify(result);
+        if (messageId === undefined || data !== previous) send('event: ' + event + '\ndata: ' + data + '\n\n');
+        if (messageId !== undefined) previous = data;
+        if (finished?.(result)) response.end();
       } catch (error) {
         if (error.statusCode === 404) {
           send('event: unavailable\ndata: ' + JSON.stringify({ error: error.message }) + '\n\n');
@@ -46,7 +51,9 @@ export function makeWorkspaceEvents(log) {
       }
     }
     const client = {
-      update: (messages) => deliver('update', () => update(messages)),
+      update: (messages) => {
+        if (messageId === undefined || messages.has(messageId)) deliver('update', () => update(messages));
+      },
       refresh: (clearedChat) => deliver('snapshot', () => ({ ...snapshot(), ...(clearedChat !== undefined ? { clearedChat } : {}) })),
       keepAlive() {
         try {

@@ -15,6 +15,9 @@ service=ai-site-builder
 browser_image=ai-site-builder-browser:1
 next_browser_image="ai-site-builder-browser:release-$release"
 previous_browser_image="ai-site-builder-browser:rollback-$release"
+preview_image=ai-site-builder-preview:1
+next_preview_image="ai-site-builder-preview:release-$release"
+previous_preview_image="ai-site-builder-preview:rollback-$release"
 local_url=http://127.0.0.1:3127/builder
 public_url=https://aitishici.site/builder
 
@@ -52,6 +55,7 @@ rollback() {
   printf 'Release %s failed after the code switch started. Restoring %s\n' "$release" "$previous" >&2
   if sudo -n systemctl stop "$service" &&
     sudo -n docker tag "$previous_browser_image" "$browser_image" &&
+    sudo -n docker tag "$previous_preview_image" "$preview_image" &&
     sync_app "$previous" &&
     sudo -n systemctl start "$service" &&
     check_service &&
@@ -87,6 +91,19 @@ COPY server/browser-runner.mjs server/generation-browser.mjs server/guest.mjs se
 COPY src/preview-document.js /runner/src/
 DOCKERFILE
 
+# Interactive previews run a separate guest image. Keep it in sync with acceptance.
+sudo -n docker image tag "$preview_image" "$previous_preview_image"
+sudo -n docker build --network=none --pull=false -t "$next_preview_image" -f - "$stage" <<DOCKERFILE
+FROM $previous_preview_image
+COPY server/guest.mjs /runner/guest.mjs
+DOCKERFILE
+
+# Exercise the actual preview image with a backend above the old 24 KB limit.
+"$runtime" --input-type=module -e 'const source = "function handle(){return {status:200,body:{ok:true}};}" + " ".repeat(30000); console.log(JSON.stringify({type:"load",source,setup:true})); console.log(JSON.stringify({type:"request",input:{method:"GET",path:"/",query:{},body:null}}));' |
+  sudo -n docker run --rm -i --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /state:rw,noexec,nosuid,size=16m "$next_preview_image" |
+  "$runtime" -e 'let input=""; for await (const chunk of process.stdin) input+=chunk; const [loaded,result]=input.trim().split("\n").map(JSON.parse); if (!loaded?.ok || !result?.ok || result.response?.status!==200 || result.response?.body?.ok!==true) process.exit(1);'
+printf 'Isolated preview backend above 24 KB verified.\n'
+
 # Capture SQLite and its key through systemd, then snapshot the application before making changes.
 sudo -n systemctl start ai-site-builder-backup.service
 mkdir -m 700 "$previous"
@@ -97,6 +114,7 @@ trap rollback EXIT
 sudo -n systemctl stop "$service"
 sync_app "$stage"
 sudo -n docker image tag "$next_browser_image" "$browser_image"
+sudo -n docker image tag "$next_preview_image" "$preview_image"
 printf '%s\n' '{"files":{"index.html":"<h1>Preview</h1>","server.js":"function handle() { return {status: 200, body: []}; }"},"actions":[{"action":"assert_text","value":"Preview"},{"action":"screenshot"}]}' |
   sudo -n -u ai-site-builder sudo -n /usr/local/sbin/ai-site-builder-browser-test |
   "$runtime" -e 'let input = ""; for await (const chunk of process.stdin) input += chunk; const result = JSON.parse(input); if (result.status !== "passed" || !result.screenshots?.[0]?.data) process.exit(1);'

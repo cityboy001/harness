@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core';
 import { createPreviewDocument, previewSandbox, previewStorageUpdate } from '../src/preview-document.js';
 import { Guest } from './preview.mjs';
 import { previewInput } from './preview-requests.mjs';
-import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, maxScreenshotsPerCall, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
+import { compareLayout, maxAcceptanceActions, maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
 
 const fixtureUrl = 'https://builder-preview.test/';
 const actionTimeout = 2200;
@@ -67,6 +67,7 @@ function mountFixture({ files, sandbox, srcdoc, initialPage }) {
     frame.srcdoc = srcdoc;
     document.body.replaceChildren(frame);
   }
+  window.builderReloadPreview = mount;
   mount();
 }
 
@@ -374,6 +375,13 @@ async function withBrowserPreview({ files, page: initialPage, viewport }, { exec
     await page.evaluate(mountFixture, { files: browserFiles, sandbox: previewSandbox, srcdoc: createPreviewDocument(), initialPage: launch.page });
     const frame = page.frameLocator('#preview');
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+    frame.reload = async () => {
+      await page.evaluate(() => window.builderReloadPreview());
+      await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+    };
+    // Models commonly use Page.reload. In this fixture it must remount the project,
+    // rather than reload the parent shell and discard its iframe and MessagePort.
+    page.reload = frame.reload;
     return await run({ page, frame, errors, api });
   } catch (error) {
     return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420) };
@@ -441,24 +449,53 @@ export async function browserTest(input, options = {}) {
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const scriptConsole = new Console(process.stderr);
 
-async function runBrowserScript(source, page, frame) {
+async function runBrowserScript(source, page, frame, errors = [], api = []) {
   const screenshots = [];
-  let screenshotRequests = 0;
+  let screenshotPayloadBytes = 0;
   async function screenshot(selector) {
     if (selector !== undefined && (typeof selector !== 'string' || !selector.trim())) throw new Error('截图选择器必须是非空字符串。');
-    if (screenshotRequests >= maxScreenshotsPerCall) throw new Error('本次截图已达到数量上限。');
-    screenshotRequests++;
     const { screenshot: image } = await performAction(page, frame, { action: 'screenshot', selector });
+    const imageBytes = Buffer.byteLength(JSON.stringify(image)) + 1;
+    if (screenshotPayloadBytes + imageBytes > maxPlaywrightScreenshotPayloadBytes) {
+      throw new Error('本次截图返回数据超过 8 MB，请缩小截图范围或分次调用。');
+    }
+    screenshotPayloadBytes += imageBytes;
     screenshots.push(image);
     return { width: image.width, height: image.height };
   }
   try {
+    // Preview navigation replaces the iframe. Resolve its current document for each evaluate call.
+    frame.evaluate = async (expression, arg) => {
+      const root = await frame.locator('html[data-builder-preview-ready]').elementHandle();
+      try {
+        const documentFrame = await root.ownerFrame();
+        if (!documentFrame) throw new Error('项目页面正在切换，请重新检查当前页面。');
+        return await documentFrame.evaluate(expression, arg);
+      } finally {
+        await root.dispose();
+      }
+    };
     const execute = new AsyncFunction('page', 'frame', 'screenshot', 'console', '"use strict";\n' + source);
     const value = JSON.stringify(await execute(page, frame, screenshot, scriptConsole)) ?? 'null';
     if (Buffer.byteLength(value) > 12000) throw new Error('脚本返回值超过 12 KB，请只返回排查所需的字段。');
     return { status: 'passed', value: JSON.parse(value), screenshots };
   } catch (error) {
-    return { status: 'failed', error: String(error?.message ?? error).slice(0, 1200), screenshots };
+    // Observe the failed state without replaying interactions or clearing test data.
+    const preview = await page.evaluate(() => {
+      const iframe = document.querySelector('#preview');
+      return { mounted: Boolean(iframe), page: iframe?.dataset.page, search: iframe?.dataset.search,
+        pendingRequests: window.builderPending ?? null };
+    }).catch(() => ({ mounted: false }));
+    const ready = preview.mounted && await frame.locator('html[data-builder-preview-ready]').count().catch(() => 0) > 0;
+    const diagnostics = { preview: { ...preview, ready: Boolean(ready) },
+      pageErrors: errors.slice(-5), api: api.slice(-5),
+      hint: !ready ? '项目预览未就绪。刷新项目使用 await frame.reload()；reset:true 会重开会话并清空测试数据。'
+        : '先核对当前页面、控件与可见文字，再修正选择器或补齐显示元素所需的操作。不要直接重复整段写入脚本。' };
+    if (ready) {
+      diagnostics.dom = await snapshot(frame.locator('body')).catch(() => '无法读取页面快照。');
+      diagnostics.controls = await visibleControls(frame).catch(() => []);
+    }
+    return { status: 'failed', error: String(error?.message ?? error).slice(0, 1200), diagnostics, screenshots };
   }
 }
 
@@ -479,12 +516,12 @@ if (import.meta.main) {
       try {
         const result = await withBrowserPreview(input, {
           executablePath: process.env.BUILDER_TEST_CHROMIUM
-        }, async ({ page, frame }) => {
+        }, async ({ page, frame, errors, api }) => {
           page.setDefaultTimeout(actionTimeout);
           for await (const line of reader) {
             const { source } = JSON.parse(line);
             const deadline = setTimeout(() => process.exit(2), 10000);
-            try { await respond(await runBrowserScript(source, page, frame)); }
+            try { await respond(await runBrowserScript(source, page, frame, errors, api)); }
             finally { clearTimeout(deadline); }
           }
         });

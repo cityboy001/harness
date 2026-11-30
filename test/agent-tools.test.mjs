@@ -70,17 +70,17 @@ test('file reader enforces batch, call count, unique file count and UTF-8 byte l
         assert.deepEqual(rows[2].files[2], { path: paths[18], error: 'File reading budget exceeded. Use the files already supplied or narrow the change.' });
         assert.match(rows[3].error, /No further file reads/);
       } },
-    { name: '96000 bytes exactly, with an oversized file refused before the final permitted byte',
-      inputs: [paths.slice(0, 6)], sources: {
-        [paths[0]]: '汉'.repeat(8000), [paths[1]]: '汉'.repeat(8000),
-        [paths[2]]: '汉'.repeat(8000), [paths[3]]: '汉'.repeat(7999) + 'ab',
-        [paths[4]]: '汉', [paths[5]]: 'z'
+    { name: '240000 bytes exactly, with room for files beyond the former 96000 byte cap',
+      inputs: [paths.slice(0, 7)], sources: {
+        [paths[0]]: '汉'.repeat(16000), [paths[1]]: '汉'.repeat(16000),
+        [paths[2]]: '汉'.repeat(16000), [paths[3]]: '汉'.repeat(16000),
+        [paths[4]]: '汉'.repeat(15999) + 'ab', [paths[5]]: '汉', [paths[6]]: 'z'
       },
       check(rows) {
         const entries = rows[0].files;
-        assert.match(entries[4].error, /budget exceeded/);
-        assert.equal(entries[5].content, 'z');
-        assert.equal(entries.reduce((sum, item) => sum + Buffer.byteLength(item.content ?? ''), 0), 96000);
+        assert.match(entries[5].error, /budget exceeded/);
+        assert.equal(entries[6].content, 'z');
+        assert.equal(entries.reduce((sum, item) => sum + Buffer.byteLength(item.content ?? ''), 0), 240000);
       } }
   ];
   for (const { name, inputs, sources, check } of batches) {

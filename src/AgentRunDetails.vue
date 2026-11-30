@@ -10,12 +10,12 @@ const trace = ref<AgentTrace>();
 const error = ref('');
 const loading = ref(false);
 const toolFilter = ref('');
-let reloadQueued = false;
 const now = ref(Date.now());
 let observedAt = now.value;
 let timer: ReturnType<typeof setInterval> | undefined;
-let lastFetch = 0;
+let stream: EventSource | undefined;
 let alive = true;
+const tracePath = computed(() => `projects/${props.projectId}/messages/${props.item.id}/trace`);
 const elapsed = computed(() => {
   const base = props.item.agent_elapsed_ms;
   return base == null ? props.item.state === 'running' ? Math.max(0, now.value - props.item.created) : undefined
@@ -32,48 +32,93 @@ function pretty(value: string | null) {
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 async function load() {
-  if (loading.value) { reloadQueued = true; return; }
+  const path = tracePath.value;
   loading.value = true;
   try {
-    const value = await api<AgentTrace>(`projects/${props.projectId}/messages/${props.item.id}/trace`);
-    if (alive) { trace.value = value; error.value = ''; }
+    const value = await api<AgentTrace>(path);
+    if (alive && path === tracePath.value) {
+      if (!stream || value.message.state !== 'running') trace.value = value;
+      error.value = '';
+      return value;
+    }
   } catch (cause) {
-    if (alive) error.value = message(cause);
+    if (alive && path === tracePath.value) error.value = message(cause);
   } finally {
-    loading.value = false; lastFetch = Date.now();
-    if (reloadQueued && alive && opened.value) { reloadQueued = false; void load(); }
+    if (path === tracePath.value) loading.value = false;
   }
+}
+function closeStream() {
+  stream?.close();
+  stream = undefined;
+}
+function connect() {
+  closeStream();
+  error.value = '';
+  if (props.item.state !== 'running') {
+    void load();
+    return;
+  }
+  const source = new EventSource(new URL('./api/' + tracePath.value + '/events', location.href));
+  stream = source;
+  const receive = (event: MessageEvent<string>) => {
+    if (stream !== source) return;
+    const value: AgentTrace = JSON.parse(event.data);
+    trace.value = value;
+    error.value = '';
+    if (value.message.state !== 'running') closeStream();
+  };
+  source.addEventListener('snapshot', receive);
+  source.addEventListener('update', receive);
+  source.addEventListener('unavailable', (event: MessageEvent<string>) => {
+    if (stream !== source) return;
+    closeStream();
+    error.value = JSON.parse(event.data).error;
+  });
+  source.onerror = () => {
+    if (stream !== source) return;
+    if (source.readyState === EventSource.CLOSED) {
+      closeStream();
+      error.value = '无法连接运行记录，请重试。';
+    } else {
+      error.value = '运行记录连接已断开，正在自动重连。';
+    }
+  };
 }
 function toggle(event: Event) {
   if (event.target !== event.currentTarget) return;
   opened.value = (event.currentTarget as HTMLDetailsElement).open;
-  if (opened.value) void load();
 }
+watch([opened, tracePath], ([isOpen, path], [, previousPath]) => {
+  if (path !== previousPath) {
+    trace.value = undefined;
+    loading.value = false;
+  }
+  if (isOpen) connect();
+  else closeStream();
+});
 watch(() => [props.item.state, props.item.agent_elapsed_ms], () => {
   observedAt = Date.now(); now.value = observedAt;
   clearInterval(timer);
   if (props.item.state === 'running') timer = setInterval(() => {
     now.value = Date.now();
-    if (opened.value && now.value - lastFetch >= 1000) void load();
   }, 500);
-  if (opened.value) void load();
 }, { immediate: true });
 async function download() {
-  await load();
-  if (!trace.value || error.value) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(trace.value, null, 2)], { type: 'application/json' }));
+  const value = await load();
+  if (!value) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url; link.download = `agent-${props.item.id}.json`; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-onBeforeUnmount(() => { alive = false; clearInterval(timer); });
+onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
 </script>
 
 <template>
   <AgentProgress :events="item.agent_events ?? []" :state="item.state" :elapsed-ms="elapsed" @toggle="toggle">
     <div v-if="opened" class="agent-run-records">
       <div class="agent-record-header"><strong>运行记录</strong><button type="button" class="quiet" :disabled="loading" @click="download">导出记录</button></div>
-      <p v-if="error" class="danger-text" role="alert">{{ error }} <button type="button" class="link" @click="load">重试</button></p>
+      <p v-if="error" class="danger-text" role="alert">{{ error }} <button type="button" class="link" @click="connect">重试</button></p>
       <p v-else-if="!trace" class="meta">正在加载记录…</p>
       <template v-if="trace">
         <details class="agent-reasoning"><summary>模型思考</summary>

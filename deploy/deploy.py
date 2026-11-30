@@ -36,6 +36,8 @@ def build_and_test(args):
     if not args.reuse_dependencies:
         subprocess.run([npm, "ci"], cwd=ROOT, check=True)
     subprocess.run([npm, "run", "build"], cwd=ROOT, check=True)
+    if args.skip_tests:
+        return
     # Browser fixtures have short action deadlines, so avoid contention between test files.
     subprocess.run([npm, "test", "--", "--test-concurrency=1"], cwd=ROOT, env=env, check=True)
 
@@ -96,8 +98,9 @@ def main():
         default=os.environ.get("BUILDER_TEST_CHROMIUM", "C:/Program Files/Google/Chrome/Application/chrome.exe"),
     )
     parser.add_argument("--reuse-dependencies", action="store_true", help="Reuse an existing npm ci install.")
+    parser.add_argument("--skip-tests", action="store_true", help="Build and deploy without running the test suite.")
     args = parser.parse_args()
-    if not args.chromium.is_file():
+    if not args.skip_tests and not args.chromium.is_file():
         parser.error("Set --chromium to the path of an installed Chromium browser.")
     try:
         login = credentials(args.credentials)

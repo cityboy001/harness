@@ -62,7 +62,7 @@ test('generation timeouts report the interrupted stage and preserve any saved ca
   assert.equal(waiting.has_checkpoint, 0);
 
   const checking = await waitForFailure('先保存候选再检查');
-  assert.match(checking.response, /正在检查候选网站.*\n已保存未发布的候选/);
+  assert.match(checking.response, /正在验收候选网站.*\n已保存未发布的候选/);
   assert.equal(checking.has_checkpoint, 1);
   const preview = await request('POST', project + '/preview/start', { draft: true });
   assert.equal(preview.statusCode, 200, preview.body);
@@ -130,7 +130,7 @@ test('a failed browser check preserves a private candidate and resumes the same 
   assert.equal(resumed.statusCode, 202, resumed.body);
   assert.equal(resumed.json().id, id);
   const completed = await waitFor('complete');
-  const review = completed.messages[0].agent_events.find(({ detail }) => detail === '正在检查候选网站…');
+  const review = completed.messages[0].agent_events.findLast(({ detail }) => detail === '正在验收候选网站…');
   assert.match(review.details, /index\.html.*检查页面 · 通过/s);
   assert.ok(completed.project.revision);
   assert.equal(completed.project.hasSavedDraft, false);
@@ -298,7 +298,7 @@ test('the owner can stop an active browser acceptance without publishing its dra
   const stop = path + '/messages/' + id + '/stop';
   assert.equal((await request('POST', stop, {}, outsider)).statusCode, 404);
   const active = (await get()).messages.find((entry) => entry.id === id);
-  assert.equal(active.agent_progress, '正在检查候选网站…');
+  assert.equal(active.agent_progress, '正在验收候选网站…');
   assert.ok(Number.isInteger(active.agent_elapsed_ms));
   const earlierProgress = active.agent_events.filter((event) => event.kind === 'progress');
   assert.equal(earlierProgress.at(-1).detail, active.agent_progress);
