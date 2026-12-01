@@ -213,7 +213,12 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
     const source = await readProjectFile(root, 'server.js');
     if (source === null) throw new Error('缺少 server.js。');
     if (loaded === source) return;
-    await guest.send({ type: 'load', source, setup: setupBackend }, 7000);
+    try {
+      await guest.send({ type: 'load', source, setup: setupBackend }, 7000);
+    } catch (error) {
+      error.code = 'BACKEND_START_FAILED';
+      throw error;
+    }
     if (persistentDirectory && setupBackend) await writeFile(join(volume, '.backend-ready'), '');
     loaded = source;
     setupBackend = false;
@@ -367,6 +372,16 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
           throw new Error('项目源码快照超出 256 个文件或 2 MB 的限制。');
         }
         return { status: 'passed', files };
+      },
+      async checkBackend(source) {
+        const job = queue.then(() => guest.send({ type: 'check', source }, 7000));
+        queue = job.catch(() => {});
+        try {
+          await job;
+          return { status: 'passed' };
+        } catch (error) {
+          return { status: 'failed', error: error.message };
+        }
       },
       async databaseSnapshot() {
         const stat = await lstat(databaseFile).catch(error => {

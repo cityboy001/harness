@@ -9,6 +9,7 @@ const actionNames = [
   "scroll",
   "scroll_until",
   "assert_text",
+  "assert_value",
   "assert_count",
   "assert_layout",
   "screenshot",
@@ -25,6 +26,8 @@ const alignmentMetrics = new Set([
 const referenceMetrics = new Set([
   "horizontalGap",
   "verticalGap",
+  "horizontalSpacing",
+  "verticalSpacing",
   ...alignmentMetrics,
   "widthDifference",
 ]);
@@ -46,11 +49,10 @@ const validSelector = (selector) =>
 export const relativeLayout = (step) =>
   step.action === "assert_layout" && usesLayoutBaseline(step);
 
-export const layoutInstructions = `assert_layout 使用唯一 CSS selector 和 scope（组件容器）。在 scope 内匹配目标和参照元素。
+export const layoutInstructions = `assert_layout 的目标和参照须唯一。比较两个元素时可省略 scope，在当前页面查找；若选择器重复，可指定 scope 限定范围。
  :nth-child() 按所有同级元素计数。若要选同级元素中第 2 个匹配 .day 的元素，用 .day:nth-child(2 of .day)。
  Inset（leftInset、rightInset、topInset、bottomInset）只测目标边缘到 scope 容器同侧边缘的距离，省略 reference。
- Gap 是 reference 的右/下边缘到目标左/上边缘的有符号间距。Alignment 是目标和 reference 对应边缘或中心的绝对差。
- Gap、Alignment、widthDifference 需要在 scope 内唯一匹配的 reference。widthDifference = 目标宽度 − reference 宽度（CSS px）。
+ 两块区域只需有间隔时用 horizontalSpacing 或 verticalSpacing，与目标顺序无关，轴向重叠时为负。horizontalGap 或 verticalGap 用于验证方向，要求 reference 在目标左侧或上方时比较对应边缘。Alignment 是对应边缘或中心的绝对差。widthDifference = 目标宽度 − reference 宽度（CSS px）。这些比较均需要 reference。
  检查第一张卡片比第二张宽：{"action":"assert_layout","scope":".grid-main","selector":".card:nth-child(1 of .card)","reference":".card:nth-child(2 of .card)","metric":"widthDifference","comparison":"min","limit":1}。
  对比基线时用 increase、decrease、unchanged、not_increase 或 not_decrease，不填 limit。
  布局回归检查可用 unchanged 验证相同位置，或用 not_increase 验证 rightInset 没有增大。两者都允许基线和候选相等。
@@ -127,6 +129,7 @@ export function describeBrowserCheck(result, actions, launch) {
     scroll: "滚动",
     scroll_until: "滚动到元素",
     assert_text: "检查文字",
+    assert_value: "检查表单值",
     assert_count: "核对元素数量",
     assert_layout: "测量布局",
     screenshot: "截取视觉截图",
@@ -139,7 +142,7 @@ export function describeBrowserCheck(result, actions, launch) {
   for (const [index, step] of actions.entries()) {
     const outcome = result.steps?.[index];
     const target = step.selector ? ` ${step.selector}` : "";
-    const expected = step.action === "assert_text" ? `「${step.value}」` : "";
+    const expected = ["assert_text", "assert_value"].includes(step.action) ? `「${step.value}」` : "";
     const status = outcome ? (outcome.ok ? "通过" : "未通过") : "未执行";
     lines.push(
       `${index + 1}. ${names[step.action]}${target}${expected} · ${status}${outcome?.error ? `。${outcome.error}` : ""}`,
@@ -246,18 +249,18 @@ export const browserTool = {
               scope: {
                 type: "string",
                 description:
-                  "assert_layout 的唯一容器选择器。Inset 以这个容器的同侧边缘为参照。",
+                  "assert_layout 的唯一容器选择器。Inset 必填；比较两个元素时可省略，选择器在当前页面须唯一。",
               },
               reference: {
                 type: "string",
                 description:
-                  "仅 Gap、Alignment、widthDifference 必填，必须在 scope 内唯一匹配。Inset 省略此字段。",
+                  "比较两个元素时必填，须唯一匹配。Inset 省略此字段。",
               },
               metric: {
                 type: "string",
                 enum: layoutMetrics,
                 description:
-                  "Inset 测到容器边缘的距离。比较两个元素的间距用 Gap，对齐用 Alignment，宽度用 widthDifference（selector 宽度减 reference 宽度）。",
+                  "Inset 比较容器边缘。Spacing 测不分顺序的轴向间隔；Gap 测 reference 右/下缘到目标左/上缘的有符号距离。Alignment 测对齐，widthDifference 比较宽度。",
               },
               comparison: {
                 type: "string",
@@ -413,6 +416,7 @@ export function previewActionError(
           "select",
           "scroll_until",
           "assert_count",
+          "assert_value",
           "assert_layout",
         ].includes(step.action)) &&
       !selector
@@ -433,7 +437,10 @@ export function previewActionError(
       return `${label}的 press.value 为 ${receivedLabel(step.value)}。支持单个英文字母、数字或 ${[...keys].join("、")}。页面快捷键示例：{"action":"press","value":"n"}。`;
     }
     if (step.action === "assert_text" && (!text || !step.value.trim())) {
-      return `${label}的 assert_text.value 实际为${receivedType(step.value)}，需要 1 至 300 字符的非空可见文本。`;
+      return `${label}的 assert_text.value 实际为${receivedType(step.value)}，需要 1 至 300 字符的非空可见文本。验证空输入用 assert_value（value: ""），验证元素是否显示用 assert_count。`;
+    }
+    if (step.action === "assert_value" && !text) {
+      return `${label}的 assert_value.value 必须是最多 300 字符的字符串，允许空字符串。`;
     }
     if (
       step.action === "assert_text" &&
@@ -480,7 +487,7 @@ export function previewActionError(
         limit: threshold,
         tolerance,
       } = step;
-      if (!validSelector(scope))
+      if ((!referenceMetrics.has(metric) || scope !== undefined) && !validSelector(scope))
         return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。`;
       if (!layoutMetrics.includes(metric))
         return `${label}的 metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join("、")}。`;
@@ -636,9 +643,12 @@ export function compareLayout(step, actual, baseline) {
   const context =
     `${actual.page}（${actual.width} × ${actual.height}）中 ${step.selector} 的 ${step.metric}，` +
     `参照 ${step.reference ?? step.scope}，实测 ${value} px`;
+  const reversed = step.metric === "horizontalGap" && actual.target?.right <= actual.reference?.left ||
+    step.metric === "verticalGap" && actual.target?.bottom <= actual.reference?.top;
+  const hint = !ok && reversed ? " 目标和参照的方向相反；若只要求间隔，请用对应的 Spacing。" : "";
   return {
     status: ok ? "passed" : "failed",
-    detail: `${context}${relativeLayout(step) ? `，基线 ${from} px` : ""}，${expectation}。`,
+    detail: `${context}${relativeLayout(step) ? `，基线 ${from} px` : ""}，${expectation}。${hint}`,
   };
 }
 

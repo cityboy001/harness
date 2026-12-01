@@ -393,6 +393,46 @@ test('a visible-text assertion can find a visible match after a hidden duplicate
   assert.equal(result.status, 'passed', JSON.stringify(result.steps));
 });
 
+test('browser acceptance reads a live date control value and distinguishes it from visible text', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 12000
+}, async () => {
+  const website = { 'index.html': '<input id="qaDate" type="date"><button>补记</button>' +
+    '<script>document.querySelector("button").onclick=()=>{document.querySelector("input").value="2026-11-15"};</script>',
+    'server.js': files['server.js'] };
+  const open = { action: 'click', selector: 'button' };
+  const date = { selector: '#qaDate', value: '2026-11-15' };
+  const passed = await browserTest({ files: website, actions: [
+    { ...date, action: 'assert_value', value: '' }, open, { ...date, action: 'assert_value' }
+  ] }, { executablePath });
+  assert.equal(passed.status, 'passed', JSON.stringify(passed.steps));
+  const failed = await browserTest({ files: website, actions: [open, { ...date, action: 'assert_text' }] }, { executablePath });
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.steps.at(-1).error, /表单控件.*assert_value/);
+});
+
+test('real preview measures spacing without scope in both orders and keeps directional assertions strict', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 15000
+}, async () => {
+  const website = { 'index.html': '<style>main{display:grid;grid-template-columns:1fr 1fr;gap:12px}' +
+    '@media(max-width:500px){main{grid-template-columns:1fr}}</style>' +
+    '<main><section id="grid">日历</section><aside id="detail">明细</aside></main>', 'server.js': files['server.js'] };
+  const check = (metric, selector, reference) => ({ action: 'assert_layout', metric, selector, reference, comparison: 'min', limit: 8 });
+  const desktop = await browserTest({ files: website, viewport: { width: 1360, height: 900 }, actions: [
+    check('horizontalSpacing', '#grid', '#detail'),
+    check('horizontalSpacing', '#detail', '#grid'),
+    check('horizontalGap', '#grid', '#detail')
+  ] }, { executablePath });
+  assert.deepEqual(desktop.steps.map(step => step.ok), [true, true, false]);
+  assert.deepEqual(desktop.steps.slice(0, 2).map(step => step.measurement.value), [12, 12]);
+  assert.match(desktop.steps[2].error, /方向相反.*Spacing/);
+  const mobile = await browserTest({ files: website, viewport: { width: 420, height: 780 }, actions: [
+    check('verticalSpacing', '#grid', '#detail'),
+    check('horizontalSpacing', '#grid', '#detail')
+  ] }, { executablePath });
+  assert.deepEqual(mobile.steps.map(step => step.ok), [true, false]);
+  assert.equal(mobile.steps[0].measurement.value, 12);
+});
+
 test('real preview inspects repeated card footers and continues to a scoped interaction', {
   skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 12000
 }, async () => {

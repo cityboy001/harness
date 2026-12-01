@@ -12,6 +12,7 @@ import { browserTest } from '../server/browser-runner.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
+import { validateCommand } from '../server/web-command.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -26,6 +27,17 @@ const call = (name, input) => ({ message: { tool_calls: [
 ] } });
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
+
+test('browser acceptance normalizes unambiguous top-level launch options and rejects conflicting options', () => {
+  const viewport = { width: 1280, height: 900 };
+  const actions = [{ action: 'assert_value', selector: '#qaDate', value: '' }];
+  const input = { verification: 'browser', page: 'calendar.html', viewport, checks: { actions } };
+  assert.deepEqual(validateCommand(input).launch, { page: 'calendar.html', viewport });
+  assert.deepEqual(validateCommand({ ...input, checks: { page: 'calendar.html', viewport, actions } }).launch,
+    { page: 'calendar.html', viewport });
+  assert.throws(() => validateCommand({ ...input, checks: { page: 'other.html', actions } }), /page.*不一致/);
+  assert.throws(() => validateCommand({ ...input, checks: { viewport: { width: 375, height: 812 }, actions } }), /viewport.*不一致/);
+});
 
 test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
   const data = await mkdtemp(join(tmpdir(), 'web-agent-app-'));
@@ -200,7 +212,6 @@ test('invalid commands explain the correction without opening the workspace or r
     [{ command: 'pwd', timeoutMs: 20 }, /毫秒.*20000/],
     [{ command: 'pwd', verification: 'shell' }, /普通 shell 命令省略/],
     [{ command: 'pwd', checks }, /checks 只用于/],
-    [{ verification: 'backend' }, /请提供 command/],
     [{ verification: 'browser', checks, timeoutMs: 3000 }, /省略 timeoutMs/],
     [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, page: '/' } }, /HTML 文件名.*index\.html/],
     [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, viewport: { width: 100, height: 800 } } }, /视口宽度/],
@@ -291,6 +302,69 @@ test('command failures report the actual failed step and reuse matching delivery
   });
   assert.deepEqual(result, { revision: 'test-revision' });
   assert.equal(checked, 2);
+});
+
+test('backend verification reports the source edit and the browser identifies QuickJS startup failure', { timeout: 30000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'web-agent-backend-'));
+  const source = backend + '\nfunction setup() { db.insert("checks", { value: 1 }); }';
+  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': source };
+  const workspace = await createCandidateWorkspace({ files }, { persistentDirectory: directory });
+  t.after(async () => {
+    await workspace.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const invalidSource = source + '\nmodule.exports = { handle };';
+  const script = `require('node:fs').writeFileSync('server.js',Buffer.from('${Buffer.from(invalidSource).toString('base64')}','base64')); require('node:assert/strict').equal(require('./server.js').handle().status,200);`;
+  const changeAndTest = 'node -e "' + script + '"';
+  const restore = 'node -e "require(\'node:fs\').writeFileSync(\'server.js\',Buffer.from(\'' + Buffer.from(source).toString('base64') + '\',\'base64\'))"';
+  const apiScript = `const assert = require('node:assert/strict');
+    const db = new (require('node:sqlite').DatabaseSync)(process.env.DATABASE, { readOnly: true });
+    assert.equal(db.prepare('SELECT count(*) AS total FROM records').get().total, 0);
+    fetch(new URL('/api/health', process.env.PROJECT_URL)).then(async response => {
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).ok, true);
+      assert.equal(db.prepare('SELECT count(*) AS total FROM records').get().total, 1);
+      db.close();
+    });`;
+  const apiCheck = `node -e "eval(Buffer.from('${Buffer.from(apiScript).toString('base64')}','base64').toString())"`;
+  let turn = 0;
+  let shellCalls = 0;
+  let checkpoint;
+  const result = await runWebAgent({
+    taskId: 'backend-runtime', baseRevision: null, prompt: '检查后端', files,
+    signal: new AbortController().signal, saveCheckpoint: value => { checkpoint = structuredClone(value); },
+    openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {}, async runCommand(...args) {
+      shellCalls++;
+      return workspace.runCommand(...args);
+    } }),
+    verifyBrowser: (files, actions, _signal, launch) => browserTest({ files, actions, ...launch }),
+    complete(messages) {
+      switch (turn++) {
+        case 0: return call('run_command', { command: changeAndTest, verification: 'backend' });
+        case 1:
+          assert.equal(lastTool(messages).exitCode, 0);
+          assert.equal(lastTool(messages).errorCode, 'SOURCE_CHANGED');
+          assert.deepEqual(lastTool(messages).changedPaths, ['server.js']);
+          return call('run_command', { command: changeAndTest, verification: 'backend' });
+        case 2:
+          assert.equal(shellCalls, 1);
+          assert.equal(lastTool(messages).errorCode, 'BACKEND_START_FAILED');
+          assert.match(lastTool(messages).error, /server\.js 第 3 行.*module.*not defined/);
+          return call('run_command', { verification: 'browser', checks: { actions: [{ action: 'assert_text', value: 'Ready' }] } });
+        case 3:
+          assert.equal(lastTool(messages).errorCode, 'BACKEND_START_FAILED');
+          assert.deepEqual(lastTool(messages).steps, []);
+          assert.match(lastTool(messages).retryHint, /尚未执行/);
+          return call('run_command', { command: restore });
+        case 4: return call('run_command', { verification: 'backend', command: apiCheck });
+        default:
+          assert.equal(lastTool(messages).status, 'passed');
+          assert.equal(Object.values(checkpoint.evidence).filter(item => item.kind === 'backend').length, 1);
+          return answer('已验证实际 API。');
+      }
+    }
+  });
+  assert.equal(result.summary, '已验证实际 API。');
 });
 
 test('a shell timeout blocks blind repeats while an interrupted browser-only check needs no shell recovery', async () => {

@@ -43,9 +43,9 @@ async function measureLayout(frame, step) {
       return { left, top, right, bottom, width, height };
     };
     const read = () => {
-      const container = unique(root.ownerDocument, scope, '组件容器');
-      const target = unique(container, selector, '容器内目标');
-      const other = reference ? unique(container, reference, '容器内参考元素') : null;
+      const container = scope ? unique(root.ownerDocument, scope, '组件容器') : root;
+      const target = unique(container, selector, scope ? '容器内目标' : '页面内目标');
+      const other = reference ? unique(container, reference, scope ? '容器内参考元素' : '页面内参考元素') : null;
       if (target === other) throw new Error('目标与参考元素必须不同。');
       return [rect(container, '组件容器'), rect(target, '目标'), other ? rect(other, '参考元素') : null];
     };
@@ -76,6 +76,8 @@ async function measureLayout(frame, step) {
       leftInset: subject.left - boundary.left, rightInset: boundary.right - subject.right,
       topInset: subject.top - boundary.top, bottomInset: boundary.bottom - subject.bottom,
       horizontalGap: subject.left - anchor.right, verticalGap: subject.top - anchor.bottom,
+      horizontalSpacing: Math.max(subject.left - anchor.right, anchor.left - subject.right),
+      verticalSpacing: Math.max(subject.top - anchor.bottom, anchor.top - subject.bottom),
       leftAlignment: Math.abs(subject.left - anchor.left), rightAlignment: Math.abs(subject.right - anchor.right),
       topAlignment: Math.abs(subject.top - anchor.top), bottomAlignment: Math.abs(subject.bottom - anchor.bottom),
       centerXAlignment: Math.abs((subject.left + subject.right - anchor.left - anchor.right) / 2),
@@ -205,14 +207,31 @@ async function performAction(page, frame, step) {
           const visible = nodes.filter((node) => node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
           const texts = visible.map((node) => normalize(node.innerText ?? ''));
           return { matched: texts.some((text) => exact ? text === expected : text.toLowerCase().includes(expected.toLowerCase())),
+            control: visible.length === 1 && visible[0].matches('input:not([type="button"],[type="submit"],[type="reset"]), select, textarea'),
             sample: texts[0]?.slice(0, 250) };
         }, { value: step.value, exact: step.exact });
         if (result.matched || (step.exact && await descendant.isVisible())) return {};
+        if (result.control) throw new Error(`${step.selector} 是表单控件。检查实际值请用 assert_value。`);
         sample = result.sample ?? '';
         await new Promise((resolve) => setTimeout(resolve, 100));
       } while (Date.now() < deadline);
       throw new Error(`在 ${step.selector} 未找到匹配的可见文字 ${JSON.stringify(step.value)}。` +
         (sample ? ` 目标可见文字样本 ${JSON.stringify(sample)}。` : ''));
+    }
+    case 'assert_value': {
+      const deadline = Date.now() + actionTimeout;
+      let actual;
+      do {
+        const values = await target.evaluateAll(nodes => nodes.filter(node =>
+          node.matches('input, select, textarea') && node.getClientRects().length &&
+          getComputedStyle(node).visibility === 'visible').map(node => node.value.slice(0, 301)));
+        if (values.length > 1) throw new Error(`${step.selector} 匹配到多个可见表单控件，请缩小选择器范围。`);
+        actual = values[0];
+        if (actual === step.value) return {};
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } while (Date.now() < deadline);
+      throw new Error(actual === undefined ? `${step.selector} 未匹配到可见的 input、select 或 textarea。`
+        : `${step.selector} 预期值 ${JSON.stringify(step.value)}，实际值 ${JSON.stringify(actual)}。`);
     }
     case 'assert_count': {
       const deadline = Date.now() + actionTimeout;
@@ -273,7 +292,8 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
     return await run({ page, frame, errors: workspace.errors, api: workspace.api });
   } catch (error) {
-    return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420) };
+    return { status: 'failed', ...(error.code === 'BACKEND_START_FAILED' && { errorCode: error.code }),
+      error: String(error.message).split('\n')[0].slice(0, 420) };
   } finally {
     await browser?.close().catch(() => {});
     if (!existing) await workspace?.close();
@@ -360,6 +380,7 @@ if (import.meta.main) {
             const message = JSON.parse(line);
             if (message.op === 'ready') await respond(workspace.ready());
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
+            else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'artifacts') await respond(await workspace.artifacts(message.paths));
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));

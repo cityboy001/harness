@@ -155,6 +155,7 @@ test('browser actions validate and normalize all supported operation arguments',
   assert.equal(previewActionError([inset]), null);
   assert.equal(previewActions([inset])[0].reference, undefined);
   const width = { ...layout, metric: 'widthDifference', comparison: 'min', limit: 1 };
+  assert.equal(previewActionError([{ ...layout, scope: undefined }]), null);
   assert.deepEqual(JSON.parse(JSON.stringify(previewActions([width]))), [width]);
   for (const [name, input, expected] of [
     ['not an array', {}, /步骤数组/], ['empty', [], /步骤数量/], ['21 steps', Array(21).fill(valid[0]), /步骤数量/],
@@ -171,7 +172,7 @@ test('browser actions validate and normalize all supported operation arguments',
     ['count above maximum', [{ ...valid[7], minCount: 501 }], /minCount/],
     ['fractional count', [{ ...valid[7], minCount: 1.5 }], /minCount/],
     ['inconsistent count range', [{ ...valid[7], maxCount: 0 }], /maxCount/],
-    ['layout without scope', [{ ...layout, scope: undefined }], /scope/],
+    ['inset without scope', [{ ...inset, scope: undefined }], /scope/],
     ['gap without reference', [{ ...layout, reference: undefined }], /reference/],
     ['directional layout with fabricated limit', [{ ...layout, comparison: 'not_increase', limit: 1 }], /not_increase.*省略 limit/],
     ['directional layout with tolerance', [{ ...layout, comparison: 'not_increase', tolerance: 1 }], /tolerance.*equals/],

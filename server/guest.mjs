@@ -69,6 +69,21 @@ function operate(operation, collection, id, value) {
 }
 
 let websiteSource;
+function evaluationError(vm, handle, fallback) {
+  try {
+    const { name, message, stack } = vm.dump(handle) ?? {};
+    const detail = typeof message === 'string' ? message.replace(/[\r\n]+/g, ' ').slice(0, 85) : '';
+    const line = typeof stack === 'string' ? /\bserver\.js:(\d+)/.exec(stack)?.[1] : undefined;
+    const location = line ? `server.js 第 ${line} 行` : 'server.js';
+    if (name === 'ReferenceError' && /^(?:'|")?(?:module|exports|require)(?:'|")? is not defined/.test(detail)) {
+      return new Error(`${location}：${detail}。后端直接声明 handle()，请移除 Node.js 模块导出或导入，通过 $PROJECT_URL 测试。`);
+    }
+    return new Error(detail ? `${location}：${fallback}（${detail}）。` : `${location}：${fallback}。`);
+  } finally {
+    handle.dispose();
+  }
+}
+
 function evaluate(source, input) {
   const runtime = engine.newRuntime();
   const deadline = Date.now() + 300;
@@ -119,8 +134,7 @@ function evaluate(source, input) {
     prepare.value.dispose();
     const loaded = vm.evalCode(source, 'server.js');
     if (loaded.error) {
-      loaded.error.dispose();
-      throw new Error('检查 server.js 时出错。');
+      throw evaluationError(vm, loaded.error, '加载后端失败');
     }
     loaded.value.dispose();
     const task = input === undefined
@@ -128,6 +142,7 @@ function evaluate(source, input) {
       : '__encode(handle(JSON.parse(' + JSON.stringify(JSON.stringify(input)) + ')))';
     const result = vm.evalCode(task);
     if (result.error) {
+      if (input === undefined && !storageError) throw evaluationError(vm, result.error, '执行后端 setup() 失败');
       result.error.dispose();
       throw new Error(storageError || '网站后端执行失败或超时。');
     }
@@ -164,19 +179,19 @@ for await (const line of lines) {
     }
     database.exec('BEGIN IMMEDIATE');
     try {
-      if (command.type === 'load') {
+      if (command.type === 'load' || command.type === 'check') {
         if (typeof command.source !== 'string') throw new Error('server.js 源码必须是字符串。');
         const sourceBytes = Buffer.byteLength(command.source);
         if (sourceBytes > 240000) throw new Error(`server.js 源码为 ${sourceBytes} 字节，超过项目 240000 字节上限。`);
-        if (command.setup) evaluate(command.source);
-        websiteSource = command.source;
+        if (command.setup || command.type === 'check') evaluate(command.source);
+        if (command.type === 'load') websiteSource = command.source;
         output = { ok: true };
       } else if (command.type === 'request' && websiteSource) {
         output = { ok: true, response: evaluate(websiteSource, command.input) };
       } else {
         throw new Error('Invalid runner command');
       }
-      database.exec(output.response?.status >= 400 ? 'ROLLBACK' : 'COMMIT');
+      database.exec(command.type === 'check' || output.response?.status >= 400 ? 'ROLLBACK' : 'COMMIT');
     } catch (error) {
       database.exec('ROLLBACK');
       throw error;

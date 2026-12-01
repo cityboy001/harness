@@ -68,6 +68,7 @@ export function openBrowserSession(child, input, signal) {
     ready() { return request({ op: 'ready' }, 20000); },
     runCommand(command, timeoutMs = 20000) { return request({ command, timeoutMs }, timeoutMs + 10000); },
     snapshot() { return request({ op: 'snapshot' }, 20000); },
+    checkBackend(source) { return request({ op: 'check_backend', source }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
     artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },
     readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },

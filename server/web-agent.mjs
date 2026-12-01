@@ -11,7 +11,7 @@ const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan，按顺序执行并用 complete_plan_step 提交每个节点的证据。全部完成后复核用户流程。只有需要调整计划时才再次调用 update_plan。',
   '使用 run_command 在隔离 Linux 容器直接读、搜、改源码。当前目录是项目目录。项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON。仅用相对 /api/ 路径发出 JSON 请求。源码总计最多 256 个文件和 2 MB，前端单文件最多 48 KB。',
-  '后端 server.js 在工作台沙箱运行。同步 function handle({method,path,query,body}) 返回 {status,body}。可选 setup() 由平台在初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
+  '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
   ...commandInstructions,
   '修改源码后用 deliver_changes 提交摘要和有效的验证调用 ID。交付前检查所有改动并复核用户流程。未改源码时直接回答。',
   '遇到 recovery 记录时，先核对实际工作区和测试数据，用 confirm_recovery 引用检查调用后继续。有尚待确认的用户问题时，只有补充明确回答了该问题才继续相关操作，否则再次询问。',
@@ -142,6 +142,11 @@ export async function runWebAgent({
     if (verification === 'browser' && !verifyBrowser) throw new PublicError(503, '正式浏览器验收服务尚未配置。');
     const session = await getWorkspace();
     const before = verification === 'backend' ? await snapshot() : null;
+    if (before) {
+      const backend = await session.checkBackend(before.files['server.js']);
+      if (backend.status !== 'passed') return { ...backend, errorCode: 'BACKEND_START_FAILED',
+        retryHint: '先修复 server.js，再验收。使用 $PROJECT_URL 请求真实的后端沙箱。' };
+    }
     let run = { status: 'passed' };
     if (command) {
       state.pending.shellStarted = true;
@@ -155,7 +160,12 @@ export async function runWebAgent({
     if (command) persist();
     const verified = await snapshot();
     if (verification === 'backend') {
-      if (before.digest !== verified.digest) return { ...run, status: 'failed', error: '后端检查期间源码发生变化。' };
+      if (before.digest !== verified.digest) {
+        const changedPaths = changesFrom(before.files, verified.files).map(({ path }) => path);
+        return { ...run, status: 'failed', errorCode: 'SOURCE_CHANGED', changedPaths,
+          error: '后端检查期间源码发生变化：' + changedPaths.slice(0, 8).join('、') + '。请用普通命令完成源码修改，再单独运行验收。',
+          retryHint: '测试脚本放在临时目录，使用 $PROJECT_URL 调用真实 API，避免为 Node 测试改写 server.js。' };
+      }
       state.evidence[callId] = { kind: 'backend', fingerprint: verified.digest };
       return run;
     }
@@ -177,7 +187,10 @@ export async function runWebAgent({
       if (current.digest !== verified.digest) return { status: 'failed', errorCode: 'SOURCE_CHANGED',
         error: '浏览器验收期间源码发生变化。停止后台写入后再验收。', steps };
       const failure = steps[failed];
-      return { status: 'failed', errorCode: browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
+      return { status: 'failed', errorCode: browser.errorCode === 'BACKEND_START_FAILED' ? browser.errorCode
+        : browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
+        retryHint: browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复 server.js，再运行验收。'
+          : '每次浏览器验收使用新的测试数据库副本。复测时请保留生成测试状态的操作，并依据实际控件类型和页面文字修正断言。',
         error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
           : browser.error ?? browser.errors?.[0] ?? '浏览器没有返回全部通过的检查。', steps, errors: browser.errors, dom: browser.dom };
     }
