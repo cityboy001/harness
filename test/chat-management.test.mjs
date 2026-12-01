@@ -11,7 +11,7 @@ import { createApp } from '../server/app.mjs';
 async function fixture(t, browser = false) {
   const data = await mkdtemp(join(tmpdir(), 'chat-management-'));
   const config = { data, origin: 'http://localhost', deepseekKey: 'fixture', assets: fileURLToPath(new URL('../dist/', import.meta.url)) };
-  const app = await createApp(config);
+  const app = await createApp({ ...config, autoRoute: false });
   if (browser) config.origin = await app.listen({ port: 0, host: '127.0.0.1' });
   const db = new DatabaseSync(join(data, 'platform.sqlite'));
   db.exec('PRAGMA foreign_keys=ON');

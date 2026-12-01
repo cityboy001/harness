@@ -158,6 +158,10 @@ for await (const line of lines) {
   let output;
   try {
     const command = JSON.parse(line);
+    if (command.type === 'ready') {
+      process.stdout.write('{"ok":true}\n');
+      continue;
+    }
     database.exec('BEGIN IMMEDIATE');
     try {
       if (command.type === 'load') {

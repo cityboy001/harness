@@ -26,7 +26,14 @@ SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>`
 
 发布脚本同时更新浏览器验收镜像 `ai-site-builder-browser:1` 和真实预览镜像 `ai-site-builder-preview:1`，并在真实预览镜像内加载超过 24 KB 的后端、执行请求。只同步宿主机 `server/guest.mjs` 或只重建浏览器镜像不会更新真实预览沙箱。两种镜像均保留本次发布前的 rollback 标签，自动回滚时与应用一起恢复。
 
-第一次发布 `run_playwright` 时，在服务器上将仓库的 `deploy/browser-test-launcher` 安装到 `/usr/local/sbin/ai-site-builder-browser-test`，保持 root 所有和 0755 权限。启动器的运行上限改为 184 秒，给同一轮 Agent 的后续脚本留出等待时间。单次验收仍用原来的 34 秒服务端上限。
+新版建站任务使用 `/usr/local/sbin/ai-site-builder-browser-test` 启动器。发布前需用仓库的 `deploy/browser-test-launcher` 更新启动器（root 所有，0755），并安装 `deploy/sudoers` 中的对应规则。已有浏览器基础镜像若没有 Git，使用 `deploy/Dockerfile.browser` 重建镜像后再执行离线发布。启动器在离线 gVisor 容器内挂载按任务 ID 命名的 Docker 卷。源码、临时 Git 和测试 SQLite 随卷保留。任务交付、只读任务完成或删除任务所属对话时清理工作区。浏览器正式验收在独立容器中运行，使用准备交付的源码快照。
+
+发布脚本会用测试数据调用已安装的启动器，检查 shell 文件是否跨命令保留、预览是否能读到 SQLite 副本的改动，以及关闭再启动 Chromium 后能否通过 CDP 看到预期页面。任一步失败都会进入发布回滚流程。本地已有 Chrome 时，可单独运行同一组检查。
+
+```powershell
+$env:BUILDER_TEST_CHROMIUM = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
+node --test test/candidate-container.test.mjs
+```
 
 ## 1. 本地构建并上传
 
@@ -59,55 +66,22 @@ $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInv
 $target = 'SSH用户@服务器地址'
 scp $archive "${target}:builder-$release.tar.gz"
 if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
+scp deploy/release.sh "${target}:builder-$release.sh"
+if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
 ```
 
 SSH 断连见第 5 节。发布、验证、回滚须分开调用，避免 Windows 命令误判。
 
 ## 2. 在服务器上发布
 
-SSH 登录后执行 Bash，填入上一步的 `release` 和 `sha256`。若依赖清单比较失败，先在 Linux 暂存目录安装验证新依赖，并将 `node_modules` 纳入发布与回滚；unit、启动器或镜像变更需另行更新。
+SSH 登录后使用与归档同时上传的发布脚本。脚本会一起切换工作台和两个容器镜像，执行候选容器冒烟测试，并在失败时回滚。重启期间运行中的预览会短暂中断。
 
 ```bash
+set -o pipefail
 release='填入本次发布标识'
 sha256='填入本次 SHA-256'
-(
-  set -euo pipefail
-  [[ "$release" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
-  app=/srv/ai-site-builder
-  archive="$HOME/builder-$release.tar.gz"
-  stage="$app/.release-$release"
-  previous="$app/.rollback-$release"
-  runtime=/usr/local/lib/ai-site-builder/node
-  service=ai-site-builder
-
-  exec 9>"$app/.deploy.lock"
-  flock -n 9
-  printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c
-  mkdir "$stage"
-  tar -xzf "$archive" -C "$stage"
-  for manifest in package.json package-lock.json; do
-    cmp <(sed 's/\r$//' "$stage/$manifest") <(sed 's/\r$//' "$app/$manifest")
-  done
-  test -s "$stage/dist/index.html"
-  ln -s "$app/node_modules" "$stage/node_modules"
-  "$runtime" -e 'import(process.argv[1])' "$stage/server/app.mjs"
-
-  sudo systemctl start ai-site-builder-backup.service
-  mkdir -m 700 "$previous"
-  cd "$app"
-  cp -a -- server src test dist "$previous/"
-  printf '回滚目录 %s\n' "$previous"
-
-  sudo systemctl stop "$service"
-  for part in server src test; do
-    rsync -ac --delete -- "$stage/$part/" "$app/$part/"
-  done
-  rsync -ac -- "$stage/dist/" "$app/dist/"
-  sudo systemctl start "$service"
-)
+sed 's/\r$//' "$HOME/builder-$release.sh" | bash -s -- "$release" "$sha256"
 ```
-
-重启会短暂中断服务并清理运行中的预览容器；旧静态资源保留。备份服务保存 SQLite 和凭据密钥，其他数据迁移需额外备份。
 
 ## 3. 验证上线
 
@@ -145,21 +119,25 @@ sudo journalctl -u ai-site-builder -n 80 --no-pager
 
 ## 4. 回滚应用
 
-填入发布时打印的回滚目录。以下仅回滚代码；恢复数据库需另行确认。
+填入要撤销的发布标识。使用这次发布留存的应用目录和两个镜像标签一起回滚。
 
 ```bash
-previous='/srv/ai-site-builder/.rollback-填入发布标识'
+release='填入要撤销的发布标识'
 (
   set -euo pipefail
   app=/srv/ai-site-builder
   service=ai-site-builder
   exec 9>"$app/.deploy.lock"
   flock -n 9
-  [[ "$previous" == "$app"/.rollback-* ]]
+  [[ "$release" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+  previous="$app/.rollback-$release"
+  sudo docker image inspect "ai-site-builder-browser:rollback-$release" "ai-site-builder-preview:rollback-$release" >/dev/null
   test -s "$previous/dist/index.html"
   for part in server src test; do test -d "$previous/$part"; done
 
   sudo systemctl stop "$service"
+  sudo docker tag "ai-site-builder-browser:rollback-$release" ai-site-builder-browser:1
+  sudo docker tag "ai-site-builder-preview:rollback-$release" ai-site-builder-preview:1
   for part in server src test; do
     rsync -ac --delete -- "$previous/$part/" "$app/$part/"
   done

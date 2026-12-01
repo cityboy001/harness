@@ -23,7 +23,7 @@ const searchTool = {
   }
 };
 
-export async function runKnowledgeAgent({ prompt, recent = [], completion, signal, onProgress, onReasoning, onToolEvent, onActivity, search: searchWeb, read, webPages = [], askUser, ...knowledge }) {
+export async function runKnowledgeAgent({ autoRoute = false, prompt, recent = [], completion, signal, onProgress, onReasoning, onToolEvent, onActivity, search: searchWeb, read, webPages = [], askUser, ...knowledge }) {
   const document = !knowledge.documentId ? null : knowledge.htmlDocument
     ? await createKnowledgeHtmlTools({ ...knowledge, signal, onProgress })
     : createKnowledgeDocumentTools({ ...knowledge, signal, onProgress });
@@ -96,6 +96,7 @@ export async function runKnowledgeAgent({ prompt, recent = [], completion, signa
       : prompt, webPages) }
   ];
   return runReAct({
+    autoRoute, routingPrompt: prompt, activity: onActivity,
     messages,
     definitions: [searchTool, ...files.definitions, ...(document?.definitions ?? []), ...(searchWeb ? web.definitions : [])],
     handlers: new Map([['search_knowledge', search], ...files.handlers, ...(document?.handlers ?? []), ...(searchWeb ? web.handlers : [])]

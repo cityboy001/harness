@@ -18,7 +18,7 @@ test('document Agent saves edits and indexes content, keeps untouched blocks, an
   const data = await mkdtemp(join(tmpdir(), 'knowledge-doc-agent-'));
   const origin = 'http://localhost:3000';
   let conflict;
-  const app = await createApp({ data, origin, deepseekKey: 'fixture',
+  const app = await createApp({ autoRoute: false, data, origin, deepseekKey: 'fixture',
     async embedder(inputs) { return inputs.map(() => [1, 0]); },
     async completion(_model, messages, _tokens, options) {
       const names = options.tools.map(tool => tool.function.name);
@@ -162,7 +162,7 @@ test('document sidebar flushes manual edits and synchronizes Agent edits into th
       return { message: { role: 'assistant', content: '已将正文改为标题和段落。' } };
     }
   };
-  const app = await createApp(config);
+  const app = await createApp({ ...config, autoRoute: false });
   config.origin = await app.listen({ port: 0, host: '127.0.0.1' });
   const browser = await chromium.launch({ executablePath: process.env.BUILDER_TEST_CHROMIUM, headless: true });
   t.after(async () => { await browser.close(); await app.close(); await rm(data, { recursive: true, force: true }); });

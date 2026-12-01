@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import AgentProgress from './AgentProgress.vue';
+import AgentCommand from './AgentCommand.vue';
+import { toolCommand } from './agent-command';
 import AgentQuestionCard from './AgentQuestionCard.vue';
 import { api, message, type AgentTrace, type Conversation } from './api';
 
@@ -25,11 +27,21 @@ const states = { running: '进行中', complete: '已完成', failed: '失败', 
 const filteredTools = computed(() => {
   const query = toolFilter.value.trim().toLowerCase();
   return (trace.value?.tools ?? []).map((call, index) => ({ ...call, order: index + 1 })).filter(call =>
-    !query || [call.name, states[call.state], call.arguments, call.result, call.error].some(value => value?.toLowerCase().includes(query)));
+    !query || [call.name, states[call.state], call.arguments, call.result, call.error].some(value => value?.toLowerCase().includes(query)))
+    .map(call => ({ ...call, command: call.name === 'run_command' ? toolCommand(call) : undefined }));
 });
 function pretty(value: string | null) {
   if (!value) return '';
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
+}
+function artifactLinks(call: { name: string; result: string | null }) {
+  if (call.name !== 'get_workspace_artifacts' || !call.result) return [];
+  try {
+    const { artifacts } = JSON.parse(call.result);
+    if (!Array.isArray(artifacts)) return [];
+    return artifacts.flatMap(({ id, path }) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && typeof path === 'string'
+      ? [{ id, path, url: new URL('./api/projects/' + props.projectId + '/messages/' + props.item.id + '/artifacts/' + id, location.href).href }] : []);
+  } catch { return []; }
 }
 async function load() {
   const path = tracePath.value;
@@ -115,7 +127,8 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
 </script>
 
 <template>
-  <AgentProgress :events="item.agent_events ?? []" :state="item.state" :elapsed-ms="elapsed" @toggle="toggle">
+  <AgentProgress :events="item.agent_events ?? []" :state="item.state" :elapsed-ms="elapsed" :tools="trace?.tools"
+    :run-started-at="trace?.message.agent_started_at ?? trace?.message.created" @toggle="toggle">
     <div v-if="opened" class="agent-run-records">
       <div class="agent-record-header"><strong>运行记录</strong><button type="button" class="quiet" :disabled="loading" @click="download">导出记录</button></div>
       <p v-if="error" class="danger-text" role="alert">{{ error }} <button type="button" class="link" @click="connect">重试</button></p>
@@ -126,13 +139,20 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
           <p v-else class="meta">{{ item.state === 'running' ? '等待模型返回思考内容…' : '模型未返回思考内容。' }}</p>
         </details>
         <input v-if="trace.tools.length" v-model="toolFilter" type="search" aria-label="筛选工具记录" placeholder="筛选工具名称、参数或结果…">
-        <details v-for="call in filteredTools" :key="call.id" class="agent-tool-record">
-          <summary><span>{{ call.order }}. {{ call.name }}<template v-if="call.agent"> · 子 Agent：{{ call.agent }}</template> · {{ states[call.state] }}</span><span class="agent-tally">{{ call.elapsedMs == null ? '计时中' : (call.elapsedMs / 1000).toFixed(2) + ' 秒' }}</span></summary>
-          <p class="meta">{{ new Date(call.startedAt).toLocaleString('zh-CN') }}</p>
-          <strong>输入参数</strong><pre>{{ pretty(call.arguments) }}</pre>
-          <template v-if="call.error"><strong class="danger-text">错误</strong><pre>{{ call.error }}</pre></template>
-          <template v-if="call.result"><strong>工具结果</strong><pre>{{ pretty(call.result) }}</pre></template>
-        </details>
+        <template v-for="call in filteredTools" :key="call.id">
+          <AgentCommand v-if="call.command" :log="call.command"
+            :elapsed="call.elapsedMs == null ? undefined : (call.elapsedMs / 1000).toFixed(2) + ' 秒'" />
+          <details v-else class="agent-tool-record">
+            <summary><span>{{ call.order }}. {{ call.name }}<template v-if="call.agent"> · 子 Agent：{{ call.agent }}</template> · {{ states[call.state] }}</span><span class="agent-tally">{{ call.elapsedMs == null ? '计时中' : (call.elapsedMs / 1000).toFixed(2) + ' 秒' }}</span></summary>
+            <p class="meta">{{ new Date(call.startedAt).toLocaleString('zh-CN') }}</p>
+            <strong>输入参数</strong><pre>{{ pretty(call.arguments) }}</pre>
+            <template v-if="call.error"><strong class="danger-text">错误</strong><pre>{{ call.error }}</pre></template>
+            <template v-if="call.result"><strong>工具结果</strong><pre>{{ pretty(call.result) }}</pre></template>
+            <ul v-if="artifactLinks(call).length">
+              <li v-for="artifact in artifactLinks(call)" :key="artifact.id"><a :href="artifact.url" download>{{ artifact.path }}</a></li>
+            </ul>
+          </details>
+        </template>
         <p v-if="!trace.tools.length" class="meta">本轮没有工具调用记录。</p>
         <p v-else-if="!filteredTools.length" class="meta">没有匹配的工具记录。</p>
         <details v-if="trace.context?.failure"><summary>执行错误</summary><pre>{{ JSON.stringify(trace.context.failure, null, 2) }}</pre></details>

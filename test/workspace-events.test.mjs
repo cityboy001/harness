@@ -11,6 +11,7 @@ test('workspace events send changed messages, isolate chats and recover from mis
   let finish;
   const firstCompletion = Promise.withResolvers();
   const config = {
+    autoRoute: false,
     data, origin: 'http://localhost', deepseekKey: 'fixture', dailyUser: 0,
     completion(_model, _messages, _tokens, { signal }) {
       signal.throwIfAborted();

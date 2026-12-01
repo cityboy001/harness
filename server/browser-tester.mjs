@@ -3,7 +3,7 @@ import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshots
 
 const unavailable = { status: 'unavailable', error: 'The isolated browser was unavailable for this attempt.' };
 const sessionUnavailable = { status: 'unavailable', error: '隔离 Chromium 会话已结束或超时。可重开会话，页面状态会重置。' };
-const sessionOutputLimit = 24000 + maxPlaywrightScreenshotPayloadBytes;
+const sessionOutputLimit = Math.max(24000 + maxPlaywrightScreenshotPayloadBytes, 2 * 1024 * 1024 + 4096);
 
 export function openBrowserSession(child, input, signal) {
   let closed = false;
@@ -36,7 +36,7 @@ export function openBrowserSession(child, input, signal) {
   child.stdout.on('data', (chunk) => {
     if (closed) return;
     const newline = chunk.indexOf(10);
-    if (!pending || size + chunk.length > sessionOutputLimit ||
+    if (!pending || size + chunk.length > pending.outputLimit ||
         (newline !== -1 && newline !== chunk.length - 1)) return close();
     chunks.push(chunk);
     size += chunk.length;
@@ -51,20 +51,28 @@ export function openBrowserSession(child, input, signal) {
   });
   signal.addEventListener('abort', close, { once: true });
   if (signal.aborted) close();
-  if (!closed) child.stdin.write(JSON.stringify({ ...input, mode: 'playwright' }) + '\n');
-  let first = true;
+  if (!closed) child.stdin.write(JSON.stringify({ ...input, mode: input.mode ?? 'session' }) + '\n');
+  let chain = Promise.resolve();
+  function request(message, timeoutMs, outputLimit = sessionOutputLimit) {
+    const job = chain.then(() => new Promise((resolve) => {
+      if (closed) return resolve(sessionUnavailable);
+      pending = { resolve, outputLimit, timer: setTimeout(close, timeoutMs) };
+      child.stdin.write(JSON.stringify(message) + '\n');
+    }));
+    chain = job.then(() => {}, () => {});
+    return job;
+  }
   return {
     close,
     get closed() { return closed; },
-    run(source) {
-      if (closed) return Promise.resolve(sessionUnavailable);
-      if (pending) throw new Error('浏览器会话正在执行另一段脚本。');
-      return new Promise((resolve) => {
-        pending = { resolve, timer: setTimeout(close, first ? 23000 : 11000) };
-        first = false;
-        child.stdin.write(JSON.stringify({ source }) + '\n');
-      });
-    }
+    ready() { return request({ op: 'ready' }, 20000); },
+    runCommand(command, timeoutMs = 20000) { return request({ command, timeoutMs }, timeoutMs + 10000); },
+    snapshot() { return request({ op: 'snapshot' }, 20000); },
+    databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
+    artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },
+    readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },
+    writeFiles(files) { return request({ op: 'write_files', files }, 20000); },
+    check(payload) { return request({ op: 'check', ...payload }, 50000); }
   };
 }
 
@@ -73,6 +81,37 @@ export function makeBrowserSession(launcher) {
   return (files, context, signal) => openBrowserSession(
     spawn('/usr/bin/sudo', ['-n', launcher], { env: {}, stdio: ['pipe', 'pipe', 'ignore'] }),
     { files, ...context }, signal);
+}
+
+export function makeWebWorkspace(launcher) {
+  if (!launcher) return undefined;
+  const launch = (operation, taskId, stdio) =>
+    spawn('/usr/bin/sudo', ['-n', launcher, operation, taskId], { env: {}, stdio });
+  const control = (operation, taskId) => new Promise((resolve, reject) => {
+    const child = launch(operation, taskId, 'ignore');
+    const timeout = setTimeout(() => child.kill(), 10000);
+    child.once('error', error => { clearTimeout(timeout); reject(error); });
+    child.once('close', code => {
+      clearTimeout(timeout);
+      if (code === 0) resolve();
+      else reject(new Error('无法管理建站任务容器。'));
+    });
+  });
+  const openWorkspace = async (taskId, files, database, signal, { reopen } = {}) => {
+    await control('stop', taskId);
+    signal.throwIfAborted();
+    const child = launch('run', taskId, ['pipe', 'pipe', 'ignore']);
+    const session = openBrowserSession(child, { files, database, reopen, mode: 'web-agent' }, signal);
+    return Object.assign(session, {
+      async stop() {
+        session.close();
+        await control('stop', taskId);
+      },
+      remove() { return control('remove', taskId); }
+    });
+  };
+  openWorkspace.remove = taskId => control('remove', taskId);
+  return openWorkspace;
 }
 
 export function makeBrowserTester(launcher) {

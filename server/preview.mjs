@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { PublicError } from './models.mjs';
 
@@ -158,6 +160,25 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
   timer.unref();
 
   return {
+    snapshotDatabase(revisionId) {
+      if (!/^[a-f0-9]{32}$/.test(revisionId)) throw new PublicError(409, '项目预览版本无效。');
+      const source = join(disk(revisionId), 'data.sqlite');
+      if (!existsSync(source)) throw new PublicError(500, '找不到该版本的预览数据库，请从备份恢复。');
+      const temporary = mkdtempSync(join(tmpdir(), 'builder-preview-db-'));
+      let database;
+      try {
+        database = new DatabaseSync(source, { readOnly: true, timeout: 1000 });
+        const copy = join(temporary, 'data.sqlite');
+        // SQLite captures one committed state even while the live guest handles requests.
+        database.prepare('VACUUM main INTO ?').run(copy);
+        return readFileSync(copy, 'base64');
+      } catch {
+        throw new PublicError(503, '无法复制当前版本的预览数据库，请重试。');
+      } finally {
+        database?.close();
+        rmSync(temporary, { recursive: true, force: true });
+      }
+    },
     status(projectId) {
       const run = running.get(projectId);
       if (reserved.has(projectId) && !run) return 'starting';

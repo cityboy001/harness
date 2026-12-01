@@ -166,7 +166,7 @@ const wordSystemPrompt = `你是专业 Word 文档设计与撰稿 Agent。你的
    - 正文区域可用宽度随 \`pageMargin\` 变化（\`narrow\` 约 698px，\`normal\` 约 650px，\`wide\` 约 606px）。所有表格、SVG 图宽不得超过正文可用宽度。
    - 严禁使用外链 \`<img>\`、\`<script>\`、\`<style>\`、emoji、\`position: fixed\` 或复杂浮动布局。`;
 
-export async function runWordTurn({
+export async function runWordTurn({ autoRoute = false,
   prompt,
   previousDoc,
   artifactSelection,
@@ -183,9 +183,9 @@ export async function runWordTurn({
   onActivity,
   onReasoning, onToolEvent
 }) {
-  const activity = (detail, decision) => {
+  const activity = (detail, decision, execution) => {
     onProgress?.(detail);
-    return onActivity?.(detail, decision);
+    return onActivity?.(detail, decision, execution);
   };
 
   const editableTheme = (theme) => {
@@ -405,6 +405,7 @@ export async function runWordTurn({
   const finishInstructions = '请结束工具调用并直接输出最终 JSON。若已通过全量 inspect_document 检查并获得 docId，请返回 {"summary":"简短中文总结","docId":"对应的docId"}；若只是回答问题，直接返回 {"answer":"中文回复"}。';
 
   return runReAct({
+    autoRoute, routingPrompt: prompt, activity,
     messages,
     definitions,
     handlers,

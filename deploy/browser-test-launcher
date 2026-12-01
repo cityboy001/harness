@@ -2,11 +2,42 @@
 set -eu
 
 [ "${SUDO_USER:-}" = ai-site-builder ]
-[ "$#" -eq 0 ]
 
-exec /usr/bin/timeout --kill-after=3 184 /usr/bin/docker --host unix:///var/run/docker.sock run \
+docker=/usr/bin/docker
+socket=unix:///var/run/docker.sock
+image=ai-site-builder-browser:1
+if [ "$#" -ne 0 ]; then
+  [ "$#" -eq 2 ]
+  task=$2
+  [ "${#task}" -eq 32 ]
+  case "$task" in *[!a-f0-9]*) exit 2 ;; esac
+  volume="ai-site-builder-web-$task"
+  case "$1" in
+    stop)
+      existing=$("$docker" --host "$socket" container ls -aq --filter "name=^/$volume$")
+      if [ -n "$existing" ]; then
+        "$docker" --host "$socket" rm -f "$existing" >/dev/null ||
+          [ -z "$("$docker" --host "$socket" container ls -aq --filter "name=^/$volume$")" ]
+      fi
+      exit
+      ;;
+    remove)
+      existing=$("$docker" --host "$socket" volume ls -q --filter "name=^$volume$")
+      if [ -n "$existing" ]; then
+        "$docker" --host "$socket" volume rm "$volume" >/dev/null
+      fi
+      exit
+      ;;
+    run)
+      set -- --name "$volume" --mount "type=volume,source=$volume,target=/task"
+      ;;
+    *) exit 2 ;;
+  esac
+fi
+
+exec /usr/bin/timeout --kill-after=3 1800 "$docker" --host "$socket" run \
   --rm -i --init --pull=never --label com.ai-site-builder.preview=1 \
   --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --user pwuser --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 \
   --memory=512m --memory-swap=512m --cpus=1 --pids-limit=128 --log-driver=none \
-  ai-site-builder-browser:1
+  "$@" "$image"

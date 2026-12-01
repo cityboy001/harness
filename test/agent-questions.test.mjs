@@ -23,7 +23,7 @@ const ask = (mode) => ({ message: { tool_calls: [{
 
 async function fixture(t, completion, { serve = false } = {}) {
   const data = await mkdtemp(join(tmpdir(), 'agent-questions-'));
-  const config = { data, origin: 'http://localhost:3000', deepseekKey: 'fixture', searchWeb: false, completion,
+  const config = { data, origin: 'http://localhost:3000', deepseekKey: 'fixture', searchWeb: false, completion, autoRoute: false,
     assets: fileURLToPath(new URL('../dist/', import.meta.url)) };
   const app = await createApp(config);
   if (serve) config.origin = await app.listen({ port: 0, host: '127.0.0.1' });

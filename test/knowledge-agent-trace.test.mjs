@@ -42,7 +42,7 @@ test('editor Agent can chat, browse files, search RAG/web and persist complete r
       return { message: { role: 'assistant', content: '已结合参考资料和网页修改文档。[1]\n网页来源：https://example.org/data' } };
     }
   };
-  let app = await createApp(config);
+  let app = await createApp({ ...config, autoRoute: false });
   t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true }); });
   let cookie;
   const request = (method, path, payload) => app.inject({ method, url: '/api' + path, payload, headers: { origin, ...(cookie ? { cookie } : {}) } });
@@ -93,7 +93,7 @@ test('editor Agent can chat, browse files, search RAG/web and persist complete r
   assert.ok(trace.tools.every(call => call.elapsedMs >= 0 && call.startedAt > 0 && typeof call.arguments === 'string'));
   assert.match(trace.tools.at(-1).arguments, /结合其他文件/);
   assert.match(trace.tools.at(-1).result, /ok/);
-  await app.close(); app = await createApp(config);
+  await app.close(); app = await createApp({ ...config, autoRoute: false });
   assert.deepEqual((await request('GET', tracePath)).json().tools, trace.tools);
   assert.equal((await request('GET', base + '/messages/' + greeting.id + '/trace')).json().reasoning, reasoning);
   const another = await request('POST', '/register', { name: 'another_trace_user', password: 'fixture-password' });
@@ -107,7 +107,7 @@ test('stopped editor runs keep tool failure, partial reasoning and timing record
   const origin = 'http://localhost:3000';
   let reached;
   const started = new Promise(resolve => { reached = resolve; });
-  const app = await createApp({ data, origin, deepseekKey: 'fixture',
+  const app = await createApp({ autoRoute: false, data, origin, deepseekKey: 'fixture',
     async searchWeb(_query, signal) { reached(); await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })); },
     async completion(_model, _messages, _tokens, options) { options.onReasoning('停止前模型返回的内容'); return tool('search_web', { query: '等待中的搜索' }); }
   });

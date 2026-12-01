@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import Fastify, { LogController } from 'fastify';
 import { chatCompletion, isDeepSeek, parseEndpoint, PublicError, retryModelCompletion, supportsImageInput, UnsupportedImageInputError } from './models.mjs';
 import { buildWebsite, GenerationTimeoutError } from './generation.mjs';
-import { makeCodeRunner } from './code-runner.mjs';
+import { runWebAgent } from './web-agent.mjs';
+import { imageSize } from 'image-size';
 import { loadProjectMemory } from './project-memory.mjs';
-import { makeBrowserSession, makeBrowserTester } from './browser-tester.mjs';
+import { makeBrowserSession, makeBrowserTester, makeWebWorkspace } from './browser-tester.mjs';
 import { previewInput } from './preview-requests.mjs';
 import { checkPassword, cookieValue, hashPassword, openStore, sessionLifetime, token } from './storage.mjs';
 import { makePreviews } from './preview.mjs';
@@ -118,7 +119,13 @@ export async function createApp(config) {
   });
   const testBrowser = config.testBrowser ?? makeBrowserTester(config.browserLauncher);
   const openPlaywright = config.openPlaywright ?? makeBrowserSession(config.browserLauncher);
+  const openWebWorkspace = config.openWebWorkspace ?? makeWebWorkspace(config.browserLauncher);
   const prefix = config.basePath ?? '';
+  async function removeWebTasks(rows) {
+    if (!openWebWorkspace?.remove) return;
+    await Promise.all(rows.map(({ message_id }) => openWebWorkspace.remove(message_id).catch(error =>
+      app.log.warn({ task: message_id, name: error.name }, 'Could not remove Web Agent volume'))));
+  }
   const platform = { id: 'platform', name: 'DeepSeek', model: config.deepseekModel || 'deepseek-flash', source: 'platform', available: Boolean(config.deepseekKey) };
   const demo = { id: 'demo', name: '待办演示', model: '内置示例', source: 'demo', available: true };
   const attempts = new Map();
@@ -404,7 +411,8 @@ export async function createApp(config) {
       (SELECT json_extract(context, '$.selection') FROM agent_run_context WHERE message_id = messages.id) AS document_selection,
       message_reasoning.message_id IS NOT NULL AS has_reasoning,
       EXISTS (SELECT 1 FROM generation_runs r
-        WHERE r.message_id = messages.id AND r.base_revision IS ? AND r.draft_files IS NOT NULL) AS has_checkpoint FROM messages
+        WHERE r.message_id = messages.id AND r.base_revision IS ? AND
+          (r.draft_files IS NOT NULL OR json_extract(r.checkpoint, '$.taskId') = messages.id)) AS has_checkpoint FROM messages
       LEFT JOIN message_reasoning ON message_reasoning.message_id = messages.id
       WHERE project_id = ? AND chat_id IS ?${filter} ORDER BY created, messages.rowid`, item.active_revision, item.id, chat, ...(messageIds ?? []));
     const attachedRows = !records.length ? [] : store.all(
@@ -471,6 +479,7 @@ export async function createApp(config) {
     const item = ownedProject(request);
     const chat = request.params.chatId === 'default' ? null : projectChat(item.id, request.params.chatId);
     let ids;
+    let webTasks;
     store.transaction(() => {
       const rows = store.all('SELECT id, state FROM messages WHERE project_id = ? AND chat_id IS ?', item.id, chat);
       if (rows.some(row => row.state === 'running' || tasks.has(row.id))) {
@@ -480,6 +489,8 @@ export async function createApp(config) {
         throw new PublicError(409, '该对话的附件正在上传或解析，请完成后再删除。');
       }
       ids = new Set(rows.map(row => 'draft:' + row.id));
+      webTasks = store.all(`SELECT r.message_id FROM generation_runs r JOIN messages m ON m.id = r.message_id
+        WHERE m.project_id = ? AND m.chat_id IS ? AND json_extract(r.checkpoint, '$.taskId') = m.id`, item.id, chat);
       if (chat) store.run('DELETE FROM project_chats WHERE id = ? AND project_id = ?', chat, item.id);
       else {
         store.run('DELETE FROM chat_attachments WHERE project_id = ? AND chat_id IS NULL', item.id);
@@ -493,6 +504,7 @@ export async function createApp(config) {
       if (draftPreviews.get(item.id) === draft) draftPreviews.delete(item.id);
       await preview.delete(draft.key, () => [{ id: draft.id }]).catch(error => app.log.warn({ name: error.name }, 'Could not close deleted chat preview'));
     }
+    await removeWebTasks(webTasks);
     workspaceEvents.invalidate(item.id, chat ?? '');
     return { ok: true, chatId: chat };
   });
@@ -503,6 +515,17 @@ export async function createApp(config) {
       WHERE messages.id = ? AND messages.project_id = ?`, request.params.messageId, item.id);
     if (!row) throw new PublicError(404, '找不到该条对话。');
     return row;
+  });
+  route('GET', '/projects/:id/messages/:messageId/artifacts/:artifactId', async (request, reply) => {
+    const item = ownedProject(request);
+    const artifact = store.get(`SELECT a.path, a.mime, a.data FROM web_agent_artifacts a
+      JOIN messages m ON m.id = a.message_id WHERE m.project_id = ? AND m.id = ? AND a.id = ?`,
+      item.id, request.params.messageId, request.params.artifactId);
+    if (!artifact) throw new PublicError(404, '找不到该任务产物。');
+    const filename = artifact.path.split('/').at(-1);
+    return reply.header('Content-Disposition', 'attachment; filename="' + filename + '"')
+      .header('X-Content-Type-Options', 'nosniff').header('Cache-Control', 'private, no-store')
+      .type(artifact.mime).send(Buffer.from(artifact.data, 'base64'));
   });
   route('GET', '/agent-errors', async (request) => {
     const owner = user(request);
@@ -542,7 +565,7 @@ export async function createApp(config) {
   });
   function readTrace(projectId, messageId) {
     const entry = store.get(`SELECT m.id, m.prompt, m.model_id, m.model_name, m.state, m.response, m.created,
-      m.agent_elapsed_ms, m.agent_events, r.body AS reasoning, c.context FROM messages m
+      m.agent_started_at, m.agent_elapsed_ms, m.agent_events, r.body AS reasoning, c.context FROM messages m
       LEFT JOIN message_reasoning r ON r.message_id = m.id
       LEFT JOIN agent_run_context c ON c.message_id = m.id WHERE m.id = ? AND m.project_id = ?`, messageId, projectId);
     if (!entry) throw new PublicError(404, '找不到该条对话。');
@@ -597,6 +620,7 @@ export async function createApp(config) {
       await preview.delete(draft.key, () => [{ id: draft.id }]);
     }
     let shared;
+    let webTasks;
     await preview.delete(item.id, () => {
       ownedProject(request);
       const revisions = store.all(`SELECT id FROM revisions WHERE project_id = ?
@@ -604,10 +628,13 @@ export async function createApp(config) {
         JOIN messages ON messages.id = generation_runs.message_id
         WHERE messages.project_id = ? AND draft_id IS NOT NULL`, item.id, item.id);
       shared = store.get('SELECT id FROM shares WHERE project_id = ?', item.id);
+      webTasks = store.all(`SELECT r.message_id FROM generation_runs r JOIN messages m ON m.id = r.message_id
+        WHERE m.project_id = ? AND json_extract(r.checkpoint, '$.taskId') = m.id`, item.id);
       store.run('DELETE FROM projects WHERE id = ?', item.id);
       workspaceEvents.notify(item.id);
       return revisions;
     });
+    await removeWebTasks(webTasks);
     if (shared) await retireShare(shared);
     if (item.kind === 'knowledge') {
       await Promise.all([
@@ -786,16 +813,26 @@ export async function createApp(config) {
       throw new PublicError(400, '文档对话需要指定当前文档。');
     }
     const resumeId = request.body?.resumeMessageId == null ? null : field(request.body.resumeMessageId, '生成记录', 64);
-    const resume = resumeId && store.get(`SELECT m.*, r.base_revision, r.draft_files FROM messages m JOIN generation_runs r ON r.message_id = m.id
-      WHERE m.id = ? AND m.project_id = ? AND m.chat_id IS ? AND m.state IN ('failed', 'stopped')
-      AND r.draft_files IS NOT NULL`, resumeId, item.id, chat);
+    const resume = resumeId && store.get(`SELECT m.*, r.base_revision, r.draft_files, r.checkpoint FROM messages m JOIN generation_runs r ON r.message_id = m.id
+      WHERE m.id = ? AND m.project_id = ? AND m.chat_id IS ?`, resumeId, item.id, chat);
+    if (resume?.state === 'running') return reply.code(202).send({ id: resumeId });
+    const checkpoint = resume?.checkpoint ? JSON.parse(resume.checkpoint) : undefined;
+    const continuingWebAgent = Boolean(resumeId && checkpoint?.taskId === resumeId);
+    if (resume && (!['failed', 'stopped'].includes(resume.state) || (!continuingWebAgent && resume.draft_files == null))) {
+      throw new PublicError(409, '当前生成记录无法继续。');
+    }
+    const supplement = continuingWebAgent && request.body?.prompt != null && request.body.prompt !== resume.prompt
+      ? field(request.body.prompt, '补充需求', 6000) : undefined;
     if (resumeId && (!resume || resume.base_revision !== item.active_revision)) {
       throw new PublicError(409, '当前版本没有可继续的候选。');
     }
     const prompt = resume ? resume.prompt : field(request.body?.prompt, '需求', 6000);
     const suppliedSelection = request.body?.artifactSelection;
     let artifactTarget;
-    if (item.kind === 'website' && suppliedSelection?.kind === 'website') {
+    if (resume) {
+      const saved = store.get("SELECT json_extract(context, '$.artifactSelection') AS selection FROM agent_run_context WHERE message_id = ?", resumeId);
+      if (saved?.selection) artifactTarget = { reference: JSON.parse(saved.selection) };
+    } else if (item.kind === 'website' && suppliedSelection?.kind === 'website') {
       const artifactId = field(suppliedSelection.artifactId, '引用版本', 64);
       const page = field(suppliedSelection.page, '引用页面', 180);
       const text = field(suppliedSelection.text, '网页选区', 12000);
@@ -858,7 +895,7 @@ export async function createApp(config) {
       if (tasks.size >= (config.generationConcurrency ?? 4)) throw new PublicError(503, '生成任务较多，请稍后重试。');
       if (resume) {
         store.run("UPDATE messages SET state = 'running', response = NULL, agent_events = NULL, agent_progress = ?, agent_started_at = ?, agent_elapsed_ms = NULL WHERE id = ?",
-          '正在继续修改候选…', startedAt, messageId);
+          continuingWebAgent ? '正在恢复建站任务…' : '正在继续修改候选…', startedAt, messageId);
         store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), item.id);
         return;
       }
@@ -881,7 +918,10 @@ export async function createApp(config) {
           messageId, item.id, chat
         );
       }
-      if (modelId !== 'demo' && item.kind === 'website') store.run('INSERT INTO generation_runs (message_id, base_revision) VALUES (?, ?)', messageId, item.active_revision);
+      if (modelId !== 'demo' && item.kind === 'website') {
+        store.run('INSERT INTO generation_runs (message_id, base_revision, checkpoint) VALUES (?, ?, ?)', messageId, item.active_revision,
+          JSON.stringify({ taskId: messageId }));
+      }
       if (chat) store.run('UPDATE project_chats SET title = ? WHERE id = ? AND title IS NULL',
         [...prompt.replace(/\s+/gu, ' ')].slice(0, 32).join(''), chat);
       store.run('UPDATE projects SET updated = ? WHERE id = ?', startedAt, item.id);
@@ -906,7 +946,12 @@ export async function createApp(config) {
     const task = (async () => {
       const events = [];
       function recordEvent(event) {
-        if (signal.aborted || events.length >= 100) return;
+        if (signal.aborted) return;
+        if (event.execution) {
+          for (const previous of events) delete previous.execution;
+          if (events.length >= 100) events.pop();
+        }
+        if (events.length >= 100) return;
         const index = events.push({ ...event, elapsedMs: elapsed() }) - 1;
         store.run('UPDATE messages SET agent_events = ? WHERE id = ?', JSON.stringify(events), messageId);
         notify();
@@ -917,7 +962,9 @@ export async function createApp(config) {
           notify();
         };
       }
-      const onActivity = (detail, decision) => recordEvent({ kind: 'activity', detail, decision: decision?.slice(0, 600) });
+      const onActivity = (detail, decision, execution, toolCallId) => recordEvent({
+        kind: 'activity', detail, decision: decision?.slice(0, 600), ...(execution && { execution }), ...(toolCallId && { toolCallId })
+      });
       const trace = createAgentTrace({ store, messageId, notify, onActivity, onProgress: setProgress, context: {
         projectId: item.id, projectKind: item.kind, chatId: chat, modelId, prompt,
         documentId: knowledgeDocumentId, folderId: knowledgeFolderId, selection: knowledgeSelection, artifactSelection,
@@ -982,7 +1029,8 @@ export async function createApp(config) {
           }
         };
         if (!quickReply && modelId !== 'demo') {
-          webPages = await readUserWebLinks(prompt, {
+          const linksInput = [prompt, checkpoint?.supplement, supplement].filter(Boolean).join('\n');
+          webPages = await readUserWebLinks(linksInput, {
             read, askUser, signal, onToolEvent,
             onActivity(detail, host) {
               setProgress(detail + '…');
@@ -995,6 +1043,7 @@ export async function createApp(config) {
           const recent = store.all(`SELECT substr(prompt, 1, 700) AS request, substr(response, 1, 900) AS answer FROM messages
             WHERE project_id = ? AND chat_id IS ? AND state = 'complete' ORDER BY created DESC, rowid DESC LIMIT 3`, item.id, chat).reverse();
           const answer = await runKnowledgeAgent({
+            autoRoute: config.autoRoute ?? true,
             store,
             vectorStore: knowledgeVectorStore,
             embedder: knowledgeEmbedder,
@@ -1032,6 +1081,7 @@ export async function createApp(config) {
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在理解请求…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runResearchTurn({
+            autoRoute: config.autoRoute ?? true,
             prompt, previous: artifactTarget?.content ?? previous?.html.slice(0, 24000), artifactSelection, recent, attachments, search, read, webPages, askUser,
             fetchCodePage: config.fetchResearchCodePage, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
@@ -1055,6 +1105,7 @@ export async function createApp(config) {
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在规划 PPT 结构与视觉主题…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runPptTurn({
+            autoRoute: config.autoRoute ?? true,
             prompt, previousDeck, artifactSelection, recent, attachments, search, read, webPages, askUser, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options)
@@ -1078,6 +1129,7 @@ export async function createApp(config) {
             ORDER BY created DESC, rowid DESC LIMIT 6`, item.id, chat).reverse();
           setProgress('正在规划 Word 文档结构与样式…');
           const result = quickReply ? { type: 'answer', text: quickReply } : await runWordTurn({
+            autoRoute: config.autoRoute ?? true,
             prompt, previousDoc, artifactSelection, recent, attachments, search, read, webPages, askUser, signal, onProgress: setProgress, onActivity, onReasoning, onToolEvent,
             maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
             completion: (messages, maxTokens, options) => retryModelCompletion(turnCompletion, model, messages, maxTokens, options)
@@ -1094,6 +1146,17 @@ export async function createApp(config) {
         }
         const prior = item.active_revision ? revision(item) : undefined;
         const baseline = prior ? JSON.parse(prior.files) : undefined;
+        let previewDatabase;
+        function sandboxContext(context) {
+          if (!prior) return context;
+          if (previewDatabase === undefined) {
+            if (project(item.id, item.user_id).active_revision !== prior.id) {
+              throw new PublicError(409, '项目版本已变化，请重新提交修改。');
+            }
+            previewDatabase = preview.snapshotDatabase(prior.id);
+          }
+          return { ...context, database: previewDatabase };
+        }
         const previousAttempt = resume ? { state: resume.state, response: resume.response } : modelId === 'demo' ? undefined : store.get(`
           SELECT state, substr(response, 1, 1200) AS response FROM messages
           WHERE project_id = ? AND chat_id IS ? AND prompt = ? AND state IN ('failed', 'stopped')
@@ -1103,6 +1166,132 @@ export async function createApp(config) {
           app.log.warn({ project: item.id, name: error.name, code: error.code }, 'Could not update project memory');
         }, signal, chat);
         signal.throwIfAborted();
+        if (modelId !== 'demo' && (!resume || continuingWebAgent)) {
+          let testDatabase;
+          function startingDatabase() {
+            if (!prior) return undefined;
+            if (testDatabase === undefined) {
+              if (project(item.id, item.user_id).active_revision !== prior.id) {
+                throw new PublicError(409, '项目版本已变化，请重新提交修改。');
+              }
+              testDatabase = preview.snapshotDatabase(prior.id);
+            }
+            return testDatabase;
+          }
+          const artifactUrl = artifactId => prefix + '/api/projects/' + item.id + '/messages/' + messageId + '/artifacts/' + artifactId;
+          const output = await runWebAgent({
+            taskId: messageId, baseRevision: item.active_revision, prompt, supplement, files: baseline, checkpoint, signal,
+            timeoutMs: config.generationTimeoutMs,
+            maxTokens: isDeepSeek(model) ? (config.deepseekMaxTokens ?? 64000) : (config.maxTokens ?? 10000),
+            complete(messages, maxTokens, options) {
+              setProgress('正在等待建站模型…');
+              return retryModelCompletion(turnCompletion, model, messages, maxTokens, options, (attempt, reason) =>
+                onActivity('正在第 ' + attempt + ' 次重试模型请求…', reason));
+            },
+            openWorkspace: openWebWorkspace && ((toolSignal, options) =>
+              openWebWorkspace(messageId, baseline, options.reopen ? undefined : startingDatabase(), toolSignal, options)),
+            verifyBrowser: testBrowser && ((files, actions, toolSignal, context) => {
+              const stage = '正在验收网站快照…';
+              setProgress(stage);
+              recordEvent({ kind: 'progress', detail: stage });
+              return testBrowser(files, actions, toolSignal, { ...context, database: context.database === undefined ? startingDatabase() : context.database });
+            }),
+            async publish(files, summary, toolSignal) {
+              await discardDraft();
+              toolSignal.throwIfAborted();
+              const active = project(item.id, item.user_id);
+              if (active.active_revision !== item.active_revision) throw new PublicError(409, '项目版本已变化，请重新提交修改。');
+              const next = id();
+              setProgress('正在启用验收后的版本…');
+              await preview.activate(active, next, files, () => store.transaction(() => {
+                toolSignal.throwIfAborted();
+                if (project(item.id, item.user_id).active_revision !== item.active_revision) {
+                  throw new PublicError(409, '项目版本已变化，请重新提交修改。');
+                }
+                store.run('INSERT INTO revisions VALUES (?, ?, ?, ?)', next, item.id, (prior?.version ?? 0) + 1, JSON.stringify(files));
+                store.run('UPDATE projects SET active_revision = ?, updated = ? WHERE id = ?', next, Date.now(), item.id);
+                store.run("UPDATE messages SET state = 'complete', result_type = 'revision', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+                  withWebReadErrors(summary), elapsed(), messageId);
+                store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
+              }), toolSignal, !previewClosed);
+              return next;
+            },
+            saveCheckpoint(value) {
+              store.run('UPDATE generation_runs SET checkpoint = ? WHERE message_id = ?', JSON.stringify(value), messageId);
+            },
+            onPlan(mode, plan) {
+              onActivity(plan.length ? '建站任务计划' : '直接执行', undefined, {
+                mode, steps: plan.map(step => step.task), completed: plan.filter(step => step.status === 'completed').length,
+                stepDetails: plan.map(({ id, condition, status, result }) => ({ id, condition, status, result }))
+              });
+            },
+            async controlPreview(action, snapshot, toolSignal) {
+              toolSignal.throwIfAborted();
+              const current = project(item.id, item.user_id);
+              if (action === 'close') await closeProjectPreview(current);
+              else if (!snapshot.changed) {
+                if (!current.active_revision) throw new PublicError(409, '没有可查看的候选预览。');
+                await openProjectPreview(current, false, toolSignal);
+              } else {
+                if (!snapshot.files['index.html'] || !snapshot.files['server.js']) throw new PublicError(422, '工作区尚未包含可预览的首页和后端。');
+                const saved = { id: id(), message_id: messageId, files: JSON.stringify(snapshot.files) };
+                store.run('UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ?', saved.id, saved.files, messageId);
+                if (current.active_revision) await preview.stop(current.id);
+                draft = await startDraft(current, saved, toolSignal, { replaceOther: true });
+              }
+              previewClosed = action === 'close';
+              notify();
+              onActivity(action === 'open' ? '已打开预览' : '已关闭预览');
+              return { status: 'passed', preview: action === 'open' ? 'running' : 'stopped',
+                version: snapshot?.changed ? 'draft' : current.active_revision ? 'published' : null };
+            },
+            saveArtifacts(artifacts) {
+              return store.transaction(() => {
+                const { total } = store.get('SELECT coalesce(sum(size),0) AS total FROM web_agent_artifacts WHERE message_id = ?', messageId);
+                let used = total;
+                return artifacts.map(({ path, data }) => {
+                  if (typeof path !== 'string' || !/^shots\/(?:[\w-]{1,64}\/)*[\w-]{1,64}\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(path) ||
+                      typeof data !== 'string' || data.length > 1400000) throw new PublicError(422, '产物格式不符合导出要求。');
+                  const bytes = Buffer.from(data, 'base64');
+                  if ((used += bytes.length) > 8 * 1024 * 1024) throw new PublicError(422, '任务产物达到 8 MB 上限。');
+                  const extension = path.split('.').at(-1).toLowerCase();
+                  const image = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp' }[extension];
+                  const mime = image ? 'image/' + (image === 'jpg' ? 'jpeg' : image)
+                    : { txt: 'text/plain', json: 'application/json', csv: 'text/csv', pdf: 'application/pdf' }[extension];
+                  if (image) {
+                    let info;
+                    try { info = imageSize(bytes); } catch { throw new PublicError(422, '图片内容无法读取。'); }
+                    if (info.type !== image || !info.width || !info.height || info.width * info.height > 10000000) {
+                      throw new PublicError(422, '图片内容、后缀或尺寸不符合导出要求。');
+                    }
+                  }
+                  const artifactId = id();
+                  store.run('INSERT INTO web_agent_artifacts VALUES (?, ?, ?, ?, ?, ?)', artifactId, messageId, path, mime, data, bytes.length);
+                  return { id: artifactId, path, mime, size: bytes.length, url: artifactUrl(artifactId), data };
+                });
+              });
+            },
+            readArtifacts(ids) {
+              return ids.map(artifactId => {
+                if (typeof artifactId !== 'string') throw new PublicError(422, '产物 ID 无效。');
+                const artifact = store.get('SELECT id, path, mime, size, data FROM web_agent_artifacts WHERE id = ? AND message_id = ?', artifactId, messageId);
+                if (!artifact) throw new PublicError(404, '找不到该任务产物。');
+                return { ...artifact, url: artifactUrl(artifactId) };
+              });
+            },
+            onToolEvent, onReasoning, askUser, search, readWebPage: read, webPages, attachments, memory,
+            vision: supportsImageInput(model.model, model.imageInput)
+          });
+          flushReasoning();
+          if (output.revision) return;
+          signal.throwIfAborted();
+          store.transaction(() => {
+            store.run("UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+              withWebReadErrors(output.summary), elapsed(), messageId);
+            store.run('DELETE FROM generation_runs WHERE message_id = ?', messageId);
+          });
+          return;
+        }
         const draftFiles = resume ? JSON.parse(resume.draft_files) : undefined;
         const context = previousAttempt?.response
           ? '\n\n上次执行结果（供参考）：' + previousAttempt.response.slice(0, 1200)
@@ -1120,9 +1309,18 @@ export async function createApp(config) {
           });
         };
         const output = await buildWebsite(model, request, draftFiles ?? baseline, provider, {
-            memory, attachments, signal, timeoutMs: config.generationTimeoutMs, react: true, runCode: makeCodeRunner(config.codeLauncher),
+            autoRoute: config.autoRoute ?? true, memory, attachments, signal, timeoutMs: config.generationTimeoutMs, react: true,
             search, readWebPage: read, webPages, askUser,
-            testBrowser, openPlaywright, requireBrowser: Boolean(testBrowser) && modelId !== 'demo',
+            testBrowser: testBrowser && ((files, actions, toolSignal, context) =>
+              testBrowser(files, actions, toolSignal, sandboxContext(context))),
+            openPlaywright: openPlaywright && ((files, context, toolSignal) =>
+              openPlaywright(files, sandboxContext(context), toolSignal)),
+            requireBrowser: Boolean(testBrowser) && modelId !== 'demo',
+            checkpoint: resume?.checkpoint ? JSON.parse(resume.checkpoint) : undefined,
+            onCheckpoint(value) {
+              signal.throwIfAborted();
+              store.run('UPDATE generation_runs SET checkpoint = ? WHERE message_id = ?', JSON.stringify(value), messageId);
+            },
             resumeDraft: Boolean(draftFiles), comparisonFiles: baseline ?? null,
             async readPreviewData(args, toolSignal) {
               await draftStart;
@@ -1163,8 +1361,8 @@ export async function createApp(config) {
               setProgress(stage);
               if (stage) return recordEvent({ kind: 'progress', detail: stage });
             },
-            onActivity({ detail, decision }) {
-              return onActivity(detail, decision);
+            onActivity({ detail, decision, execution }) {
+              return onActivity(detail, decision, execution);
             },
             onReasoning, onToolEvent
           });
@@ -1204,7 +1402,7 @@ export async function createApp(config) {
           store.run("UPDATE messages SET state = ?, agent_progress = NULL, response = ?, agent_elapsed_ms = ? WHERE id = ?",
             closing ? 'failed' : 'stopped', closing
               ? (knowledge ? '平台重启中断了回答，请重试。' : research ? '平台重启中断了调研，请重试。'
-                : item.kind === 'website' ? '平台重启中断了生成。可继续修改已保存的候选。' : '平台重启中断了生成，请重试。')
+                : item.kind === 'website' ? '平台重启中断了生成。可继续原任务。' : '平台重启中断了生成，请重试。')
               : '已停止生成。', elapsed(), messageId);
           return;
         }
@@ -1216,7 +1414,7 @@ export async function createApp(config) {
           const candidate = item.kind === 'website' && Boolean(store.get(
             'SELECT draft_id FROM generation_runs WHERE message_id = ? AND draft_files IS NOT NULL', messageId)?.draft_id);
           if (stage) response += '\n中断时，' + stage;
-          if (item.kind === 'website') response += candidate ? '\n已保存未发布的候选，可预览或继续修改。' : '\n本轮尚未保存候选文件。';
+          if (item.kind === 'website' && modelId !== 'demo') response += candidate ? '\n已保存未发布的候选预览。' : '\n可继续原建站任务。';
           const context = { project: item.id, messageId, stage, candidate, code: error.code, name: error.name };
           if (timedOut) app.log.warn(context, 'Generation timed out');
           else app.log.error(context, 'Generation failed');

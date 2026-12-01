@@ -40,15 +40,17 @@ test('Agent sends pasted images with the selected model, falls back to OCR for G
       assert.equal(url.href, storage + 'ocr.zip');
       return new Response(resultZip);
     },
-    async completion(model, messages) {
+    async completion(model, messages, _maxTokens, { tools } = {}) {
       seen.push({ model: model.model, users: messages.filter(message => message.role === 'user').map(message => message.content) });
       if (model.model === 'qwen3-vl-text-gateway' && messages.some(message => Array.isArray(message.content))) {
         throw new UnsupportedImageInputError();
       }
-      return '{"answer":"图片已读"}';
+      return tools?.some(tool => tool.function.name === 'deliver_changes')
+        ? { message: { content: '图片已读' } }
+        : '{"answer":"图片已读"}';
     }
   };
-  const app = await createApp(config);
+  const app = await createApp({ ...config, autoRoute: false });
   t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
   const executablePath = process.env.BUILDER_TEST_CHROMIUM;
   if (executablePath) config.origin = await app.listen({ port: 0, host: '127.0.0.1' });

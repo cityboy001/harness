@@ -307,33 +307,13 @@ export const playwrightTool = {
   function: {
     name: "run_playwright",
     description:
-      "在当前项目或候选的隔离 Chromium 会话中运行一段异步 Playwright JavaScript。可批量点击、填表、读取 DOM、测量和截图。相同候选的连续调用保留页面状态。用 return 返回 JSON 数据。",
+      "对当前项目或候选做正式验收。每个用例在干净的测试数据中重放，须包含至少一项 assert_*。诊断、点击、读 DOM 和截图使用 run_command，不要把脚本放进本工具。全部必需用例通过后服务端直接交付当前候选。",
     parameters: {
       type: "object",
       properties: {
-        source: {
-          type: "string",
-          description:
-            "异步 JavaScript 函数体。page 用于 setViewportSize；frame 提供项目 iframe 的 FrameLocator 定位方法、evaluate(fn, arg?) 和 reload()。frame.reload() 和 page.reload() 均安全刷新项目、保留测试数据库。例如 return await frame.evaluate(() => document.title)。可多次调用 await screenshot(selector?)，截图返回数据合计最多 8 MB。用 return 返回 JSON。",
-        },
         candidate: {
           type: "string",
           description: "可选。默认使用最新候选，否则使用当前项目版本。",
-        },
-        page: {
-          type: "string",
-          description:
-            "首次打开或重开会话时进入的项目 HTML 文件。省略时默认 index.html。",
-        },
-        viewport: {
-          ...browserTool.function.parameters.properties.viewport,
-          description:
-            "起始视口。改用不同起始视口会重开会话。如需保留状态，在脚本中调用 page.setViewportSize。",
-        },
-        reset: {
-          type: "boolean",
-          description:
-            "设为 true 时重开会话，清除交互产生的页面和临时测试数据。",
         },
         checks: {
           type: "array",
@@ -698,6 +678,7 @@ export function createBrowserTools(
     onCandidate,
     requireBrowser,
     comparisonFiles = prior,
+    savedCoverage, onCoverage,
     allowScreenshots = true,
     requireAcceptance = false,
   } = {},
@@ -706,7 +687,7 @@ export function createBrowserTools(
   const tests = [];
   const accepted = new Map();
   const passedChecks = new Map();
-  const requiredCoverage = new Map();
+  const requiredCoverage = new Map(savedCoverage);
   let attempts = 0;
   let nextId = 1;
   let latestFiles;
@@ -808,9 +789,10 @@ export function createBrowserTools(
       const pending = new Set(keys.filter((key) => !cached.has(key)));
       if (attempts + pending.size > browserTestLimit)
         return { status: "exhausted", error: "本轮剩余浏览器验收次数不足。" };
-      if (candidate !== undefined)
-        for (const [context, required] of coverage)
-          requiredCoverage.set(context, required);
+      if (candidate !== undefined) {
+        for (const [context, required] of coverage) requiredCoverage.set(context, required);
+        onCoverage?.([...requiredCoverage], checks);
+      }
       accepted.delete(candidate);
       const results = [];
       for (const [index, { actions, launch }] of suites.entries()) {

@@ -32,7 +32,7 @@ test('knowledge HTML previews safely, edits the selected block in its own chat, 
       return '已修改。';
     }
   };
-  const app = await createApp(config);
+  const app = await createApp({ ...config, autoRoute: false });
   const executablePath = process.env.BUILDER_TEST_CHROMIUM;
   if (executablePath) config.origin = await app.listen({ port: 0, host: '127.0.0.1' });
   t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });

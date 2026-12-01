@@ -16,8 +16,23 @@ function launchTestPlaywright(files, context, signal) {
   return openBrowserSession(child, { files, ...context }, signal);
 }
 
-test('the manual source examples execute in a real browser with navigation, input state, API and screenshot evidence', {
-  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 20000
+test('shell commands check candidate files without opening Chromium', async () => {
+  const session = launchTestPlaywright({
+    'server.js': 'function handle(){ return { status: 200, body: [] }; }\n',
+    'js/app.js': 'const ready = 1;\n',
+    'budgets.html': '<h1>预算</h1>\n'
+  }, {}, AbortSignal.timeout(15000));
+  try {
+    const result = await session.runCommand('node --check server.js && node --check js/app.js');
+    assert.equal(result.status, 'passed', result.error || result.output);
+    assert.notEqual(result.error, 'Chromium 未打开或已关闭。请先执行 browser-open。');
+  } finally {
+    session.close();
+  }
+});
+
+test('container commands open Chromium, read the project page through CDP, and the manual checks still pass', {
+  skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 40000
 }, async (t) => {
   const website = {
     'index.html': '<button id="open">新增定期账目</button><form id="recurringForm" hidden>表单</form>' +
@@ -29,23 +44,23 @@ test('the manual source examples execute in a real browser with navigation, inpu
       '<section id="panel" style="width:180px;height:75px">检查区域</section>',
     'server.js': 'function handle(){return {status:200,body:{items:[]}};}'
   };
-  const session = launchTestPlaywright(website, {}, AbortSignal.timeout(18000));
+  const session = launchTestPlaywright(website, {}, AbortSignal.timeout(35000));
   t.after(() => session.close());
-  const examples = [...playwrightInstructions.matchAll(/```json\n([\s\S]*?)\n```/g)]
-    .map(match => JSON.parse(match[1])).filter(example => example.source);
-  const results = [];
-  for (const example of examples) {
-    const result = await session.run(example.source);
-    assert.equal(result.status, 'passed', JSON.stringify(result));
-    results.push(result);
-  }
-  assert.equal(results[0].value.route.pathname, '/index.html');
-  assert.equal(results[1].value.visible, true);
-  assert.equal(results[2].value.rows, 1);
-  assert.equal(results[2].value.viewport.width, 375);
-  assert.deepEqual(results[3].value, { items: [] });
-  assert.equal(results[4].value.box.width, 180);
-  assert.equal(results[4].screenshots.length, 1);
+  const opened = await session.runCommand('browser-open');
+  assert.equal(opened.status, 'passed', JSON.stringify(opened));
+  assert.match(opened.cdp, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const clicked = await session.runCommand('node --input-type=module -e "const { project, shot } = await import(process.env.PREVIEW); await project.locator(\'#open\').click(); await shot(\'#recurringForm\'); console.log(JSON.stringify({ visible: await project.locator(\'#recurringForm\').isVisible(), title: await project.evaluate(() => document.title) }));"');
+  assert.equal(clicked.status, 'passed', clicked.output || clicked.error);
+  assert.equal(JSON.parse(clicked.output).visible, true);
+  assert.equal(clicked.screenshots.length, 1);
+  const again = await session.runCommand('browser-open');
+  assert.equal(again.alreadyOpen, true);
+  await session.runCommand('node --input-type=module -e "const { project } = await import(process.env.PREVIEW); await project.page().reload().catch(() => {});"');
+  const restored = await session.runCommand('browser-open');
+  assert.equal(restored.alreadyOpen, undefined);
+  const text = await session.runCommand('node --input-type=module -e "const { project } = await import(process.env.PREVIEW); console.log(await project.locator(\'#open\').innerText());"');
+  assert.equal(text.status, 'passed', text.output || text.error);
+  assert.match(text.output, /新增定期账目/);
   const checks = [...playwrightInstructions.matchAll(/```json\n([\s\S]*?)\n```/g)]
     .map(match => JSON.parse(match[1])).flatMap(example => example.checks ?? []);
   for (const { page, viewport, actions } of checks) {
@@ -69,9 +84,34 @@ test('common-error guide examples handle duplicate links, named custom options a
   };
   const session = launchTestPlaywright(website, { page: 'accounts.html' }, AbortSignal.timeout(13000));
   t.after(() => session.close());
-  const sources = [...playwrightInstructions.matchAll(/```javascript\n([\s\S]*?)\n```/g)].map(match => match[1]);
+  const sources = [
+    `await frame.locator('#aName').waitFor({state:'visible'});
+     return await frame.locator('#aName').evaluate(el => ({ width: el.getBoundingClientRect().width }));`,
+    `await frame.locator('#recList').getByText('验收房租',{exact:true}).waitFor({state:'visible',timeout:5000});
+     return { saved: true, text: await frame.locator('#recList').innerText() };`,
+    `const link = frame.locator('.tabs').getByRole('link',{name:'账户',exact:true});
+     if (await link.count() !== 1) throw new Error('账户导航需要唯一匹配');
+     await link.click();
+     await frame.locator('#aName').waitFor({state:'visible'});
+     return { page: await frame.evaluate(() => window.previewLocation.pathname) };`,
+    `const trigger = frame.getByRole('combobox',{name:'每月日期',exact:true});
+     await trigger.click();
+     const menu = frame.getByRole('listbox');
+     await menu.waitFor({state:'visible'});
+     await menu.getByRole('option',{name:'每月 5 日',exact:true}).click();
+     return { selected: await trigger.innerText() };`,
+    `const visible = await frame.locator('#forecastCard').innerText();
+     const summary = await frame.evaluate(async () => {
+       const month = document.querySelector('#monthInput').value;
+       const response = await fetch('/api/summary?month=' + encodeURIComponent(month));
+       const body = await response.json();
+       if (!response.ok) throw new Error('读取汇总失败');
+       return body;
+     });
+     return { visible, summary };`
+  ];
   const results = [];
-  for (const source of sources.slice(0, 5)) {
+  for (const source of sources) {
     const result = await session.run(source);
     assert.equal(result.status, 'passed', JSON.stringify(result));
     results.push(result.value);
@@ -153,7 +193,7 @@ test('a timed-out script returns page evidence and continues without replaying w
   assert.equal(recovery.value.length, 1);
 });
 
-test('Playwright scripts share a candidate session, return measurements and images, and reset for a new candidate', {
+test('container commands keep one Chromium, return screenshots, and reopen for a new candidate', {
   skip: !executablePath && 'Set BUILDER_TEST_CHROMIUM to the Chromium executable', timeout: 25000
 }, async () => {
   const website = {
@@ -174,42 +214,44 @@ test('Playwright scripts share a candidate session, return measurements and imag
       const outputs = messages.filter(({ role }) => role === 'tool');
       const last = outputs.at(-1);
       const value = last && JSON.parse(typeof last.content === 'string' ? last.content : last.content[0].text);
+      const script = (body) => 'node --input-type=module -e ' + JSON.stringify(body);
       switch (outputs.length) {
         case 0: return call('stage', 'stage_changes', { edits: [
           { path: 'index.html', before: '待检查区域', after: '第一版' }
         ] });
-        case 1: return call('batch', 'run_playwright', { candidate: value.candidate, source: `
-          await frame.getByRole('textbox').fill('保留这条备注');
-          await frame.getByRole('button', { name: '确认' }).click();
-          return { label: await frame.evaluate(selector => document.querySelector(selector).innerText, 'button') };`
-        });
-        case 2:
-          assert.deepEqual(value, { status: 'passed', value: { label: '已确认' }, reused: false, candidate: 'candidate-1' });
-          return call('measure', 'run_playwright', { source: `
-            await page.setViewportSize({ width: 375, height: 812 });
-            const { width } = await frame.locator('#panel').boundingBox();
-            await screenshot('#panel');
-            await screenshot('button');
-            await screenshot('input');
-            return { width, note: await frame.getByRole('textbox').inputValue() };`
-          });
-        case 3: {
-          assert.equal(value.reused, true);
-          assert.deepEqual(value.value, { width: 180, note: '保留这条备注' });
+        case 1: return call('open', 'run_command', { candidate: value.candidate, command: 'browser-open' });
+        case 2: return call('act', 'run_command', { command: script(
+          `const { project } = await import(process.env.PREVIEW);
+           await project.getByRole('textbox').fill('保留这条备注');
+           await project.getByRole('button', { name: '确认' }).click();
+           const label = await project.locator('button').innerText();
+           console.log(JSON.stringify({ label }));`) });
+        case 3:
+          assert.equal(value.status, 'passed');
+          assert.equal(value.candidate, 'candidate-1');
+          assert.deepEqual(JSON.parse(value.output), { label: '已确认' });
+          return call('measure', 'run_command', { command: script(
+            `const { project, shot } = await import(process.env.PREVIEW);
+             const box = await project.locator('#panel').boundingBox();
+             await shot('#panel');
+             console.log(JSON.stringify({ width: box.width, note: await project.getByRole('textbox').inputValue() }));`) });
+        case 4: {
+          assert.deepEqual(JSON.parse(value.output), { width: 180, note: '保留这条备注' });
           assert.equal(value.screenshots[0].height, 75);
-          assert.equal(value.screenshots.length, 3);
-          assert.equal(last.content.length, 4);
+          assert.equal(last.content.length, 2);
           const { width, height } = imageSize(Buffer.from(last.content[1].image_url.url.split(',')[1], 'base64'));
           assert.deepEqual({ width, height }, { width: 180, height: 75 });
           return call('next', 'stage_changes', { base: 'candidate-1', edits: [
             { path: 'index.html', before: '第一版', after: '第二版' }
           ] });
         }
-        case 4: return call('reset', 'run_playwright', {
-          source: "return { note: await frame.getByRole('textbox').inputValue(), panel: await frame.locator('#panel').textContent() };"
-        });
-        case 5:
-          assert.deepEqual(value, { status: 'passed', value: { note: '', panel: '第二版' }, reused: false, candidate: 'candidate-2' });
+        case 5: return call('reopen', 'run_command', { command: 'browser-open' });
+        case 6: return call('read', 'run_command', { command: script(
+          `const { project } = await import(process.env.PREVIEW);
+           console.log(JSON.stringify({ note: await project.getByRole('textbox').inputValue(), panel: await project.locator('#panel').innerText() }));`) });
+        case 7:
+          assert.equal(value.candidate, 'candidate-2');
+          assert.deepEqual(JSON.parse(value.output), { note: '', panel: '第二版' });
           return call('accept', 'run_playwright', {
             candidate: 'candidate-2', summary: '候选检查完成',
             checks: [{ actions: [{ action: 'assert_text', selector: '#panel', value: '第二版' }] }]
@@ -229,8 +271,8 @@ test('Playwright scripts share a candidate session, return measurements and imag
     });
   assert.match(result.summary, /^候选检查完成\n浏览器验证通过/);
   assert.match(result.files['index.html'], /第二版/);
-  assert.equal(formalRuns, 1);
-  assert.equal(sessions.length, 2);
+  assert.equal(formalRuns, 0);
+  assert.equal(sessions.length, 1);
   assert.ok(sessions.every(session => session.closed));
   const measured = events.find(event => event.state === 'complete' && event.result.includes('screenshots'));
   assert.ok(measured);
@@ -255,11 +297,14 @@ test('agent receives viewport and post-interaction screenshots while traces only
   const result = await buildWebsite({ platform: true, model: 'deepseek-flash' }, '检查页面截图', website,
     async (_config, messages, _budget, options) => {
       const outputs = messages.filter(({ role }) => role === 'tool');
+      const script = (body) => 'node --input-type=module -e ' + JSON.stringify(
+        `const { project, shot } = await import(process.env.PREVIEW);\n${body}`);
       if (!outputs.length) {
-        assert.ok(!options.tools.some(({ function: tool }) => ['test_preview', 'capture_preview'].includes(tool.name)));
-        return call('before', 'run_playwright', { viewport, source: 'await screenshot();' });
+        assert.ok(!options.tools.some(({ function: tool }) => ['test_preview', 'capture_preview', 'run_code'].includes(tool.name)));
+        return call('open', 'run_command', { command: `browser-open index.html ${viewport.width} ${viewport.height}` });
       }
-      for (const [index, message] of outputs.entries()) {
+      const images = outputs.filter((message) => Array.isArray(message.content));
+      for (const [index, message] of images.entries()) {
         const [evidence, image] = message.content;
         const metadata = JSON.parse(evidence.text);
         assert.equal(metadata.status, 'passed');
@@ -270,20 +315,20 @@ test('agent receives viewport and post-interaction screenshots while traces only
         assert.equal(metadata.screenshots[0].width, width);
         assert.equal(metadata.screenshots[0].height, height);
       }
-      if (outputs.length === 1) return call('below-fold', 'run_playwright', { source: 'await screenshot("#below-fold");' });
-      if (outputs.length === 2) return call('after', 'run_playwright', { source: `
-        await frame.getByRole('button', { name: '打开' }).click();
-        await frame.locator('#panel').waitFor({ state: 'visible' });
-        await screenshot('#panel');
-      ` });
+      if (outputs.length === 1) return call('viewport', 'run_command', { command: script('await shot();') });
+      if (outputs.length === 2) return call('below-fold', 'run_command', { command: script("await shot('#below-fold');") });
+      if (outputs.length === 3) return call('after', 'run_command', { command: script(
+        `await project.getByRole('button', { name: '打开' }).click();
+         await project.locator('#panel').waitFor({ state: 'visible' });
+         await shot('#panel');`) });
       return '{"answer":"截图检查完成"}';
     }, { maxTokens: 32000, react: true, onToolEvent: (event) => events.push(event),
       openPlaywright: launchTestPlaywright
     });
   assert.equal(result.summary, '截图检查完成');
-  const completed = events.filter(({ state }) => state === 'complete');
-  assert.equal(completed.length, 3);
-  for (const event of completed) {
+  const shots = events.filter(({ state, result }) => state === 'complete' && result?.includes('"screenshots"'));
+  assert.equal(shots.length, 3);
+  for (const event of shots) {
     const evidence = JSON.parse(event.result);
     assert.equal(evidence.screenshots.length, 1);
     assert.doesNotMatch(event.result, /_modelImages|base64|"data":/);

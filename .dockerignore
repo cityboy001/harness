@@ -4,6 +4,8 @@
 !server
 !server/guest.mjs
 !server/browser-runner.mjs
+!server/candidate-chromium.mjs
+!server/candidate-workspace.mjs
 !server/generation-browser.mjs
 !server/models.mjs
 !server/preview.mjs

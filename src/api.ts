@@ -66,7 +66,9 @@ export type AgentEvent =
   | { kind: 'assign'; role: AgentRole; task: string; round: number; taskId?: string; title?: string; dependsOn?: string[] }
   | { kind: 'status'; role: AgentRole; state: AgentState; detail?: string; taskId?: string; title?: string }
   | { kind: 'check'; role: 'browser'; state: 'done' | 'failed'; round: number; step?: number; action?: string; selector?: string; expected?: string; detail?: string; diagnostic?: boolean }
-  | { kind: 'activity'; taskId?: string; detail: string; decision?: string; details?: string; elapsedMs?: number }
+  | { kind: 'activity'; taskId?: string; toolCallId?: string; detail: string; decision?: string; details?: string; elapsedMs?: number; execution?: { mode: 'direct' | 'hybrid'; steps: string[]; completed: number; stepDetails?: Array<{
+    id: string; condition: string; status: 'pending' | 'in_progress' | 'completed' | 'blocked'; result?: string
+  }> } }
   | { kind: 'progress'; detail: string; details?: string; elapsedMs?: number; taskId?: never; decision?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
 export interface AgentQuestion {
@@ -98,7 +100,7 @@ export interface AgentToolCall {
 }
 export interface AgentTrace {
   message: { id: string; prompt: string; response: string | null; model_name: string; created: number;
-    state: Conversation['state']; agent_elapsed_ms: number | null };
+    state: Conversation['state']; agent_started_at?: number | null; agent_elapsed_ms: number | null };
   context: Record<string, unknown> | null; reasoning: string; events: AgentEvent[]; tools: AgentToolCall[];
 }
 export interface AgentErrorRun {

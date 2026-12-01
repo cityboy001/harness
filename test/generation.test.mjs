@@ -341,15 +341,15 @@ test('an empty edit keeps its candidate and exhausted diagnostics still allow fo
     if (turn === 1) return call('stage_changes', { edits: [{ path: 'index.html', before: 'Old title', after: 'New title' }] });
     if (turn === 2) return call('stage_changes', { base: 'candidate-1', edits: [] });
     if (turn === 3) assert.deepEqual(JSON.parse(messages.at(-1).content), { status: 'unchanged', candidate: 'candidate-1' });
-    if (turn <= 10) return call('run_playwright', { source: 'return ' + turn });
-    if (turn === 11) return call('run_playwright', { source: 'return 11' });
+    if (turn <= 26) return call('run_command', { command: 'node --input-type=module -e "console.log(' + turn + ')"' });
+    if (turn === 27) return call('run_command', { command: 'node --input-type=module -e "console.log(27)"' });
     assert.match(JSON.parse(messages.at(-1).content).error, /checks/);
     return call('run_playwright', { checks: [{ actions: [{ action: 'assert_text', value: 'New title' }] }] });
   }, { maxTokens: 32000, react: true,
-    openPlaywright: () => ({ run: async () => ({ status: 'passed', value: 1 }), close() {} }),
+    openPlaywright: () => ({ runCommand: async () => ({ status: 'passed', exitCode: 0, output: '1' }), close() {} }),
     testBrowser: async () => ({ status: 'passed', steps: [{ action: 'assert_text', ok: true }] })
   });
-  assert.equal(turn, 12);
+  assert.equal(turn, 28);
   assert.match(result.files['index.html'], /New title/);
 });
 
@@ -388,10 +388,10 @@ test('passing diagnostic scripts cannot publish before the trusted browser check
       case 2:
         assert.match(messages.at(-1).content, /candidate-1 尚未通过必需/);
         return { message: { tool_calls: [{ id: 'diagnose', type: 'function', function: {
-          name: 'run_playwright', arguments: JSON.stringify({ source: 'return {passed:true};' })
+          name: 'run_command', arguments: JSON.stringify({ command: 'browser-open' })
         } }] } };
       case 3:
-        assert.equal(JSON.parse(messages.at(-1).content).value.passed, true);
+        assert.equal(JSON.parse(messages.at(-1).content).output, 'ok');
         assert.equal(formalRuns, 0);
         return { message: { tool_calls: [{ id: 'verify', type: 'function', function: {
           name: 'run_playwright', arguments: JSON.stringify({ checks: [{ actions: [{ action: 'assert_text', value: 'New title' }] }] })
@@ -401,7 +401,7 @@ test('passing diagnostic scripts cannot publish before the trusted browser check
     }
   }, {
     maxTokens: 32000, react: true,
-    openPlaywright: () => ({ run: async () => ({ status: 'passed', value: { passed: true } }), close() {} }),
+    openPlaywright: () => ({ runCommand: async () => ({ status: 'passed', exitCode: 0, output: 'ok' }), close() {} }),
     async testBrowser(candidate, [{ action, value }]) {
       formalRuns++;
       assert.match(candidate['index.html'], /New title/);
@@ -584,23 +584,24 @@ test('questions and empty changes return answers without browser validation', as
 });
 
 
-test('direct answers can call the gVisor code tool with no project', async () => {
+test('direct answers can run a container command with no project', async () => {
   let executed = 0;
   const result = await buildWebsite({ platform: true }, '算出结果', undefined, async (_config, messages, _limit, options) => {
     if (messages.length === 2) {
-      assert.ok(options.tools.some(tool => tool.function.name === 'run_code'));
+      assert.ok(options.tools.some(tool => tool.function.name === 'run_command'));
       return { message: { tool_calls: [{ id: 'code-1', type: 'function',
-        function: { name: 'run_code', arguments: JSON.stringify({ source: 'console.log(6 * 7)' }) } }] } };
+        function: { name: 'run_command', arguments: JSON.stringify({ command: 'node --input-type=module -e "console.log(6 * 7)"' }) } }] } };
     }
     assert.equal(JSON.parse(messages.at(-1).content).output, '42');
     return '{"answer":"42"}';
   }, {
     maxTokens: 32000,
-    async runCode(source, signal) {
-      assert.equal(source, 'console.log(6 * 7)');
-      assert.equal(signal.aborted, false);
+    openPlaywright() {
       executed++;
-      return { exitCode: 0, output: '42' };
+      return { runCommand(command) {
+        assert.match(command, /console\.log\(6 \* 7\)/);
+        return { status: 'passed', exitCode: 0, output: '42' };
+      }, close() {} };
     }
   });
   assert.equal(executed, 1);
@@ -624,23 +625,23 @@ test('ReAct plans, reads, stages, tests and repairs a candidate using browser fe
     ['run_playwright', { candidate: 'candidate-1', checks: [{ actions: [{ action: 'assert_text', value: 'Ready' }] }] }],
     ['read_files', { candidate: 'candidate-1', paths: ['index.html'] }],
     ['stage_changes', { base: 'candidate-1', edits: [{ path: 'index.html', before: first, after: final }] }],
-    ['run_playwright', { candidate: 'candidate-2', summary: '标题已修改', checks: [{ actions: [{ action: 'assert_text', value: 'Ready' }] }] }]
+    ['complete_plan_step', { stepIndex: 1, evidence: 'Saved corrected title', callIds: ['action-5'] }],
+    ['run_playwright', { candidate: 'candidate-2', summary: '标题已修改', checks: [{ actions: [{ action: 'assert_text', value: 'Ready' }] }] }],
+    ['complete_plan_step', { stepIndex: 2, evidence: 'Title assertion passed', callIds: ['action-7'] }]
   ];
   const result = await buildWebsite(config, 'Make the page say Ready', undefined, async (_, messages, _budget, options) => {
+    if (options.stream === false) return '{"mode":"hybrid","reason":"build and verify"}';
     if (!tools.length) assert.ok(options.tools.some(t => t.function.name === 'stage_changes'));
     const previous = messages.at(-1);
     if (tools.length === 3) assert.equal(JSON.parse(previous.content).status, 'failed');
     if (tools.length === 4) assert.equal(JSON.parse(previous.content).files[0].content, first);
-    if (tools.length === 6) {
-      assert.equal(JSON.parse(previous.content).status, 'passed');
-      return '{"summary":"标题已修改", "candidate":"candidate-2"}';
-    }
+    if (tools.length === 7) assert.equal(JSON.parse(previous.content).status, 'passed');
     const [name, args] = commands[tools.length];
     tools.push(name);
     return { message: { tool_calls: [{ id: 'action-' + tools.length, type: 'function',
       function: { name, arguments: JSON.stringify(args) } }] } };
   }, {
-    react: true, maxTokens: 32000, requireBrowser: true,
+    react: true, autoRoute: true, maxTokens: 32000, requireBrowser: true,
     onCandidate: files => staged.push(files['index.html']),
     onActivity: item => events.push(item),
     onProgress: stage => {
@@ -661,8 +662,8 @@ test('ReAct plans, reads, stages, tests and repairs a candidate using browser fe
   assert.match(progressDetails.get('正在验收候选网站…'), /index.html.*通过/);
   assert.equal(progressStages.includes('正在检查候选网站…'), false);
   assert.equal(progressStages.filter(stage => stage === '正在验收候选网站…').length, 2);
-  assert.deepEqual(events.map(e => e.detail), ['计划', '已保存候选 candidate-1', '浏览器检查未通过',
-    '已保存候选 candidate-2', '浏览器检查通过']);
+  assert.deepEqual(events.map(e => e.detail), ['Hybrid', '计划', '已保存候选 candidate-1', '浏览器检查未通过',
+    '已保存候选 candidate-2', '步骤完成', '浏览器检查通过', '步骤完成']);
 });
 
 test('stage_changes accepts over 128 KiB, over 24 files and more than five saved candidates', async () => {
@@ -708,7 +709,7 @@ test('LangChain ReAct debits one 32000-token budget across tool calls and format
     requests.push([tokens, options.toolChoice]);
     if (requests.length === 1) {
       return { usage: { completion_tokens: 24000 }, message: { reasoning_content: '先记下步骤', tool_calls: [
-        { id: 'plan-call', type: 'function', function: { name: 'update_plan', arguments: '{"steps":["回答问题"]}' } }
+        { id: 'plan-call', type: 'function', function: { name: 'stage_changes', arguments: '{}' } }
       ] } };
     }
     assert.ok(messages.some(message => message.role === 'assistant' && message.reasoning_content === '先记下步骤'));
@@ -788,11 +789,11 @@ test('ReAct delegates parallel scoped helpers and debits their actual usage from
       assert.ok(results[0].files[1].error);
       return answer('首页标题来自 index.html。', 200);
     }
-    assert.deepEqual(tools, ['run_playwright', 'run_code']);
+    assert.deepEqual(tools, ['run_playwright', 'run_command']);
     if (!results.length) return call('check', 'run_playwright', { checks: [{ actions: [{ action: 'assert_text', value: 'Old title' }] }] }, 100);
     if (results.length === 1) {
       assert.equal(results[0].status, 'passed');
-      return call('code', 'run_code', { source: 'console.log(42)' }, 50);
+      return call('code', 'run_command', { command: 'node --input-type=module -e "console.log(42)"' }, 50);
     }
     assert.equal(results[1].output, '42');
     return answer('浏览器看到标题，计算得 42。', 100);
@@ -805,10 +806,13 @@ test('ReAct delegates parallel scoped helpers and debits their actual usage from
       assert.equal(steps[0].value, 'Old title');
       return { status: 'passed', steps: [{ action: 'assert_text', ok: true }] };
     },
-    async runCode(source) {
-      assert.equal(source, 'console.log(42)');
-      return { exitCode: 0, output: '42' };
-    }
+    openPlaywright: () => ({
+      runCommand: async (command) => {
+        assert.match(command, /console\.log\(42\)/);
+        return { status: 'passed', exitCode: 0, output: '42' };
+      },
+      close() {}
+    })
   });
   assert.deepEqual(budgetRequests, [32000, 30450]);
   assert.ok(calls.some(event => event.name === 'read_files' && event.state === 'complete' &&
@@ -951,4 +955,77 @@ test('editor helpers accumulate small patches, preserve a partial patch after tr
     ['const a = 1;', 'const b = 2;', 'h1 { color: blue; }']);
   assert.ok(activity.some(event => event.detail === '子 Agent 开始' && event.decision.includes('分配 16000 输出 token')));
   assert.ok(activity.some(event => event.detail === '子 Agent 部分完成' && event.decision.includes('长度截断')));
+});
+for (const limit of ['none', 'tokens', 'turns', 'timeout']) test('two feature batches carry the candidate across ' + limit, async () => {
+  const checks = values => [{ actions: values.map(value => ({ action: 'assert_text', value })) }];
+  const commands = [
+    ['update_plan', { steps: ['实现商品列表并检查', '增加购物车并检查两个功能'] }],
+    ['stage_changes', { files: { ...project, 'index.html': '<h1>商品列表</h1>' } }],
+    ['run_playwright', { candidate: 'candidate-1', checks: checks(['商品列表']) }],
+    ['complete_plan_step', { stepIndex: 1, evidence: '列表检查通过', callIds: ['batch-3'] }],
+    ['stage_changes', { base: 'candidate-1', edits: [{ path: 'index.html', before: '</h1>', after: '</h1><button>购物车</button>' }] }],
+    ['run_playwright', { candidate: 'candidate-2', checks: checks(['商品列表', '购物车']) }],
+    ['complete_plan_step', { stepIndex: 2, evidence: '两个功能均已检查', callIds: ['batch-6'] }]
+  ];
+  let turn = 0;
+  const verified = [];
+  const continuations = [];
+  let routes = 0;
+  const result = await buildWebsite({ platform: true }, '分批实现商品列表和购物车', undefined, async (_, messages, tokens, options) => {
+    if (!options.stream) { routes++; return '{"mode":"hybrid","reason":"分两批实现功能"}'; }
+    if (turn === 4 && limit !== 'none') {
+      if (!continuations.length) {
+        if (limit === 'tokens') throw new ModelOutputLimitError();
+        if (limit === 'turns') return '{"answer":"premature"}';
+        return new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('deadline did not fire')), 2000);
+          options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal.reason); }, { once: true });
+        });
+      }
+      assert.equal(tokens, 32000);
+      assert.match(messages[0].content, /当前步骤 2\/2/);
+      assert.match(messages.at(-1).content, /列表检查通过/);
+      assert.ok(!messages.some(message => message.role === 'tool'));
+    }
+    assert.ok(commands[turn], JSON.stringify(messages.filter(m => m.role === 'tool').map(m => m.content)));
+    const [name, args] = commands[turn++];
+    return { message: { tool_calls: [{ id: 'batch-' + turn, type: 'function', function: { name, arguments: JSON.stringify(args) } }] } };
+  }, {
+    react: true, autoRoute: true, maxTokens: 32000, timeoutMs: limit === 'timeout' ? 400 : 0,
+    onActivity(event) { if (event.detail === '自动续跑') continuations.push(event); },
+    testBrowser(files, actions) {
+      verified.push(files['index.html']);
+      const steps = actions.map(({ action, value }) => ({ action, ok: files['index.html'].includes(value) }));
+      return { status: steps.every(step => step.ok) ? 'passed' : 'failed', steps };
+    }
+  });
+  assert.equal(routes, 1);
+  assert.equal(continuations.length, limit === 'none' ? 0 : 1);
+  assert.equal(turn, commands.length);
+  assert.deepEqual(verified, ['<h1>商品列表</h1>', '<h1>商品列表</h1><button>购物车</button>']);
+  assert.equal(result.files['index.html'], verified[1]);
+});
+test('continuation stops if the user cancels between segments', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  await assert.rejects(buildWebsite({ platform: true }, '分批建站', undefined, async (_, messages, tokens, options) => {
+    if (!options.stream) return '{"mode":"hybrid","reason":"多批次"}';
+    calls++;
+    throw new ModelOutputLimitError();
+  }, { signal: controller.signal, autoRoute: true, react: true, maxTokens: 32000, onActivity(event) {
+    if (event.detail === '自动续跑') controller.abort();
+  } }), { name: 'AbortError' });
+  assert.equal(calls, 1);
+});
+
+test('repeated segment limits without checkpoint progress stop automatically', async () => {
+  let continuations = 0, saved;
+  await assert.rejects(buildWebsite({ platform: true }, '分批建站', undefined, async (_, messages, tokens, options) => {
+    if (!options.stream) return '{"mode":"hybrid","reason":"多批次"}';
+    throw new ModelOutputLimitError();
+  }, { autoRoute: true, react: true, maxTokens: 32000, onCheckpoint(value) { saved = value; },
+    onActivity(event) { if (event.detail === '自动续跑') continuations++; }
+  }), /连续三段/);
+  assert.equal(continuations, 3);
+  assert.equal(saved.plan.index, 0);
 });

@@ -3,11 +3,18 @@ import { computed } from 'vue';
 import { Check, CircleAlert, LoaderCircle, Minus } from 'lucide-vue-next';
 import AgentAcceptance from './AgentAcceptance.vue';
 import AgentStep from './AgentStep.vue';
-import type { AgentEvent, AgentRole, AgentState, Conversation } from './api';
+import { activityCommands } from './agent-command';
+import type { AgentEvent, AgentRole, AgentState, AgentToolCall, Conversation } from './api';
 
-const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number }>();
+const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; tools?: AgentToolCall[]; runStartedAt?: number }>();
+const emit = defineEmits<{ toggle: [event: Event] }>();
+const execution = computed(() => props.events.filter(
+  (event): event is Extract<AgentEvent, { kind: 'activity' }> => event.kind === 'activity'
+).filter(event => event.execution).at(-1)?.execution);
+const planStates = { pending: '待执行', in_progress: '进行中', completed: '已完成', blocked: '受阻' };
 const activities = computed(() => props.events.filter(event => event.kind === 'activity' || event.kind === 'progress'));
 const standaloneActivities = computed(() => activities.value.filter(event => !event.taskId));
+const commands = computed(() => activityCommands(props.events, props.tools ?? [], props.runStartedAt));
 
 function formatElapsed(ms: number) {
   const seconds = Math.floor(ms / 1000);
@@ -59,7 +66,28 @@ const checkpoints = computed(() => props.events.filter(
 </script>
 
 <template>
-  <details class="agent-progress">
+  <section v-if="execution" class="agent-execution" aria-label="执行模式与任务">
+    <p>模式：<strong>{{ execution.mode === 'hybrid' ? 'Hybrid 混合模式' : 'Direct 直接执行' }}</strong><span v-if="execution.steps.length" class="agent-tally">已完成 {{ execution.completed }} / {{ execution.steps.length }}</span></p>
+    <ol v-if="execution.steps.length" aria-label="计划任务">
+      <template v-if="execution.stepDetails">
+        <li v-for="(step, index) in execution.stepDetails" :key="step.id" :aria-current="step.status === 'in_progress' && state === 'running' ? 'step' : undefined">
+          <del v-if="step.status === 'completed'">{{ execution.steps[index] }}</del>
+          <template v-else>{{ execution.steps[index] }}</template>
+          <span class="agent-tally">{{ step.status === 'in_progress' && state !== 'running' ? '未完成' : planStates[step.status] }}</span>
+          <div>{{ step.condition }}</div>
+          <div v-if="step.result">{{ step.result }}</div>
+        </li>
+      </template>
+      <template v-else>
+        <li v-for="(step, index) in execution.steps" :key="index" :aria-current="index === execution.completed && state === 'running' ? 'step' : undefined">
+          <del v-if="index < execution.completed">{{ step }}</del>
+          <template v-else>{{ step }}</template>
+          <span class="agent-tally">{{ index < execution.completed ? '已完成' : index === execution.completed ? (state === 'running' ? '进行中' : '未完成') : '待执行' }}</span>
+        </li>
+      </template>
+    </ol>
+  </section>
+  <details class="agent-progress" @toggle.self="emit('toggle', $event)">
     <summary>
       {{ tasks.length ? '任务清单' : 'Agent 进度' }}
       <span v-if="elapsedMs !== undefined" class="agent-tally">{{ state === 'running' ? '已用时' : '总用时' }} {{ formatElapsed(elapsedMs) }}</span>
@@ -69,7 +97,7 @@ const checkpoints = computed(() => props.events.filter(
     <div class="agent-progress-body">
       <ol v-if="standaloneActivities.length" class="agent-activity" aria-label="执行步骤">
         <li v-for="(event, index) in standaloneActivities" :key="index">
-          <AgentStep :title="event.detail" :details="event.details ?? event.decision"
+          <AgentStep :title="event.detail" :details="event.details ?? event.decision" :command="commands.get(event)"
             :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
         </li>
       </ol>
@@ -104,7 +132,7 @@ const checkpoints = computed(() => props.events.filter(
             <div v-if="job.activity.length || job.acceptance.length" class="agent-task-log">
               <ol v-if="job.activity.length" class="agent-activity">
                 <li v-for="(event, index) in job.activity" :key="index">
-                  <AgentStep :title="event.detail" :details="event.details ?? event.decision"
+                  <AgentStep :title="event.detail" :details="event.details ?? event.decision" :command="commands.get(event)"
                     :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
                 </li>
               </ol>
@@ -134,3 +162,13 @@ const checkpoints = computed(() => props.events.filter(
     </div>
   </details>
 </template>
+
+<style scoped>
+.agent-activity { min-width: 0; }
+.agent-execution { margin: 8px 0; font-size: .85rem; }
+.agent-execution p { margin: 0 0 6px; }
+.agent-execution ol { margin: 0; padding-left: 22px; }
+.agent-execution li { padding: 3px 0; overflow-wrap: anywhere; }
+.agent-execution del { color: var(--muted); }
+.agent-execution li[aria-current="step"] { font-weight: 600; }
+</style>

@@ -87,8 +87,9 @@ ln -s "$app/node_modules" "$stage/node_modules"
 sudo -n docker image tag "$browser_image" "$previous_browser_image"
 sudo -n docker build --network=none --pull=false -t "$next_browser_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_browser_image
-COPY server/browser-runner.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs /runner/server/
+COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs /runner/server/
 COPY src/preview-document.js /runner/src/
+RUN command -v git && install -d -o pwuser -g pwuser -m 0700 /task && touch /task/.volume
 DOCKERFILE
 
 # Interactive previews run a separate guest image. Keep it in sync with acceptance.
@@ -119,13 +120,8 @@ printf '%s\n' '{"files":{"index.html":"<h1>Preview</h1>","server.js":"function h
   sudo -n -u ai-site-builder sudo -n /usr/local/sbin/ai-site-builder-browser-test |
   "$runtime" -e 'let input = ""; for await (const chunk of process.stdin) input += chunk; const result = JSON.parse(input); if (result.status !== "passed" || !result.screenshots?.[0]?.data) process.exit(1);'
 printf 'Isolated Chromium screenshot verified.\n'
-printf '%s\n' \
-  '{"mode":"playwright","files":{"index.html":"<input aria-label=\"Session\">","server.js":"function handle() { return {status: 200, body: []}; }"}}' \
-  '{"source":"await frame.getByRole(\"textbox\").fill(\"retained\");"}' \
-  '{"source":"return await frame.getByRole(\"textbox\").inputValue();"}' |
-  sudo -n -u ai-site-builder sudo -n /usr/local/sbin/ai-site-builder-browser-test |
-  "$runtime" -e 'let input = ""; for await (const chunk of process.stdin) input += chunk; const [first, second] = input.trim().split("\n").map(JSON.parse); if (first?.status !== "passed" || second?.status !== "passed" || second.value !== "retained") process.exit(1);'
-printf 'Isolated Playwright session verified.\n'
+BUILDER_TEST_CANDIDATE_CONTAINER=1 "$runtime" --test "$stage/test/candidate-container.test.mjs"
+BUILDER_TEST_WEB_CONTAINER=1 "$runtime" --test --test-name-pattern='production launcher' "$stage/test/web-agent.test.mjs"
 sudo -n systemctl start "$service"
 check_service
 check_public "$stage/dist"

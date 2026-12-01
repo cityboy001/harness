@@ -159,7 +159,7 @@ const pptSystemPrompt = `你是专业 PPT 演示文稿设计与制作 Agent。�
      - data-anim-order：整数 1 到 6，控制逐层入场顺序（如标题 1，三张指标卡依次为 2、3、4；不要给每行小字单独加动画，保持大气利落）。
      - data-anim-trigger：默认 auto（切入该页后自动依次出现）；仅在用户明确要求“点击逐步出现”时设为 click。`;
 
-export async function runPptTurn({
+export async function runPptTurn({ autoRoute = false,
   prompt,
   previousDeck,
   artifactSelection,
@@ -176,9 +176,9 @@ export async function runPptTurn({
   onActivity,
   onReasoning, onToolEvent
 }) {
-  const activity = (detail, decision) => {
+  const activity = (detail, decision, execution) => {
     onProgress?.(detail);
-    return onActivity?.(detail, decision);
+    return onActivity?.(detail, decision, execution);
   };
 
   // 工作区当前可变草稿，从上一版 PPT 拷贝开始（若有）
@@ -353,6 +353,7 @@ export async function runPptTurn({
   const finishInstructions = '请结束工具调用并直接输出最终 JSON。若已通过全量 inspect_slides 检查并获得 deckId，请返回 {"summary":"简短中文总结","deckId":"对应的deckId"}；若只是回答问题，直接返回 {"answer":"中文回复"}。';
 
   return runReAct({
+    autoRoute, routingPrompt: prompt, activity,
     messages,
     definitions,
     handlers,

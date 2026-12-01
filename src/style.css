@@ -175,9 +175,33 @@ p { line-height: 1.65; }
 .generation-error svg { flex-shrink: 0; }
 .generation-error .retry { margin-top: 4px; }
 .agent-task-log { margin-top: 6px; min-width: 0; }
-.agent-activity { padding-inline-start: 20px; margin: 6px 0; overflow-wrap: anywhere; }
-.agent-activity li + li { margin-top: 5px; }
-.agent-activity strong { font-weight: 600; }
+.agent-activity {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  counter-reset: agent-step;
+  overflow-wrap: anywhere;
+}
+.agent-activity > li {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr);
+  column-gap: 6px;
+  align-items: start;
+  min-width: 0;
+  counter-increment: agent-step;
+}
+.agent-activity > li::before {
+  content: counter(agent-step);
+  display: grid;
+  place-items: center;
+  height: 34px;
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .agent-event-detail { white-space: pre-wrap; }
 .agent-history { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 230px; overflow: auto; }
 

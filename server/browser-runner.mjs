@@ -1,75 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { Console } from 'node:console';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
-import { createPreviewDocument, previewSandbox, previewStorageUpdate } from '../src/preview-document.js';
-import { Guest } from './preview.mjs';
-import { previewInput } from './preview-requests.mjs';
-import { compareLayout, maxAcceptanceActions, maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
+import { createCandidateWorkspace } from './candidate-workspace.mjs';
+import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
 
-const fixtureUrl = 'https://builder-preview.test/';
 const actionTimeout = 2200;
-const maxBody = 80000;
-const maxApiEntries = 12;
 const maxInspectSamples = 4;
-
-// This function is installed in the trusted parent page, never in the generated document.
-function mountFixture({ files, sandbox, srcdoc, initialPage }) {
-  let currentPage = initialPage;
-  let currentSearch = '';
-  const storage = Object.create(null);
-  let activePort;
-  window.builderPending = 0;
-  function mount() {
-    activePort?.close();
-    const frame = document.createElement('iframe');
-    frame.id = 'preview';
-    frame.dataset.page = currentPage;
-    frame.dataset.search = currentSearch;
-    frame.setAttribute('sandbox', sandbox);
-    frame.referrerPolicy = 'no-referrer';
-    frame.addEventListener('load', () => {
-      const { port1, port2 } = new MessageChannel();
-      activePort = port1;
-      port1.onmessage = async ({ data }) => {
-        if (!data || typeof data !== 'object') return;
-        if (data.type === 'storage') {
-          window.builderUpdatePreviewStorage(storage, data);
-          return;
-        }
-        if (data.type === 'navigate') {
-          if (typeof data.page === 'string' && data.page.endsWith('.html') && Object.hasOwn(files, data.page) &&
-              typeof data.search === 'string' && data.search.length <= 2048 && /^(?:\?[^#\r\n]*)?$/.test(data.search) &&
-              (data.page !== currentPage || data.search !== currentSearch)) {
-            currentPage = data.page;
-            currentSearch = data.search;
-            mount();
-          }
-          return;
-        }
-        if (data.type !== 'request' || !Number.isSafeInteger(data.id)) return;
-        if (window.builderPending >= 8) {
-          port1.postMessage({ id: data.id, status: 429, body: { error: 'Too many preview calls' } });
-          return;
-        }
-        window.builderPending++;
-        try {
-          const result = await window.builderFixtureRequest(data);
-          port1.postMessage({ id: data.id, ...result });
-        } finally {
-          window.builderPending--;
-        }
-      };
-      frame.contentWindow.postMessage({ type: 'builder-preview', page: currentPage, search: currentSearch, storage, files }, '*', [port2]);
-    }, { once: true });
-    frame.srcdoc = srcdoc;
-    document.body.replaceChildren(frame);
-  }
-  window.builderReloadPreview = mount;
-  mount();
-}
 
 async function snapshot(target) {
   const aria = await target.ariaSnapshot({ timeout: actionTimeout });
@@ -316,20 +251,12 @@ async function actionError(frame, step, error) {
   return message;
 }
 
-async function withBrowserPreview({ files, page: initialPage, viewport }, { executablePath }, run) {
-  const launch = normalizeBrowserContext({ page: initialPage, viewport }, files);
+async function withBrowserPreview(input, { executablePath, workspace: existing }, run) {
+  const launch = normalizeBrowserContext(input, input.files);
   if (launch.error) return { status: 'failed', error: launch.error };
-  const directory = await mkdtemp(join(tmpdir(), 'builder-browser-'));
-  const guest = new Guest(directory);
-  let browser;
-  const errors = [];
-  const api = [];
+  let workspace = existing, browser;
   try {
-    try {
-      await guest.send({ type: 'load', source: files['server.js'], setup: true }, 7000);
-    } catch (error) {
-      return { status: 'failed', error: 'Cannot start candidate backend: ' + String(error.message).slice(0, 200) };
-    }
+    if (!workspace) workspace = await createCandidateWorkspace(input, { executablePath });
     try {
       browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
     } catch (error) {
@@ -337,58 +264,19 @@ async function withBrowserPreview({ files, page: initialPage, viewport }, { exec
       return { status: 'unavailable', error: 'Isolated Chromium could not start.' };
     }
     const context = await browser.newContext({ viewport: launch.viewport });
-    await context.route('**/*', (route) => route.request().url() === fixtureUrl
-      ? route.fulfill({ contentType: 'text/html; charset=utf-8',
-          body: '<!doctype html><html><head><style>body{margin:0}iframe{width:100vw;height:100vh;border:0}</style></head><body></body></html>' })
-      : route.abort());
     const page = await context.newPage();
-    await page.addInitScript({ content: 'window.builderUpdatePreviewStorage = ' + previewStorageUpdate.toString() });
-    page.on('pageerror', (error) => {
-      if (errors.length < 5) errors.push(error.message.slice(0, 300));
+    page.on('pageerror', error => {
+      if (workspace.errors.length < 5) workspace.errors.push(error.message.slice(0, 300));
     });
-    let requests = Promise.resolve();
-    await page.exposeBinding('builderFixtureRequest', async ({ frame }, value) => {
-      if (frame !== page.mainFrame()) return { status: 403, body: null };
-      try {
-        if (Buffer.byteLength(JSON.stringify(value)) > maxBody) return { status: 413, body: null };
-        const input = previewInput(value);
-        const result = requests.then(() => guest.send({ type: 'request', input })).catch((error) => {
-          const status = error.statusCode ?? 500;
-          if (errors.length < 5) errors.push('Backend request failed: ' + String(error.message).slice(0, 260));
-          return { status, body: { error: error.message } };
-        });
-        requests = result.then(() => undefined);
-        const { status, body } = await result;
-        const response = Array.isArray(body) ? { type: 'array', length: body.length }
-          : body && typeof body === 'object' ? { type: 'object', keys: Object.keys(body).slice(0, 12).map((key) => key.slice(0, 64)) }
-            : { type: body === null ? 'null' : typeof body };
-        if (api.length >= maxApiEntries) api.shift();
-        api.push({ method: input.method, path: input.path.slice(0, 240), status, response });
-        return { status, body };
-      } catch {
-        return { status: 400, body: { error: 'Invalid preview API request' } };
-      }
-    });
-    await page.goto(fixtureUrl, { timeout: 3500 });
-    const browserFiles = { ...files };
-    delete browserFiles['server.js'];
-    await page.evaluate(mountFixture, { files: browserFiles, sandbox: previewSandbox, srcdoc: createPreviewDocument(), initialPage: launch.page });
+    await page.goto(workspace.url + '/' + launch.page, { timeout: 5000 });
     const frame = page.frameLocator('#preview');
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
-    frame.reload = async () => {
-      await page.evaluate(() => window.builderReloadPreview());
-      await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
-    };
-    // Models commonly use Page.reload. In this fixture it must remount the project,
-    // rather than reload the parent shell and discard its iframe and MessagePort.
-    page.reload = frame.reload;
-    return await run({ page, frame, errors, api });
+    return await run({ page, frame, errors: workspace.errors, api: workspace.api });
   } catch (error) {
     return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420) };
   } finally {
     await browser?.close().catch(() => {});
-    guest.stop();
-    await rm(directory, { recursive: true, force: true }).catch(() => {});
+    if (!existing) await workspace?.close();
   }
 }
 
@@ -446,95 +334,45 @@ export async function browserTest(input, options = {}) {
   return { steps: [], ...result };
 }
 
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const scriptConsole = new Console(process.stderr);
-
-async function runBrowserScript(source, page, frame, errors = [], api = []) {
-  const screenshots = [];
-  let screenshotPayloadBytes = 0;
-  async function screenshot(selector) {
-    if (selector !== undefined && (typeof selector !== 'string' || !selector.trim())) throw new Error('截图选择器必须是非空字符串。');
-    const { screenshot: image } = await performAction(page, frame, { action: 'screenshot', selector });
-    const imageBytes = Buffer.byteLength(JSON.stringify(image)) + 1;
-    if (screenshotPayloadBytes + imageBytes > maxPlaywrightScreenshotPayloadBytes) {
-      throw new Error('本次截图返回数据超过 8 MB，请缩小截图范围或分次调用。');
-    }
-    screenshotPayloadBytes += imageBytes;
-    screenshots.push(image);
-    return { width: image.width, height: image.height };
-  }
-  try {
-    // Preview navigation replaces the iframe. Resolve its current document for each evaluate call.
-    frame.evaluate = async (expression, arg) => {
-      const root = await frame.locator('html[data-builder-preview-ready]').elementHandle();
-      try {
-        const documentFrame = await root.ownerFrame();
-        if (!documentFrame) throw new Error('项目页面正在切换，请重新检查当前页面。');
-        return await documentFrame.evaluate(expression, arg);
-      } finally {
-        await root.dispose();
-      }
-    };
-    const execute = new AsyncFunction('page', 'frame', 'screenshot', 'console', '"use strict";\n' + source);
-    const value = JSON.stringify(await execute(page, frame, screenshot, scriptConsole)) ?? 'null';
-    if (Buffer.byteLength(value) > 12000) throw new Error('脚本返回值超过 12 KB，请只返回排查所需的字段。');
-    return { status: 'passed', value: JSON.parse(value), screenshots };
-  } catch (error) {
-    // Observe the failed state without replaying interactions or clearing test data.
-    const preview = await page.evaluate(() => {
-      const iframe = document.querySelector('#preview');
-      return { mounted: Boolean(iframe), page: iframe?.dataset.page, search: iframe?.dataset.search,
-        pendingRequests: window.builderPending ?? null };
-    }).catch(() => ({ mounted: false }));
-    const ready = preview.mounted && await frame.locator('html[data-builder-preview-ready]').count().catch(() => 0) > 0;
-    const diagnostics = { preview: { ...preview, ready: Boolean(ready) },
-      pageErrors: errors.slice(-5), api: api.slice(-5),
-      hint: !ready ? '项目预览未就绪。刷新项目使用 await frame.reload()；reset:true 会重开会话并清空测试数据。'
-        : '先核对当前页面、控件与可见文字，再修正选择器或补齐显示元素所需的操作。不要直接重复整段写入脚本。' };
-    if (ready) {
-      diagnostics.dom = await snapshot(frame.locator('body')).catch(() => '无法读取页面快照。');
-      diagnostics.controls = await visibleControls(frame).catch(() => []);
-    }
-    return { status: 'failed', error: String(error?.message ?? error).slice(0, 1200), diagnostics, screenshots };
-  }
-}
-
 if (import.meta.main) {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const reader = lines[Symbol.asyncIterator]();
-  async function respond(result) {
-    await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(result) + '\n',
-      (error) => error ? reject(error) : resolve()));
-  }
-  const startup = setTimeout(() => process.exit(2), 30000);
+  const respond = result => new Promise((resolve, reject) =>
+    process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve()));
   const first = await reader.next();
   if (!first.done) {
     const input = JSON.parse(first.value);
-    if (input.mode === 'playwright') {
-      clearTimeout(startup);
-      const lifetime = setTimeout(() => process.exit(2), 175000);
+    const options = { executablePath: process.env.BUILDER_TEST_CHROMIUM };
+    if (input.mode === 'session' || input.mode === 'web-agent') {
+      let workspace, setupError;
       try {
-        const result = await withBrowserPreview(input, {
-          executablePath: process.env.BUILDER_TEST_CHROMIUM
-        }, async ({ page, frame, errors, api }) => {
-          page.setDefaultTimeout(actionTimeout);
-          for await (const line of reader) {
-            const { source } = JSON.parse(line);
-            const deadline = setTimeout(() => process.exit(2), 10000);
-            try { await respond(await runBrowserScript(source, page, frame, errors, api)); }
-            finally { clearTimeout(deadline); }
-          }
-        });
-        if (result) await respond(result);
-      } finally {
-        clearTimeout(lifetime);
-      }
+        // Deployment runs exactly once. Even a failed setup answers the caller's ready request.
+        const persistent = input.mode === 'web-agent';
+        try {
+          workspace = await createCandidateWorkspace(input, {
+            ...options, ...(persistent && { persistentDirectory: '/task' })
+          });
+        }
+        catch (error) { setupError = error.message; }
+        for await (const line of reader) {
+          try {
+            if (setupError) throw new Error(setupError);
+            const message = JSON.parse(line);
+            if (message.op === 'ready') await respond(workspace.ready());
+            else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
+            else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
+            else if (persistent && message.op === 'artifacts') await respond(await workspace.artifacts(message.paths));
+            else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
+            else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
+            else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
+            else if (message.op === undefined && typeof message.command === 'string') await respond(await workspace.runCommand(message.command, message.timeoutMs));
+            else throw new Error('未知的候选容器操作。');
+          } catch (error) { await respond({ status: 'failed', error: String(error.message).slice(0, 500) }); }
+        }
+      } finally { await workspace?.close(); }
     } else {
-      try { await respond(await browserTest(input)); }
-      finally { clearTimeout(startup); }
+      await respond(await browserTest(input, options));
     }
-  } else {
-    clearTimeout(startup);
   }
   lines.close();
 }

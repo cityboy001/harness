@@ -929,8 +929,9 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
   workspaceError.value = '';
   const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
   try {
+    const supplement = resumeMessageId && prompt.value.trim() !== requestText ? prompt.value.trim() : '';
     await api('projects/' + current.value.id + '/generate', 'POST', {
-      prompt: requestText,
+      prompt: supplement || requestText,
       modelId,
       chatId: chatId || null,
       resumeMessageId,
@@ -939,6 +940,10 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
       ...(documentId ? { documentId, ...(selection ? { selection } : {}) } : {})
     });
     if (token !== viewToken) return;
+    if (supplement && chatId === selectedChat.value && prompt.value.trim() === supplement) {
+      prompt.value = '';
+      chatDrafts.delete(chatId);
+    }
     if (!retryModel) {
       if (artifactReference.value === reference) artifactReference.value = undefined;
       chatDrafts.delete(chatId);
@@ -1272,13 +1277,13 @@ onUnmounted(() => {
                   type="button" class="quiet" @click="copyGeneratedNotice = ''; copyGeneratedMessage = item.id"><BookOpen :size="15" /> 加入个人知识库</button>
                 <div v-if="item.state === 'failed'" class="generation-error">
                   <p class="danger-text" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ item.response }}</span></p>
-                  <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
+                  <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
                 </div>
                 <AgentRunDetails v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length"
                   :project-id="current.id" :item="item" />
                 <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
-                <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续修改候选' : '重试' }}</button>
+                <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
               </div>
             </div>
           </div>

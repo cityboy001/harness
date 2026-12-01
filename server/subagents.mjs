@@ -1,4 +1,4 @@
-import { createBrowserTools, normalizeBrowserContext } from './generation-browser.mjs';
+import { createBrowserTools } from './generation-browser.mjs';
 import { ModelOutputLimitError, PublicError } from './models.mjs';
 import { runReAct } from './react-agent.mjs';
 import { playwrightInstructions } from './browser-tool-guide.mjs';
@@ -48,7 +48,7 @@ export const mergeDelegatedTool = {
   }
 };
 
-export function createDelegation({ files, candidateFiles, createReader, definitions, testBrowser, openPlaywright, comparisonFiles, runCode,
+export function createDelegation({ files, candidateFiles, createReader, definitions, testBrowser, comparisonFiles, runCommand,
   completion, signal, budget, maxTokens, activity, filePath, editPatch, mergePatches, currentFiles, stageCandidate, parseOutput, onToolEvent }) {
   let launched = 0;
   const batches = new Map();
@@ -118,28 +118,21 @@ export function createDelegation({ files, candidateFiles, createReader, definiti
         return { error: lastPatchError };
       }
     }
-    if ((testBrowser || openPlaywright) && (snapshot || writePaths.length)) {
+    if (testBrowser && (snapshot || writePaths.length)) {
       addTool('run_playwright', 1, async args => {
         if (!workingFiles?.['index.html'] || !workingFiles['server.js']) return JSON.stringify({ error: '当前文件缺少可运行的网站入口。' });
-        if (args?.source !== undefined) {
-          if (!openPlaywright || typeof args.source !== 'string' || !args.source.trim() || Buffer.byteLength(args.source) > 16000) {
-            return JSON.stringify({ error: '脚本不可用或 source 无效，可使用 checks 检查当前工作副本。' });
-          }
-          const launch = normalizeBrowserContext(args, workingFiles);
-          if (launch.error) return JSON.stringify(launch);
-          const browserSession = openPlaywright(workingFiles, launch);
-          try {
-            const { screenshots, ...result } = await browserSession.run(args.source);
-            return JSON.stringify(result);
-          } finally {
-            browserSession.close();
-          }
-        }
+        if (args?.command !== undefined || args?.source !== undefined) return JSON.stringify({ error: '页面诊断使用 run_command。checks 只用于正式验收。' });
         const browser = createBrowserTools(testBrowser, workingFiles, undefined, signal, false, { comparisonFiles, allowScreenshots: false });
         return JSON.stringify(await browser.verify(undefined, args?.checks));
       });
     }
-    if (runCode) addTool('run_code', 1, async args => JSON.stringify(await runCode(args?.source, signal)));
+    if (runCommand) addTool('run_command', 4, async args => {
+      if (typeof args?.command !== 'string' || !args.command.trim() || Buffer.byteLength(args.command) > 16000) {
+        return JSON.stringify({ error: '命令不能为空，且不超过 16 KB。' });
+      }
+      const { screenshots, ...result } = await runCommand(workingFiles, args.command);
+      return JSON.stringify(result);
+    });
 
     activity('子 Agent 开始', `${task.title} · 分配 ${allocated} 输出 token`);
     try {

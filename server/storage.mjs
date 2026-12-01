@@ -83,6 +83,11 @@ export function openStore(root, encryptionKey) {
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
     );
+    CREATE TABLE IF NOT EXISTS web_agent_artifacts (
+      id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, mime TEXT NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS web_agent_artifact_task ON web_agent_artifacts(message_id);
     CREATE TABLE IF NOT EXISTS research_projects (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE
     );
@@ -177,6 +182,9 @@ export function openStore(root, encryptionKey) {
       day TEXT NOT NULL, subject TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(day, subject)
     );
   `);
+  if (!db.prepare('PRAGMA table_info(generation_runs)').all().some(({ name }) => name === 'checkpoint')) {
+    db.exec('ALTER TABLE generation_runs ADD COLUMN checkpoint TEXT');
+  }
   const messageColumns = new Set(db.prepare('PRAGMA table_info(messages)').all().map(({ name }) => name));
   if (!messageColumns.has('result_type')) {
     db.exec('ALTER TABLE messages ADD COLUMN result_type TEXT');
@@ -227,7 +235,8 @@ export function openStore(root, encryptionKey) {
   db.prepare("UPDATE agent_tool_calls SET state = 'interrupted', error = '平台重启中断了工具调用', elapsed_ms = max(0, ? - started_at) WHERE state = 'running'").run(Date.now());
   db.prepare(`UPDATE messages SET state = 'failed', agent_progress = NULL,
     agent_elapsed_ms = coalesce(agent_elapsed_ms, max(0, ? - coalesce(agent_started_at, created))), response = CASE WHEN EXISTS (
-    SELECT 1 FROM generation_runs WHERE message_id = messages.id AND draft_files IS NOT NULL
+    SELECT 1 FROM generation_runs WHERE message_id = messages.id AND
+      (draft_files IS NOT NULL OR json_extract(checkpoint, '$.taskId') = messages.id)
   ) THEN ? ELSE ? END WHERE state = 'running'`).run(Date.now(), '平台重启中断了生成，可继续修改候选。', '平台重启中断了生成，请重试。');
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const all = (sql, ...params) => db.prepare(sql).all(...params);

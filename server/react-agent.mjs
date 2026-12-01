@@ -1,3 +1,4 @@
+import { chooseMode, createPlan, planTools } from './agent-plan.mjs';
 import { createAgent, createMiddleware, ToolInvocationError } from 'langchain';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';
@@ -6,6 +7,8 @@ import { traceAgentTool } from './agent-trace.mjs';
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 
 import { ModelOutputLimitError, PublicError, toolArgumentLimit } from './models.mjs';
+
+export class AgentSegmentLimit extends PublicError {}
 
 const bytes = value => Buffer.byteLength(value, 'utf8');
 
@@ -59,7 +62,7 @@ class BuilderChatModel extends BaseChatModel {
 }
 
 export async function runReAct({ messages, definitions, handlers, completion, signal, maxTokens, maxToolTurns,
-  thinking = true, askUser, onReasoning, onToolEvent, progress, finishInstructions, finalize, correction, recoverVerifiedDraft, finishAfterTools,
+  savedPlan, recheckCandidate = false, onPlanCheckpoint, autoRoute = false, routingPrompt, activity, thinking = true, askUser, onReasoning, onToolEvent, progress, finishInstructions, finalize, correction, recoverVerifiedDraft, finishAfterTools,
   budget = { remaining: maxTokens }, readReserve = Math.min(8000, Math.floor(maxTokens / 4)) }) {
   let questionCalls = 0;
   if (askUser) {
@@ -71,7 +74,20 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       return answer;
     }]]);
   }
-  const totalProgress = () => progress() + questionCalls;
+  const hybrid = Boolean(savedPlan) || autoRoute && await chooseMode({ completion, signal, budget, prompt: routingPrompt, context: messages.slice(1).map(({ content }) => content.slice(0, 1600)).slice(-4), definitions, activity });
+  const plan = hybrid ? createPlan(activity, savedPlan, onPlanCheckpoint) : null;
+  if (plan?.done && recheckCandidate) plan.reopen();
+  if (plan) {
+    definitions = [...definitions, ...planTools];
+    handlers = new Map([...handlers,
+      ['update_plan', args => JSON.stringify(plan.update(args, stalled))],
+      ['complete_plan_step', args => JSON.stringify(plan.complete(args))]
+    ]);
+  }
+  const isControl = name => planTools.some(tool => tool.function.name === name);
+  let stallGrace = false;
+  let hybridProgress = 0;
+  const totalProgress = () => plan ? hybridProgress : progress() + questionCalls;
   let turns = 0;
   let stalled = 0;
   let toolProgress;
@@ -92,10 +108,21 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     if (budget.remaining < 128) throw new ModelOutputLimitError();
     if (toolProgress !== undefined) stalled = totalProgress() === toolProgress ? stalled + 1 : 0;
     finishReason = forceFinish ? '需要更正最终回复' : budget.remaining <= readReserve ? '仅剩收尾预算'
-      : stalled >= 2 ? '连续工具调用没有进展'
+      : (stalled >= 2 && !(plan && (stallGrace ? stalled < 4 : plan.canRevise))) ? '连续工具调用没有进展'
       : turns >= maxToolTurns + Number(corrected.has('browser')) ? '工具轮次已用完' : undefined;
     finishOnly = Boolean(finishReason);
     if (finishOnly && definitions.length) history.push({ role: 'system', content: finishInstructions });
+    if (plan) {
+      if (stalled >= 2) stallGrace = true;
+      if (!stalled) stallGrace = false;
+      history[0] = { ...history[0], content: history[0].content + '\n' + plan.context(stalled) };
+      if (finishOnly && !plan.done) {
+        if (!forceFinish && (budget.remaining <= readReserve || turns >= maxToolTurns + Number(corrected.has('browser')))) {
+          throw new AgentSegmentLimit(422, finishReason);
+        }
+        throw new PublicError(422, finishReason + '，计划未完成。');
+      }
+    }
     const laterTurn = turns++ > 0;
     let streamingReasoning = false;
     const reportReasoning = chunk => {
@@ -132,7 +159,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     }
     if (finishOnly && calls.length) throw new PublicError(422, '模型在结束读文件和测试后仍未提交有效修改，请重试。');
     toolErrors.clear();
-    toolProgress = calls.length ? totalProgress() : undefined;
+    toolProgress = calls.some(call => !isControl(call.function.name)) ? totalProgress() : undefined;
     const additional = { ...(message.reasoning_content !== undefined && { reasoning_content: message.reasoning_content }) };
     const parsed = [];
     if (calls.length) {
@@ -193,6 +220,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       canJumpTo: ['end'],
       async hook() {
         signal.throwIfAborted();
+        if (plan && !plan.done) return;
         const delivery = await finishAfterTools();
         if (!delivery) return;
         result = delivery;
@@ -203,9 +231,13 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       // Candidate and preview tools share mutable project state. Execute a batch in model order.
       const pending = toolQueue.then(() => traceAgentTool({ name: request.toolCall.name,
         arguments: toolArguments.get(request.toolCall.id) ?? JSON.stringify(request.toolCall.args), signal, onToolEvent }, async () => {
-          const error = toolErrors.get(request.toolCall.id);
+          const { name, id } = request.toolCall;
+          const business = plan && !isControl(name);
+          const error = business && (!plan.ready || plan.done) ? plan.context(stalled) : toolErrors.get(id);
+          if (business && error && plan.ready && !plan.done) plan.observe(id, true);
           if (error) return new ToolMessage({ tool_call_id: request.toolCall.id,
             name: request.toolCall.name, status: 'error', content: JSON.stringify({ error }) });
+          const before = business && progress();
           let result;
           try {
             result = await handler(request);
@@ -213,11 +245,22 @@ export async function runReAct({ messages, definitions, handlers, completion, si
             signal.throwIfAborted();
             const parsing = ToolInvocationError.isInstance(error) ? error.toolError : error;
             if (!(parsing instanceof ToolInputParsingException)) throw error;
+            if (business) plan.observe(id, true);
             // Return schema details without echoing the entire patch or framework stack.
             return new ToolMessage({ tool_call_id: request.toolCall.id, name: request.toolCall.name, status: 'error',
               content: JSON.stringify({ error: `${request.toolCall.name} 参数不符合工具 schema，本次未执行。请按字段说明修正后重试。\n${parsing.message.slice(0, 1800)}` }) });
           }
-          const images = ['test_preview', 'capture_preview', 'run_playwright'].includes(request.toolCall.name) ? takeToolImages(result) : [];
+          if (business) {
+            let value;
+            try { value = JSON.parse(result.content); } catch { /* Plain text is a successful result. */ }
+            const failed = result.status === 'error' || value?.error || value?.ok === false ||
+              ['failed','invalid','error','unverified','unavailable','invalid_query','exhausted'].includes(value?.status) ||
+              ((name === 'run_code' || name === 'run_command') && Boolean(value?.exitCode)) || value?.files?.some?.(file => file?.error) ||
+              value?.results?.some?.(child => ['failed','partial'].includes(child?.status));
+            plan.observe(id, failed);
+            if (!failed && value?.status !== 'unchanged' && (progress() !== before || name === 'ask_user')) hybridProgress++;
+          }
+          const images = ['test_preview', 'capture_preview', 'run_playwright', 'run_command'].includes(request.toolCall.name) ? takeToolImages(result) : [];
           if (images.length) toolImages.set(result.tool_call_id ?? request.toolCall.id, images);
           return result;
       }));
@@ -229,11 +272,17 @@ export async function runReAct({ messages, definitions, handlers, completion, si
       async hook(state) {
         const message = state.messages.at(-1);
         if (message.tool_calls?.length) return;
+        if (plan && !plan.done) {
+          if (budget.remaining < 128) throw new ModelOutputLimitError();
+          if (finishOnly) throw new PublicError(422, '计划尚未完成。');
+          return { messages: [new HumanMessage(plan.context(stalled))], jumpTo: 'model' };
+        }
         try {
           result = await finalize(message.text, finishReason);
         } catch (error) {
           const next = correction?.(error);
           if (!next || corrected.has(next.kind) || budget.remaining < 128 || (next.kind === 'browser' && finishOnly)) throw error;
+          if (plan?.done && (next.allowTools || next.kind === 'browser')) plan.reopen();
           corrected.add(next.kind);
           forceFinish = !next.allowTools && next.kind !== 'browser';
           return { messages: [new HumanMessage(next.message)], jumpTo: 'model' };
@@ -254,7 +303,7 @@ export async function runReAct({ messages, definitions, handlers, completion, si
     });
   } catch (error) {
     if (!(error instanceof ModelOutputLimitError)) throw error;
-    const verified = recoverVerifiedDraft?.();
+    const verified = (!plan || plan.done) && recoverVerifiedDraft?.();
     if (verified) return verified;
     throw error;
   } finally {

@@ -114,7 +114,7 @@ test('personal knowledge base supports tree, Yiitap docs, file previews, LanceDB
   let embeddingCalls = 0;
   let ordinaryAnswerAttempts = 0;
   const app = await createApp({
-    data,
+    autoRoute: false,    data,
     origin,
     deepseekKey: 'fixture-model',
     mineruKey: 'fixture-parser',
@@ -358,7 +358,7 @@ test('multimodal knowledge indexes a compressed image without MinerU and reranks
   let submittedImage;
   let rerankedImage;
   const app = await createApp({
-    data, origin, embeddingModel: model, embeddingBaseUrl: 'https://fixture.example/v1',
+    autoRoute: false,    data, origin, embeddingModel: model, embeddingBaseUrl: 'https://fixture.example/v1',
     embeddingApiKey: 'fixture', rerankModel: 'Qwen/Qwen3-VL-Reranker-8B',
     async embedder(inputs) {
       for (const item of inputs) if (item.image) submittedImage = item.image;

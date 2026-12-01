@@ -72,10 +72,10 @@ function reportDelivery(text) {
   return null;
 }
 
-export async function runResearchTurn({ prompt, previous, artifactSelection, recent = [], attachments = [], completion, search, read, webPages = [], askUser, fetchCodePage, signal, maxTokens, onProgress, onActivity, onReasoning, onToolEvent }) {
-  const activity = (detail, decision) => {
+export async function runResearchTurn({ autoRoute = false, prompt, previous, artifactSelection, recent = [], attachments = [], completion, search, read, webPages = [], askUser, fetchCodePage, signal, maxTokens, onProgress, onActivity, onReasoning, onToolEvent }) {
+  const activity = (detail, decision, execution) => {
     onProgress?.(detail);
-    return onActivity?.(detail, decision);
+    return onActivity?.(detail, decision, execution);
   };
   const web = createWebResearchTools({ search, read, webPages, askUser, signal, onActivity: activity });
   const { sources } = web;
@@ -130,6 +130,7 @@ export async function runResearchTurn({ prompt, previous, artifactSelection, rec
     { role: 'user', content: withWebPageContext(userContent, webPages) }
   ];
   return runReAct({
+    autoRoute, routingPrompt: prompt, activity,
     messages, definitions, handlers, completion, signal, maxTokens, onReasoning, onToolEvent, askUser,
     maxToolTurns: 14 + (attachmentCtx?.toolDefinition ? attachmentToolLimit : 0),
     progress: () => web.calls + scripts.size + (attachmentCtx?.calls ?? 0), finishInstructions,

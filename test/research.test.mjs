@@ -89,7 +89,7 @@ async function fixture(t, { direct = false } = {}) {
         '<a href="' + sourceUrl + '">官方资料</a><script>bad()</script>';
     }
   };
-  const app = await createApp(config);
+  const app = await createApp({ ...config, autoRoute: false });
   t.after(async () => {
     await app.close();
     await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -140,7 +140,7 @@ test('user links are read before the model, preserve parameters, and surface rea
   const reads = [];
   let modelCalls = 0;
   const app = await createApp({
-    data, origin, deepseekKey: 'fixture',
+    autoRoute: false,    data, origin, deepseekKey: 'fixture',
     async searchWeb() { assert.fail('Direct links must not require search'); },
     async readResearchPage(url) {
       reads.push(url);

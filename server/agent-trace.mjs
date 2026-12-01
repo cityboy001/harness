@@ -5,7 +5,7 @@ export const reportedToolFailure = `(t.state IN ('failed','interrupted') OR
   (t.state = 'complete' AND (t.error IS NOT NULL OR CASE WHEN json_valid(t.result) THEN (
     json_extract(t.result, '$.status') IN ('failed','error','invalid','invalid_query','unavailable','exhausted','unverified') OR
     json_type(t.result, '$.ok') = 'false' OR
-    (t.tool_name = 'run_code' AND json_extract(t.result, '$.exitCode') <> 0) OR
+    ((t.tool_name = 'run_code' OR t.tool_name = 'run_command') AND json_extract(t.result, '$.exitCode') <> 0) OR
     (t.tool_name = 'read_files' AND EXISTS (
       SELECT 1 FROM json_each(t.result, '$.files') AS file
       WHERE CASE WHEN file.type = 'object' THEN json_extract(file.value, '$.error') IS NOT NULL ELSE 0 END
@@ -45,7 +45,7 @@ const labels = {
   read_document: '读取当前文档', edit_document: '修改当前文档', search_knowledge: 'RAG 检索知识库',
   list_knowledge_files: '查找知识库文件', read_knowledge_file: '读取知识库文件',
   search_web: '联网搜索', read_web_page: '读取网页', ask_user: '询问用户', capture_preview: '截取项目预览',
-  inspect_preview_data: '查看项目预览数据', run_playwright: '运行 Playwright 脚本'
+  inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令'
 };
 
 // 所有工作区共用；完整工具记录与模型返回的思考内容写入 SQLite，UI 摘要另行限长。
@@ -80,8 +80,10 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
           SELECT ?, id, ?, ?, 'running', ?, ? FROM messages WHERE id = ?`,
         event.id, event.name, event.arguments, event.startedAt, event.agent ?? null, messageId);
         if (!event.agent) {
-          onProgress?.('正在' + (labels[event.name] ?? '调用工具 ' + event.name) + '…');
-          updates.set(event.id, onActivity?.(labels[event.name] ? `${labels[event.name]} · ${event.name}` : event.name, event.arguments.slice(0, 600)));
+          const command = event.name === 'run_command';
+          onProgress?.(command ? '正在执行容器命令…' : '正在' + (labels[event.name] ?? '调用工具 ' + event.name) + '…');
+          updates.set(event.id, onActivity?.(labels[event.name] ? `${labels[event.name]} · ${event.name}` : event.name,
+            event.arguments.slice(0, 600), undefined, command ? event.id : undefined));
         }
       } else {
         store.run('UPDATE agent_tool_calls SET state = ?, result = ?, error = ?, elapsed_ms = ? WHERE id = ? AND message_id = ?',

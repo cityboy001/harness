@@ -1,3 +1,4 @@
 ai-site-builder ALL=(root) NOPASSWD: /usr/local/sbin/ai-site-builder-preview *
 ai-site-builder ALL=(root) NOPASSWD: /usr/local/sbin/ai-site-builder-browser-test ""
+ai-site-builder ALL=(root) NOPASSWD: /usr/local/sbin/ai-site-builder-browser-test ^(run|stop|remove) [0-9a-f]{32}$
 ai-site-builder ALL=(root) NOPASSWD: /usr/local/sbin/ai-site-builder-code ""

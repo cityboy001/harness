@@ -84,7 +84,8 @@ def publish(login, bind_address, archive, release, digest):
                 channel.shutdown_write()
                 with channel.makefile("rb") as output:
                     for line in output:
-                        print(line.decode("utf-8", errors="replace"), end="", flush=True)
+                        sys.stdout.buffer.write(line)
+                        sys.stdout.buffer.flush()
                 if channel.recv_exit_status() != 0:
                     raise RuntimeError(f"Remote release {release} failed. See the server output above.")
 
