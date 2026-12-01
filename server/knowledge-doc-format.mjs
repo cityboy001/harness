@@ -9,10 +9,11 @@ function editorSchema() {
     import('@tiptap/extension-document'),
     import('@tiptap/starter-kit'),
     import('@yiitap/vue')
-  ]).then(([{ getSchema }, { default: Document }, { default: StarterKit }, { OStarterKit }]) => getSchema([
+  ]).then(([{ getSchema }, { default: Document }, { default: StarterKit }, { OStarterKit, Image }]) => getSchema([
     Document,
     StarterKit.configure({ document: false, codeBlock: false, horizontalRule: false, link: false, blockquote: false }),
-    ...OStarterKit.configure({ UniqueID: false })
+    ...OStarterKit.configure({ UniqueID: false }),
+    Image.configure({ allowBase64: false })
   ]));
 }
 
@@ -24,6 +25,7 @@ export const richTextBlockGuide = [
   'bulletList、orderedList 的子节点为 listItem，taskList 的子节点为 taskItem。每项以 paragraph 开头，可含嵌套块。orderedList 支持 attrs.start 和 type，taskItem 用 attrs.checked 布尔值。',
   '表格用 table-wrapper 包含 table，table 包含 tableRow，行内用 tableHeader 或 tableCell，单元格内放 paragraph 等块。单元格支持 colspan、rowspan、colwidth、align 和 background。',
   '文字 marks 支持 bold、italic、strike、underline、code、subscript、superscript。link 使用 attrs.href，可选 title；行内 code 不能与其他 marks 叠加。',
+  '图片使用 image 节点，attrs.src 是图片地址，可选 alt、title、width、height；编辑附近的文字时保留图片节点和原有地址。',
   'textStyle 的 attrs 可同时包含 color、backgroundColor、fontFamily；highlight 的 attrs.color 是高亮颜色。颜色优先用十六进制。只给需着色的 text 节点添加标记。',
   '带颜色的文字示例 {"type":"text","text":"重点","marks":[{"type":"bold"},{"type":"textStyle","attrs":{"color":"#c0392b"}}]}。'
 ].join('\n');

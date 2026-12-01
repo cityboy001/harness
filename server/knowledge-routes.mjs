@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
+import { imageSize } from 'image-size';
 import { PublicError } from './models.mjs';
 import {
   imageExtensions,
@@ -17,10 +18,27 @@ import {
   supplementPdfText
 } from './knowledge.mjs';
 import { prepareKnowledgeImage } from './knowledge-image.mjs';
+import { knowledgeInlineImageIds, removeKnowledgeInlineImageBlobs, staleKnowledgeInlineImages } from './knowledge-inline-images.mjs';
 import { quickSearchKnowledgeNodes, searchKnowledgeFiles } from './knowledge-rag.mjs';
 
 const nodeColumns = 'id, parent_id, node_type, name, ext, mime, size, state, chunk_count, error, created, updated';
 const defaultDocJson = JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] });
+const imageExtByType = {
+  png: ['.png'], jpg: ['.jpg', '.jpeg'], webp: ['.webp'], gif: ['.gif'], bmp: ['.bmp']
+};
+
+async function validateInlineImage(ext, bytes) {
+  try {
+    const image = imageSize(bytes);
+    if (!image.width || !image.height || !imageExtByType[image.type]?.includes(ext)) {
+      throw new PublicError(422, '图片内容与文件格式不匹配，请重新选择图片。');
+    }
+    await prepareKnowledgeImage(bytes);
+  } catch (error) {
+    if (error instanceof PublicError) throw error;
+    throw new PublicError(422, '无法读取这张图片，请重新选择 PNG、JPEG、WebP、GIF 或 BMP 文件。');
+  }
+}
 
 function validateNodeName(value, label = '名称', max = 180) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -80,7 +98,7 @@ export function registerKnowledgeRoutes(app, {
 
   function collectSubtree(projectId, rootNodeId) {
     const rows = store.all(
-      'SELECT id, parent_id, blob_path FROM knowledge_nodes WHERE project_id = ?',
+      'SELECT id, parent_id, blob_path, node_type, inline_doc_id FROM knowledge_nodes WHERE project_id = ?',
       projectId
     );
     const childrenMap = new Map();
@@ -104,6 +122,13 @@ export function registerKnowledgeRoutes(app, {
           visited.add(childId);
           queue.push(childId);
         }
+      }
+    }
+    const subtreeDocuments = new Set(collected.filter(node => node.node_type === 'doc').map(node => node.id));
+    for (const node of rows) {
+      if (node.inline_doc_id && subtreeDocuments.has(node.inline_doc_id) && !visited.has(node.id)) {
+        visited.add(node.id);
+        collected.push(node);
       }
     }
     return collected;
@@ -204,7 +229,7 @@ export function registerKnowledgeRoutes(app, {
       const slots = knowledgeConcurrentParseLimit - count;
       if (slots > 0) {
         const legacyImages = store.all(
-          "SELECT id, name, blob_path FROM knowledge_nodes WHERE project_id = ? AND node_type = 'file' AND ext = '.png' AND state = 'ready' AND image_ocr = 0 AND coalesce(content_md, '') = '' LIMIT ?",
+          "SELECT id, name, blob_path FROM knowledge_nodes WHERE project_id = ? AND node_type = 'file' AND inline_doc_id IS NULL AND ext = '.png' AND state = 'ready' AND image_ocr = 0 AND coalesce(content_md, '') = '' LIMIT ?",
           project.id, slots
         );
         for (const node of legacyImages) void startImageOcr(node, project.id);
@@ -212,7 +237,7 @@ export function registerKnowledgeRoutes(app, {
     }
     const nodes = store.all(
       `SELECT ${nodeColumns} FROM knowledge_nodes
-       WHERE project_id = ?
+       WHERE project_id = ? AND inline_doc_id IS NULL
        ORDER BY CASE WHEN node_type = 'folder' THEN 0 ELSE 1 END, updated DESC, created DESC`,
       project.id
     );
@@ -270,7 +295,7 @@ export function registerKnowledgeRoutes(app, {
   app.get(basePath + '/items/:itemId', async (request) => {
     const project = library(request);
     const node = store.get(
-      `SELECT ${nodeColumns}, content_json, content_md FROM knowledge_nodes WHERE id = ? AND project_id = ?`,
+      `SELECT ${nodeColumns}, content_json, content_md FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id IS NULL`,
       request.params.itemId, project.id
     );
     if (!node) throw new PublicError(404, '找不到该知识库条目。');
@@ -290,7 +315,7 @@ export function registerKnowledgeRoutes(app, {
   app.patch(basePath + '/items/:itemId', async (request) => {
     const project = library(request);
     const existing = store.get(
-      `SELECT ${nodeColumns}, content_md, index_version FROM knowledge_nodes WHERE id = ? AND project_id = ?`,
+      `SELECT ${nodeColumns}, content_md, index_version FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id IS NULL`,
       request.params.itemId, project.id
     );
     if (!existing) throw new PublicError(404, '找不到该知识库条目。');
@@ -359,14 +384,22 @@ export function registerKnowledgeRoutes(app, {
       const now = Date.now();
       const nextVersion = existing.index_version + 1;
       const nextState = contentMd.trim() ? 'indexing' : 'ready';
+      const staleImages = staleKnowledgeInlineImages(store, project.id, existing.id, contentJsonRaw);
 
-      store.run(
-        `UPDATE knowledge_nodes
-         SET name = ?, content_json = ?, content_md = ?, size = ?, state = ?, error = NULL, index_version = ?, updated = ?
-         WHERE id = ?`,
-        nextName, contentJson, contentMd, size, nextState, nextVersion, now, existing.id
-      );
-      store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+      store.transaction(() => {
+        store.run(
+          `UPDATE knowledge_nodes
+           SET name = ?, content_json = ?, content_md = ?, size = ?, state = ?, error = NULL, index_version = ?, updated = ?
+           WHERE id = ?`,
+          nextName, contentJson, contentMd, size, nextState, nextVersion, now, existing.id
+        );
+        for (const image of staleImages) {
+          store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id = ?',
+            image.id, project.id, existing.id);
+        }
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', now, project.id);
+      });
+      await removeKnowledgeInlineImageBlobs(blobRoot, staleImages);
 
       if (contentMd.trim()) {
         scheduleIndex({
@@ -395,7 +428,7 @@ export function registerKnowledgeRoutes(app, {
   app.post(basePath + '/items/:itemId/reindex', async (request) => {
     const project = library(request);
     const node = store.get(
-      'SELECT id, node_type, name, content_md, index_version, ext, blob_path, state, image_ocr FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      'SELECT id, node_type, name, content_md, index_version, ext, blob_path, state, image_ocr FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id IS NULL',
       request.params.itemId, project.id
     );
     if (!node || node.node_type === 'folder') throw new PublicError(404, '找不到可重建索引的文件或文档。');
@@ -434,7 +467,7 @@ export function registerKnowledgeRoutes(app, {
   app.delete(basePath + '/items/:itemId', async (request) => {
     const project = library(request);
     const target = store.get(
-      'SELECT id FROM knowledge_nodes WHERE id = ? AND project_id = ?',
+      'SELECT id FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id IS NULL',
       request.params.itemId, project.id
     );
     if (!target) throw new PublicError(404, '找不到要删除的条目。');
@@ -584,6 +617,85 @@ export function registerKnowledgeRoutes(app, {
   // 上传原始文件到指定目录（支持拖拽直传）
   app.register(async (upload) => {
     upload.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
+    upload.post(basePath + '/items/:itemId/images', {
+      bodyLimit: knowledgeUploadLimit,
+      onRequest: async (request) => {
+        const project = library(request);
+        limit('knowledge-upload:' + project.user_id, 60, 3600000);
+      }
+    }, async (request, reply) => {
+      const project = library(request);
+      const document = store.get(
+        "SELECT id, parent_id FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'doc' AND inline_doc_id IS NULL",
+        request.params.itemId, project.id
+      );
+      if (!document) throw new PublicError(404, '找不到可插入图片的自建文档。');
+      const name = validateNodeName(request.query?.name, '图片文件名', 180);
+      const ext = knowledgeFileType(name);
+      if (!imageExtensions.has(ext)) throw new PublicError(415, '只支持 PNG、JPEG、WebP、GIF 或 BMP 图片。');
+      const bytes = request.body;
+      if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > knowledgeUploadLimit) {
+        throw new PublicError(413, '图片文件超过大小限制或为空。');
+      }
+      await validateInlineImage(ext, bytes);
+
+      const total = store.get('SELECT count(*) AS total FROM knowledge_nodes WHERE project_id = ?', project.id).total;
+      if (total >= knowledgeNodeLimit) throw new PublicError(409, `单个知识库最多保存 ${knowledgeNodeLimit} 个节点。`);
+
+      const id = newId();
+      const relativePath = join(project.id, id);
+      const fullPath = safeBlobPath(blobRoot, relativePath);
+      const now = Date.now();
+      store.run(
+        `INSERT INTO knowledge_nodes (id, project_id, parent_id, inline_doc_id, node_type, name, ext, mime, size, blob_path, state, created, updated)
+         VALUES (?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, 'uploading', ?, ?)`,
+        id, project.id, document.id, document.id, name, ext, knowledgeMimeType(ext), bytes.length, relativePath, now, now
+      );
+
+      try {
+        await mkdir(join(blobRoot, project.id), { recursive: true });
+        await writeFile(fullPath, bytes);
+        const saved = store.run(
+          "UPDATE knowledge_nodes SET state = 'ready', updated = ? WHERE id = ? AND project_id = ? AND inline_doc_id = ?",
+          Date.now(), id, project.id, document.id
+        );
+        if (!saved.changes) throw new PublicError(404, '文档已删除，无法保存图片。');
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+        const src = root + '/projects/' + encodeURIComponent(project.id) + '/knowledge/items/' + encodeURIComponent(id) + '/raw';
+        return reply.code(201).send({ id, name, mime: knowledgeMimeType(ext), size: bytes.length, src });
+      } catch (error) {
+        store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ?', id, project.id);
+        await rm(fullPath, { force: true });
+        if (error instanceof PublicError) throw error;
+        throw new PublicError(502, '图片上传失败，请稍后重试。');
+      }
+    });
+    upload.delete(basePath + '/items/:itemId/images/:imageId', async (request) => {
+      const project = library(request);
+      const document = store.get(
+        "SELECT id, content_json FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'doc' AND inline_doc_id IS NULL",
+        request.params.itemId, project.id
+      );
+      if (!document) throw new PublicError(404, '找不到当前文档。');
+      const image = store.get(
+        "SELECT id, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id = ? AND node_type = 'file'",
+        request.params.imageId, project.id, document.id
+      );
+      if (!image) throw new PublicError(404, '找不到该文档图片。');
+      let referenced;
+      try {
+        referenced = knowledgeInlineImageIds(JSON.parse(document.content_json), project.id);
+      } catch {
+        throw new PublicError(409, '文档正在更新，请稍后再删除图片。');
+      }
+      if (referenced.has(image.id)) throw new PublicError(409, '请先从正文移除该图片并保存，再删除图片文件。');
+      store.transaction(() => {
+        store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id = ?', image.id, project.id, document.id);
+        store.run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), project.id);
+      });
+      await removeKnowledgeInlineImageBlobs(blobRoot, [image]);
+      return { ok: true };
+    });
     upload.post(basePath + '/image-search', { bodyLimit: knowledgeUploadLimit }, async (request) => {
       const project = library(request);
       limit('knowledge-search:' + project.user_id, 60, 600000);

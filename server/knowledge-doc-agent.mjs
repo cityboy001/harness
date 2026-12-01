@@ -1,6 +1,7 @@
 import { PublicError } from './models.mjs';
 import { indexKnowledgeNode } from './knowledge.mjs';
 import { richTextBlockGuide, validateRichTextBlocks } from './knowledge-doc-format.mjs';
+import { removeKnowledgeInlineImageBlobs, staleKnowledgeInlineImages } from './knowledge-inline-images.mjs';
 
 function plainText(node) {
   if (node.type === 'text') return node.text ?? '';
@@ -13,7 +14,7 @@ function plainText(node) {
   return text;
 }
 
-export function createKnowledgeDocumentTools({ store, projectId, documentId, selection, vectorStore, embedder, newId, signal, onProgress }) {
+export function createKnowledgeDocumentTools({ store, projectId, documentId, selection, vectorStore, embedder, newId, signal, onProgress, blobRoot }) {
   const original = store.get("SELECT * FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'doc'", documentId, projectId);
   if (!original) throw new PublicError(404, '找不到可编辑的当前文档。');
   let draft;
@@ -79,13 +80,19 @@ export function createKnowledgeDocumentTools({ store, projectId, documentId, sel
       const text = plainText(draft).trim();
       const json = JSON.stringify(draft);
       const now = Date.now();
+      const staleImages = staleKnowledgeInlineImages(store, projectId, documentId, draft);
       store.transaction(() => {
         const current = store.get('SELECT index_version, content_json, name FROM knowledge_nodes WHERE id = ? AND project_id = ?', documentId, projectId);
         if (!current || current.index_version !== original.index_version || current.content_json !== original.content_json || current.name !== original.name) throw new PublicError(409, '文档已被修改，本次 Agent 编辑未保存。请刷新后重试。');
         store.run('UPDATE knowledge_nodes SET name = ?, content_json = ?, content_md = ?, size = ?, state = ?, error = NULL, index_version = ?, updated = ? WHERE id = ? AND project_id = ?',
           title, json, text, Buffer.byteLength(text || json), text ? 'indexing' : 'ready', original.index_version + 1, now, documentId, projectId);
+        for (const image of staleImages) {
+          store.run('DELETE FROM knowledge_nodes WHERE id = ? AND project_id = ? AND inline_doc_id = ?',
+            image.id, projectId, documentId);
+        }
         store.run('UPDATE projects SET updated = ? WHERE id = ?', now, projectId);
       });
+      await removeKnowledgeInlineImageBlobs(blobRoot, staleImages);
       onProgress?.('文档已保存，正在更新索引…');
       await indexKnowledgeNode({ store, vectorStore, embedder, newId, projectId, nodeId: documentId,
         name: title, text, expectedVersion: original.index_version + 1 }).catch(() => {

@@ -121,6 +121,7 @@ export function openStore(root, encryptionKey) {
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL REFERENCES knowledge_projects(project_id) ON DELETE CASCADE,
       parent_id TEXT REFERENCES knowledge_nodes(id) ON DELETE CASCADE,
+      inline_doc_id TEXT REFERENCES knowledge_nodes(id) ON DELETE CASCADE,
       node_type TEXT NOT NULL CHECK(node_type IN ('folder', 'doc', 'file')),
       name TEXT NOT NULL,
       ext TEXT,
@@ -199,6 +200,8 @@ export function openStore(root, encryptionKey) {
   }
   const knowledgeColumns = new Set(db.prepare('PRAGMA table_info(knowledge_nodes)').all().map(({ name }) => name));
   if (!knowledgeColumns.has('image_ocr')) db.exec('ALTER TABLE knowledge_nodes ADD COLUMN image_ocr INTEGER NOT NULL DEFAULT 0');
+  if (!knowledgeColumns.has('inline_doc_id')) db.exec('ALTER TABLE knowledge_nodes ADD COLUMN inline_doc_id TEXT REFERENCES knowledge_nodes(id) ON DELETE CASCADE');
+  db.exec('CREATE INDEX IF NOT EXISTS knowledge_inline_images ON knowledge_nodes(inline_doc_id)');
   const chatColumns = new Set(db.prepare('PRAGMA table_info(project_chats)').all().map(({ name }) => name));
   if (!chatColumns.has('document_id')) {
     db.exec(`BEGIN IMMEDIATE;

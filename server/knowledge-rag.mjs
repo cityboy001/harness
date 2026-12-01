@@ -19,7 +19,7 @@ export function resolveScopedNodes(store, projectId, folderId = null, { includeU
   const contentColumn = includeContent ? ', content_md' : '';
   const allNodes = store.all(
     `SELECT id, parent_id, node_type, name, ext, state, size, updated, chunk_count${contentColumn}
-     FROM knowledge_nodes WHERE project_id = ?`,
+     FROM knowledge_nodes WHERE project_id = ? AND inline_doc_id IS NULL`,
     projectId
   );
   const byId = new Map(allNodes.map((node) => [node.id, node]));

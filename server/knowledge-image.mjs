@@ -44,7 +44,7 @@ export function makeKnowledgeImageLoader(store, blobRoot) {
   const root = resolve(blobRoot);
   return async (projectId, nodeId) => {
     const node = store.get(
-      "SELECT ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'file'",
+      "SELECT ext, blob_path FROM knowledge_nodes WHERE id = ? AND project_id = ? AND node_type = 'file' AND inline_doc_id IS NULL",
       nodeId, projectId
     );
     if (!node?.blob_path || !imageExtensions.has(node.ext)) return null;

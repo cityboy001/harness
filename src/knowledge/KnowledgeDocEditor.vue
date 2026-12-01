@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { Check, CircleAlert, LoaderCircle, Quote, RefreshCw, Save } from 'lucide-vue-next';
-import { DefaultBubble, OStarterKit, YiiEditor } from '@yiitap/vue';
+import { Check, CircleAlert, ImagePlus, LoaderCircle, Quote, RefreshCw, Save } from 'lucide-vue-next';
+import { DefaultBubble, Image, OStarterKit, YiiEditor } from '@yiitap/vue';
 import type { Editor } from '@yiitap/vue';
 import '@yiitap/vue/dist/vue.css';
 import KnowledgeHitBanner from './KnowledgeHitBanner.vue';
 import { clearSourceMark, findSourceText, markSourceText, sourceAnchors } from './source-location';
-import { api, message, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeDocumentSelection } from '../api';
+import { api, message, uploadFile, type KnowledgeNode, type KnowledgeNodeDetail, type KnowledgeDocumentSelection } from '../api';
 
 const props = defineProps<{
   projectId: string;
@@ -26,6 +26,8 @@ const emit = defineEmits<{
 
 const title = ref(props.node.name);
 const saving = ref(false);
+const imageUploading = ref(false);
+const imageUploadError = ref('');
 const dirty = ref(false);
 const saveError = ref('');
 const lastSavedAt = ref(props.node.updated);
@@ -33,7 +35,22 @@ const sourceMiss = ref(false);
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let editorInstance: Editor | null = null;
 let saveInFlight: Promise<void> | undefined;
+let imageUploadInFlight: Promise<void> | undefined;
 let editRevision = 0;
+let componentAlive = true;
+const imageFilePicker = ref<HTMLInputElement>();
+
+interface UploadedKnowledgeImage { id: string; src: string; name: string }
+
+const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const imageExtensionByMime: Record<string, string> = {
+  'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg',
+  'image/webp': '.webp', 'image/gif': '.gif', 'image/bmp': '.bmp'
+};
+const mimeByImageExtension: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp'
+};
 
 function parseInitialJson(raw: string | null): Record<string, unknown> {
   if (!raw) return { type: 'doc', content: [{ type: 'paragraph' }] };
@@ -92,9 +109,10 @@ const editorOptions = computed(() => ({
     addMenuOptions: null
   },
   pageView: 'page',
-  extensions: OStarterKit.configure({
-    UniqueID: false
-  })
+  extensions: [
+    ...OStarterKit.configure({ UniqueID: false }),
+    Image.configure({ allowBase64: false })
+  ]
 }));
 
 function extractMarkdown(editor: Editor): string {
@@ -136,7 +154,7 @@ async function locateEditorHit() {
 
 function onEditorCreate(editor: Editor) {
   editorInstance = editor;
-  editor.setEditable(!props.agentBusy, false);
+  updateEditorEditable();
   void locateEditorHit();
 }
 
@@ -150,6 +168,7 @@ function onTitleInput() {
 }
 
 async function persistNow() {
+  if (imageUploadInFlight) await imageUploadInFlight;
   if (saveInFlight) {
     await saveInFlight;
     if (!dirty.value || saveError.value) return;
@@ -187,6 +206,99 @@ async function saveDocument() {
   }
 }
 
+function updateEditorEditable() {
+  editorInstance?.setEditable(!props.agentBusy && !imageUploading.value, false);
+}
+
+function normalizedImageFile(file: File, index: number): File {
+  const originalName = file.name.trim();
+  const nameExtension = originalName.match(/\.(png|jpe?g|webp|gif|bmp)$/i)?.[0].toLowerCase();
+  const extension = imageExtensionByMime[file.type.toLowerCase()] ?? nameExtension;
+  if (!extension || !imageExtensions.has(extension)) {
+    throw new Error('只支持 PNG、JPEG、WebP、GIF 或 BMP 图片。');
+  }
+  const stem = originalName.replace(/\.[^.]*$/, '').replace(/[\/\\\u0000-\u001f\u007f]/g, '_').trim().slice(0, 160);
+  const name = (stem || `粘贴图片-${Date.now()}-${index + 1}`) + extension;
+  return new File([file], name, { type: file.type || mimeByImageExtension[extension] });
+}
+
+async function uploadAndInsertImages(files: File[]) {
+  if (!files.length || !editorInstance || props.agentBusy) return;
+  imageUploading.value = true;
+  imageUploadError.value = '';
+  saveError.value = '';
+  updateEditorEditable();
+  const uploaded: UploadedKnowledgeImage[] = [];
+  const docPath = `projects/${encodeURIComponent(props.projectId)}/knowledge/items/${encodeURIComponent(props.node.id)}`;
+  try {
+    if (saveInFlight) await saveInFlight;
+    for (const [index, original] of files.entries()) {
+      const file = normalizedImageFile(original, index);
+      const image = await uploadFile<UploadedKnowledgeImage>(
+        `${docPath}/images?name=${encodeURIComponent(file.name)}`,
+        file,
+        () => {}
+      );
+      uploaded.push(image);
+    }
+    if (!componentAlive || !editorInstance) throw new Error('文档已关闭，图片没有插入。');
+    const inserted = editorInstance.chain().focus().insertContent(uploaded.map(image => ({
+      type: 'image', attrs: { src: image.src, alt: image.name, title: image.name }
+    }))).run();
+    if (!inserted) throw new Error('图片已上传，但没有插入到正文中，请重试。');
+    imageUploadError.value = '';
+  } catch (cause) {
+    await Promise.allSettled(uploaded.map(image => api(
+      `${docPath}/images/${encodeURIComponent(image.id)}`,
+      'DELETE'
+    )));
+    if (componentAlive) imageUploadError.value = message(cause);
+  } finally {
+    imageUploading.value = false;
+    updateEditorEditable();
+  }
+}
+
+function insertImages(files: File[]) {
+  if (imageUploadInFlight) return imageUploadInFlight;
+  const task = uploadAndInsertImages(files);
+  const wrapped = task.finally(() => {
+    if (imageUploadInFlight === wrapped) imageUploadInFlight = undefined;
+  });
+  imageUploadInFlight = wrapped;
+  return wrapped;
+}
+
+function onEditorPaste(event: ClipboardEvent) {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  const files = new Set<File>();
+  for (const item of Array.from(clipboard.items)) {
+    if (item.kind === 'file' && item.type.toLowerCase().startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) files.add(file);
+    }
+  }
+  for (const file of Array.from(clipboard.files)) {
+    if (file.type.toLowerCase().startsWith('image/')) files.add(file);
+  }
+  if (!files.size) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (props.agentBusy || imageUploading.value) {
+    imageUploadError.value = '请等当前操作完成后再插入图片。';
+    return;
+  }
+  void insertImages([...files]);
+}
+
+function onImageFilesSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = '';
+  void insertImages(files);
+}
+
 function onKeydown(event: KeyboardEvent) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
@@ -198,7 +310,7 @@ watch(() => props.node.name, (next) => {
   if (!dirty.value && next !== title.value) title.value = next;
 });
 
-watch(() => props.agentBusy, (busy) => editorInstance?.setEditable(!busy, false));
+watch(() => props.agentBusy, updateEditorEditable);
 watch(() => props.node.content_json, (raw) => {
   if (!editorInstance || dirty.value || saving.value || !raw) return;
   const content = parseInitialJson(raw);
@@ -209,6 +321,8 @@ watch(() => props.node.content_json, (raw) => {
 
 defineExpose({
   async flush(selection?: KnowledgeDocumentSelection) {
+    if (imageUploadInFlight) await imageUploadInFlight;
+    if (imageUploadError.value) throw new Error(imageUploadError.value);
     if (selection && (!editorInstance || selection.to > editorInstance.state.doc.content.size
       || editorInstance.state.doc.textBetween(selection.from, selection.to, '\n\n') !== selection.text)) {
       throw new Error('引用的文字位置已变化，请重新选择后再发送。');
@@ -228,6 +342,7 @@ watch([() => props.highlightText, () => props.sourceExcerpt], () => {
 });
 
 onBeforeUnmount(() => {
+  componentAlive = false;
   clearSourceMark();
   window.removeEventListener('keydown', onKeydown);
   if (saveTimer) clearTimeout(saveTimer);
@@ -237,6 +352,7 @@ onBeforeUnmount(() => {
 });
 
 const statusText = computed(() => {
+  if (imageUploading.value) return '正在上传图片…';
   if (saving.value) return '正在保存…';
   if (dirty.value) return '有未保存修改';
   if (props.node.state === 'indexing') return '正在切片并更新向量索引…';
@@ -250,14 +366,24 @@ const statusText = computed(() => {
   <div class="kb-doc-editor">
     <div class="kb-doc-toolbar">
       <div class="kb-doc-status">
-        <LoaderCircle v-if="saving || node.state === 'indexing'" :size="14" class="spin" />
-        <CircleAlert v-else-if="node.state === 'failed' || saveError" :size="14" class="danger-text" />
+        <LoaderCircle v-if="saving || imageUploading || node.state === 'indexing'" :size="14" class="spin" />
+        <CircleAlert v-else-if="node.state === 'failed' || saveError || imageUploadError" :size="14" class="danger-text" />
         <Check v-else :size="14" class="kb-ok-icon" />
-        <span>{{ saveError || statusText }}</span>
+        <span>{{ imageUploadError || saveError || statusText }}</span>
         <span v-if="node.error && node.state === 'failed'" class="kb-row-error">（{{ node.error }}）</span>
       </div>
 
       <div class="kb-doc-actions">
+        <button
+          type="button"
+          class="quiet"
+          aria-label="上传图片"
+          title="上传图片或粘贴图片到正文"
+          :disabled="agentBusy || imageUploading || saving"
+          @click="imageFilePicker?.click()"
+        >
+          <ImagePlus :size="14" /> 上传图片
+        </button>
         <button
           v-if="node.state === 'failed'"
           type="button"
@@ -266,7 +392,7 @@ const statusText = computed(() => {
         >
           <RefreshCw :size="14" /> 重新索引
         </button>
-        <button type="button" class="primary" :disabled="saving || agentBusy" @click="persistNow">
+        <button type="button" class="primary" :disabled="saving || imageUploading || agentBusy" @click="persistNow">
           <Save :size="14" /> 保存
         </button>
       </div>
@@ -292,8 +418,18 @@ const statusText = computed(() => {
         @input="onTitleInput"
       >
       <div class="kb-yiitap-wrap">
+        <input
+          ref="imageFilePicker"
+          class="kb-image-file-input"
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
+          multiple
+          aria-label="选择要插入的图片"
+          @change="onImageFilesSelected"
+        >
         <YiiEditor
           v-bind="editorOptions"
+          @paste.capture="onEditorPaste"
           @create="onEditorCreate"
           @update="onEditorUpdate"
         />

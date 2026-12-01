@@ -613,6 +613,7 @@ button.kb-highlight-dismiss:hover { background: #fef3c7; }
 .kb-yiitap-wrap {
   width: 100%; max-width: calc(820px + var(--kb-doc-gutter) * 2); margin: 0 auto; min-height: 460px;
 }
+.kb-image-file-input { display: none; }
 /* 覆盖 @yiitap/vue 默认横向 flex，使主工具栏与正文纵向排列并自适应换行 */
 .kb-yiitap-wrap .yiitap {
   display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
@@ -632,6 +633,7 @@ button.kb-highlight-dismiss:hover { background: #fef3c7; }
 .kb-yiitap-wrap .editor-content { width: 100%; padding: 8px 0 32px; font-size: 15px; }
 .kb-yiitap-wrap .ProseMirror { min-height: 420px; padding-inline: var(--kb-doc-gutter); line-height: 1.75; }
 .kb-yiitap-wrap .ProseMirror p { text-align: left; }
+.kb-yiitap-wrap .ProseMirror img { display: block; max-width: 100%; height: auto; margin-block: 12px; }
 
 /* 上传文件多格式只读预览 */
 .kb-file-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
