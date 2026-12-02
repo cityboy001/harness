@@ -680,6 +680,7 @@ test('the Agent can read a test SQLite copy and its writes never change publishe
   });
   cookie = (await request('POST', 'register', { name: 'preview-data-owner', password: 'preview-data-test' })).headers['set-cookie'].split(';')[0];
   const path = 'projects/' + (await request('POST', 'projects', { name: '预览数据库' })).json().id;
+  assert.equal((await request('GET', path + '/data')).statusCode, 409);
   async function generate(prompt, modelId) {
     const started = await request('POST', path + '/generate', { prompt, modelId });
     assert.equal(started.statusCode, 202, started.body);
@@ -695,6 +696,8 @@ test('the Agent can read a test SQLite copy and its writes never change publishe
     assert.fail('Generation did not finish');
   }
   const { project } = await generate('生成待办网站', 'demo');
+  const dataPath = path + '/data?revision=' + project.revision;
+  assert.deepEqual((await request('GET', dataPath)).json().collections, []);
   for (const title of ['仅模型可读的第一条', '仅模型可读的第二条']) {
     const result = await request('POST', path + '/preview/request', {
       revision: project.revision, method: 'POST', path: '/api/tasks', body: { title }
@@ -711,6 +714,20 @@ test('the Agent can read a test SQLite copy and its writes never change publishe
   assert.throws(() => inspectPreviewData(directory, project.revision, { sql: 'DELETE FROM records' }), /只支持/);
   assert.throws(() => inspectPreviewData(directory, '../platform', {}), /没有可查看/);
   assert.deepEqual(inspectPreviewData(directory, project.revision, { collection: 'tasks' }).records.map(row => row.title), titles);
+  assert.equal((await request('POST', path + '/preview/stop')).statusCode, 200);
+  const collections = await request('GET', dataPath);
+  assert.equal(collections.headers['cache-control'], 'no-store');
+  assert.deepEqual(collections.json().collections, [{ name: 'tasks', recordCount: 2 }]);
+  const records = (await request('GET', dataPath + '&collection=tasks&offset=1')).json();
+  assert.equal(records.totalRecords, 2);
+  assert.equal(records.nextOffset, null);
+  assert.deepEqual(records.fields.find(field => field.name === 'title').types, ['string']);
+  assert.deepEqual(records.records.map(row => row.title), [titles[1]]);
+  assert.equal((await request('GET', dataPath + '&offset=1')).statusCode, 400);
+  assert.equal((await request('GET', path + '/data?revision=' + '0'.repeat(32))).statusCode, 409);
+  assert.equal((await app.inject({ url: '/api/' + dataPath })).statusCode, 401);
+  cookie = (await request('POST', 'register', { name: 'preview-data-other', password: 'preview-data-test' })).headers['set-cookie'].split(';')[0];
+  assert.equal((await request('GET', dataPath)).statusCode, 404);
 });
 
 test('the agent opens and closes the workspace preview without changing the published revision', async t => {

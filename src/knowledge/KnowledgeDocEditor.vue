@@ -41,8 +41,10 @@ let componentAlive = true;
 const imageFilePicker = ref<HTMLInputElement>();
 
 interface UploadedKnowledgeImage { id: string; src: string; name: string }
+interface ImageInsertionRange { from: number; to: number }
 
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const maxInlineImageBytes = 30 * 1024 * 1024;
 const imageExtensionByMime: Record<string, string> = {
   'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg',
   'image/webp': '.webp', 'image/gif': '.gif', 'image/bmp': '.bmp'
@@ -210,19 +212,82 @@ function updateEditorEditable() {
   editorInstance?.setEditable(!props.agentBusy && !imageUploading.value, false);
 }
 
-function normalizedImageFile(file: File, index: number): File {
+function normalizeImageFile(file: File, index: number): File {
   const originalName = file.name.trim();
+  const mime = file.type.toLowerCase();
   const nameExtension = originalName.match(/\.(png|jpe?g|webp|gif|bmp)$/i)?.[0].toLowerCase();
-  const extension = imageExtensionByMime[file.type.toLowerCase()] ?? nameExtension;
+  const extension = imageExtensionByMime[mime] ?? nameExtension;
   if (!extension || !imageExtensions.has(extension)) {
     throw new Error('只支持 PNG、JPEG、WebP、GIF 或 BMP 图片。');
   }
-  const stem = originalName.replace(/\.[^.]*$/, '').replace(/[\/\\\u0000-\u001f\u007f]/g, '_').trim().slice(0, 160);
+  if (!file.size) throw new Error('图片内容为空，请重新复制或选择图片。');
+  if (file.size > maxInlineImageBytes) throw new Error('单张图片不能超过 30 MB。');
+
+  const cleanedName = originalName.replace(/[\/\\\u0000-\u001f\u007f]/g, '_').slice(0, 180);
+  const genericName = /^(?:image|blob|screenshot)(?:\.[^.]+)?$/i.test(cleanedName);
+  const stem = genericName ? '' : cleanedName.replace(/\.[^.]*$/, '').trim().slice(0, 160);
   const name = (stem || `粘贴图片-${Date.now()}-${index + 1}`) + extension;
-  return new File([file], name, { type: file.type || mimeByImageExtension[extension] });
+  return new File([file], name, { type: mimeByImageExtension[extension] });
 }
 
-async function uploadAndInsertImages(files: File[]) {
+function imageFilesFromHtml(clipboard: DataTransfer): File[] {
+  const html = clipboard.getData('text/html');
+  if (!html || typeof DOMParser === 'undefined') return [];
+
+  const document = new DOMParser().parseFromString(html, 'text/html');
+  const images: File[] = [];
+  for (const image of Array.from(document.images)) {
+    const source = image.getAttribute('src') ?? '';
+    const comma = source.indexOf(',');
+    if (comma < 0) continue;
+    const header = source.slice(0, comma);
+    if (!/^data:image\/[^;,]+(?:;[^,]*)?;base64$/i.test(header)) continue;
+    const mime = header.match(/^data:(image\/[^;]+)/i)?.[1]?.toLowerCase();
+    const extension = mime ? imageExtensionByMime[mime] : undefined;
+    if (!mime || !extension) continue;
+
+    const payload = source.slice(comma + 1).replace(/\s/g, '');
+    if (payload.length > Math.ceil(maxInlineImageBytes * 4 / 3) + 8) {
+      throw new Error('单张图片不能超过 30 MB。');
+    }
+    let binary: string;
+    try {
+      binary = atob(payload);
+    } catch {
+      throw new Error('剪贴板中的图片数据无效，请重新复制图片。');
+    }
+    if (!binary.length) continue;
+    const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+    images.push(new File([bytes], `粘贴图片-${Date.now()}-${images.length + 1}${extension}`, { type: mime }));
+  }
+  return images;
+}
+
+function imageFilesFromClipboard(clipboard: DataTransfer): File[] {
+  const fromItems: File[] = [];
+  for (const item of Array.from(clipboard.items)) {
+    if (item.kind !== 'file') continue;
+    const file = item.getAsFile();
+    if (!file) continue;
+    const itemMime = item.type.toLowerCase();
+    const fileMime = file.type.toLowerCase();
+    if (fileMime.startsWith('image/')) fromItems.push(file);
+    else if (itemMime.startsWith('image/')) fromItems.push(new File([file], file.name, { type: itemMime }));
+  }
+  if (fromItems.length) return fromItems;
+
+  const fromFiles = Array.from(clipboard.files).filter(file => file.type.toLowerCase().startsWith('image/'));
+  if (fromFiles.length) return fromFiles;
+  return imageFilesFromHtml(clipboard);
+}
+
+function currentImageInsertionRange(): ImageInsertionRange | null {
+  if (!editorInstance) return null;
+  const { from, to } = editorInstance.state.selection;
+  return { from, to };
+}
+
+async function uploadAndInsertImages(files: File[], range: ImageInsertionRange) {
   if (!files.length || !editorInstance || props.agentBusy) return;
   imageUploading.value = true;
   imageUploadError.value = '';
@@ -230,10 +295,11 @@ async function uploadAndInsertImages(files: File[]) {
   updateEditorEditable();
   const uploaded: UploadedKnowledgeImage[] = [];
   const docPath = `projects/${encodeURIComponent(props.projectId)}/knowledge/items/${encodeURIComponent(props.node.id)}`;
+  let refocusEditor = false;
   try {
     if (saveInFlight) await saveInFlight;
     for (const [index, original] of files.entries()) {
-      const file = normalizedImageFile(original, index);
+      const file = normalizeImageFile(original, index);
       const image = await uploadFile<UploadedKnowledgeImage>(
         `${docPath}/images?name=${encodeURIComponent(file.name)}`,
         file,
@@ -242,11 +308,13 @@ async function uploadAndInsertImages(files: File[]) {
       uploaded.push(image);
     }
     if (!componentAlive || !editorInstance) throw new Error('文档已关闭，图片没有插入。');
-    const inserted = editorInstance.chain().focus().insertContent(uploaded.map(image => ({
+    if (range.to > editorInstance.state.doc.content.size) throw new Error('文档内容已变化，请重新粘贴图片。');
+    const inserted = editorInstance.commands.insertContentAt(range, uploaded.map(image => ({
       type: 'image', attrs: { src: image.src, alt: image.name, title: image.name }
-    }))).run();
+    })));
     if (!inserted) throw new Error('图片已上传，但没有插入到正文中，请重试。');
     imageUploadError.value = '';
+    refocusEditor = true;
   } catch (cause) {
     await Promise.allSettled(uploaded.map(image => api(
       `${docPath}/images/${encodeURIComponent(image.id)}`,
@@ -256,12 +324,17 @@ async function uploadAndInsertImages(files: File[]) {
   } finally {
     imageUploading.value = false;
     updateEditorEditable();
+    if (refocusEditor && componentAlive) editorInstance?.commands.focus();
   }
 }
 
-function insertImages(files: File[]) {
-  if (imageUploadInFlight) return imageUploadInFlight;
-  const task = uploadAndInsertImages(files);
+function insertImages(files: File[], range = currentImageInsertionRange()) {
+  if (imageUploadInFlight) {
+    imageUploadError.value = '请等当前图片上传完成后再插入其他图片。';
+    return imageUploadInFlight;
+  }
+  if (!range) return Promise.resolve();
+  const task = uploadAndInsertImages(files, range);
   const wrapped = task.finally(() => {
     if (imageUploadInFlight === wrapped) imageUploadInFlight = undefined;
   });
@@ -272,31 +345,30 @@ function insertImages(files: File[]) {
 function onEditorPaste(event: ClipboardEvent) {
   const clipboard = event.clipboardData;
   if (!clipboard) return;
-  const files = new Set<File>();
-  for (const item of Array.from(clipboard.items)) {
-    if (item.kind === 'file' && item.type.toLowerCase().startsWith('image/')) {
-      const file = item.getAsFile();
-      if (file) files.add(file);
-    }
+  let files: File[];
+  try {
+    files = imageFilesFromClipboard(clipboard);
+  } catch (cause) {
+    event.preventDefault();
+    event.stopPropagation();
+    imageUploadError.value = message(cause);
+    return;
   }
-  for (const file of Array.from(clipboard.files)) {
-    if (file.type.toLowerCase().startsWith('image/')) files.add(file);
-  }
-  if (!files.size) return;
+  if (!files.length) return;
   event.preventDefault();
   event.stopPropagation();
   if (props.agentBusy || imageUploading.value) {
     imageUploadError.value = '请等当前操作完成后再插入图片。';
     return;
   }
-  void insertImages([...files]);
+  void insertImages(files, currentImageInsertionRange());
 }
 
 function onImageFilesSelected(event: Event) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files ?? []);
   input.value = '';
-  void insertImages(files);
+  void insertImages(files, currentImageInsertionRange());
 }
 
 function onKeydown(event: KeyboardEvent) {

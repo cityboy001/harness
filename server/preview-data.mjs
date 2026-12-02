@@ -24,7 +24,7 @@ export const previewDataTool = {
   }
 };
 
-function readOptions(input) {
+function readOptions(input, maxCollections) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(key => !Object.hasOwn(previewDataTool.function.parameters.properties, key))) {
     throw new PublicError(400, '只支持 collection、recordId、offset 和 limit。传 {} 列出当前项目的数据集合。');
@@ -37,8 +37,9 @@ function readOptions(input) {
       input.offset !== undefined || input.limit !== undefined)) {
     throw new PublicError(400, '查单条记录时请同时提供 collection 和 recordId，省略分页参数。');
   }
-  if (!Number.isInteger(offset) || offset < 0 || offset > 1000 || !Number.isInteger(limit) || limit < 1 || limit > 20) {
-    throw new PublicError(400, 'offset 须为 0 至 1000 的整数，limit 须为 1 至 20 的整数。');
+  const maxLimit = collection ? 20 : maxCollections;
+  if (!Number.isInteger(offset) || offset < 0 || offset > 1000 || !Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+    throw new PublicError(400, 'offset 须为 0 至 1000 的整数，limit 须为 1 至 ' + maxLimit + ' 的整数。');
   }
   return { collection, recordId, offset, limit };
 }
@@ -60,8 +61,8 @@ function fieldTypes(rows) {
   return { fields: [...fields].map(([name, types]) => ({ name, types: [...types] })), fieldsTruncated };
 }
 
-export function inspectPreviewData(directory, revisionId, input) {
-  const { collection, recordId, offset, limit } = readOptions(input);
+export function inspectPreviewData(directory, revisionId, input, { maxCollections = 20 } = {}) {
+  const { collection, recordId, offset, limit } = readOptions(input, maxCollections);
   if (typeof revisionId !== 'string' || !/^[a-f0-9]{32}$/.test(revisionId)) {
     throw new PublicError(409, '当前项目还没有可查看的预览数据。');
   }

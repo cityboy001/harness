@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
-  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Ellipsis, FileCode2, FileText, LayoutGrid,
+  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, FileCode2, FileText, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
 import { ApiError, api, imageOnlyPrompt, message, type ChatAttachment, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
 import PreviewFrame from './PreviewFrame.vue';
+import ProjectDataPane from './ProjectDataPane.vue';
 import AgentRunDetails from './AgentRunDetails.vue';
 import AgentErrors from './AgentErrors.vue';
 import ChatSwitcher from './ChatSwitcher.vue';
@@ -128,7 +129,7 @@ const models = ref<Model[]>([]);
 const platform = ref<Model | null>(null);
 const selectedModel = ref('platform');
 const prompt = ref('');
-const tab = ref<'preview' | 'source'>('preview');
+const tab = ref<'preview' | 'source' | 'data'>('preview');
 const source = ref<Revision | null>(null);
 const sourceFile = ref('');
 const preview = ref<Revision | null>(null);
@@ -891,7 +892,7 @@ async function loadSource() {
     if (token === viewToken) workspaceError.value = message(error);
   }
 }
-function setTab(next: 'preview' | 'source') {
+function setTab(next: typeof tab.value) {
   tab.value = next;
   if (next === 'source' && source.value?.revision !== current.value?.revision) void loadSource();
 }
@@ -1353,6 +1354,7 @@ onUnmounted(() => {
           <div class="tabs" aria-label="结果视图">
             <button :aria-pressed="tab === 'preview'" @click="setTab('preview')"><Monitor :size="17" /> 预览</button>
             <button :aria-pressed="tab === 'source'" @click="setTab('source')"><Code2 :size="18" /> 源码</button>
+            <button :aria-pressed="tab === 'data'" @click="setTab('data')"><Database :size="16" /> 数据表</button>
           </div>
           <div v-if="tab === 'preview'" class="preview-actions">
             <span class="status" :class="current.draftRevision ? 'starting' : current.preview"><i></i>{{ starting ? '处理中' : current.revision || current.draftRevision || current.hasSavedDraft ? stateLabel(current) : '未生成' }}</span>
@@ -1364,7 +1366,8 @@ onUnmounted(() => {
             </template>
             <button v-else-if="current.revision" type="button" :disabled="starting" @click="runPreview(true)"><Play :size="15" /> 启动预览</button>
           </div>
-          <span v-else-if="source" class="source-label"><LockKeyhole :size="14" /> 只读 · 版本 {{ source.version }}</span>
+          <span v-else-if="tab === 'source' && source" class="source-label"><LockKeyhole :size="14" /> 只读 · 版本 {{ source.version }}</span>
+          <span v-else-if="tab === 'data' && current.revision" class="source-label"><LockKeyhole :size="14" /> 正式数据 · 只读</span>
         </header>
         <div v-if="tab === 'preview'" class="result-stage">
           <p v-if="previewError" class="error notice" role="alert">{{ previewError }}</p>
@@ -1377,6 +1380,7 @@ onUnmounted(() => {
             <button v-if="current.revision && !starting" @click="runPreview(true)"><Play :size="16" /> 启动预览</button>
           </div>
         </div>
+        <ProjectDataPane v-else-if="tab === 'data'" :key="current.id" :project-id="current.id" :revision="current.revision" />
         <div v-else-if="source" class="source-stage">
           <nav aria-label="项目文件">
             <span class="source-nav-label">文件</span>

@@ -648,6 +648,21 @@ export async function createApp(config) {
     const rev = revision(ownedProject(request));
     return { revision: rev.id, version: rev.version, files: JSON.parse(rev.files) };
   });
+  route('GET', '/projects/:id/data', async (request) => {
+    const item = ownedProject(request);
+    if (item.kind !== 'website') throw new PublicError(404, '该项目没有网站数据表。');
+    const { collection, offset, revision: expectedRevision } = request.query;
+    if (Object.keys(request.query).some(key => !['collection', 'offset', 'revision'].includes(key)) ||
+        (offset !== undefined && (!collection || typeof offset !== 'string' || !/^\d{1,4}$/.test(offset)))) {
+      throw new PublicError(400, '数据表查询参数无效。');
+    }
+    if (!item.active_revision) throw new PublicError(409, '请先生成一个网站版本。');
+    if (expectedRevision !== undefined && expectedRevision !== item.active_revision) {
+      throw new PublicError(409, '网站版本已更新，请刷新后重新查看数据表。');
+    }
+    const input = collection === undefined ? { limit: 1000 } : { collection, offset: Number(offset ?? 0), limit: 20 };
+    return inspectPreviewData(join(config.data, 'previews'), item.active_revision, input, { maxCollections: 1000 });
+  });
   function ownedReport(request) {
     const item = ownedProject(request);
     const report = store.get(`SELECT reports.html, reports.version FROM reports JOIN messages ON messages.id = reports.message_id
