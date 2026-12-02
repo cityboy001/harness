@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Check, CircleAlert, ImagePlus, LoaderCircle, Quote, RefreshCw, Save } from 'lucide-vue-next';
-import { DefaultBubble, Image, OStarterKit, YiiEditor } from '@yiitap/vue';
+import { DefaultBubble, ImageBubble, ImageLinkBubble, OImage, OStarterKit, YiiEditor } from '@yiitap/vue';
 import type { Editor } from '@yiitap/vue';
 import '@yiitap/vue/dist/vue.css';
 import KnowledgeHitBanner from './KnowledgeHitBanner.vue';
@@ -28,6 +28,8 @@ const title = ref(props.node.name);
 const saving = ref(false);
 const imageUploading = ref(false);
 const imageUploadError = ref('');
+const imageBubbleActive = ref(false);
+const imageLinkBubbleActive = ref(false);
 const dirty = ref(false);
 const saveError = ref('');
 const lastSavedAt = ref(props.node.updated);
@@ -96,6 +98,10 @@ const SelectionQuoteButton = markRaw(defineComponent({
 }));
 // Yiitap 运行时支持自定义菜单组件，但其 bubbleMenu 声明仍为 string[]。
 const selectionBubbleMenu = [SelectionQuoteButton, ...DefaultBubble.filter(item => item !== 'ai')] as unknown as string[];
+const activeBubbleMenu = computed((): string[] => {
+  if (!imageBubbleActive.value) return selectionBubbleMenu;
+  return imageLinkBubbleActive.value ? ImageLinkBubble : ImageBubble;
+});
 
 const editorOptions = computed(() => ({
   content: initialContent,
@@ -104,7 +110,7 @@ const editorOptions = computed(() => ({
   showMainMenu: true,
   showBubbleMenu: true,
   showFloatingMenu: false,
-  bubbleMenu: selectionBubbleMenu,
+  bubbleMenu: activeBubbleMenu.value,
   sideMenu: {
     show: true,
     add: 'menu' as const,
@@ -113,7 +119,7 @@ const editorOptions = computed(() => ({
   pageView: 'page',
   extensions: [
     ...OStarterKit.configure({ UniqueID: false }),
-    Image.configure({ allowBase64: false })
+    OImage.configure({ allowBase64: false })
   ]
 }));
 
@@ -156,8 +162,20 @@ async function locateEditorHit() {
 
 function onEditorCreate(editor: Editor) {
   editorInstance = editor;
+  updateImageBubbleMenu(editor);
   updateEditorEditable();
   void locateEditorHit();
+}
+
+function updateImageBubbleMenu(editor: Editor) {
+  const isImageActive = editor.isActive('image');
+  imageBubbleActive.value = isImageActive;
+  imageLinkBubbleActive.value = isImageActive && editor.isActive('link');
+}
+
+function onEditorTransaction({ editor }: { editor: Editor; transaction: object }) {
+  editorInstance = editor;
+  updateImageBubbleMenu(editor);
 }
 
 function onEditorUpdate({ editor }: { editor: Editor }) {
@@ -503,6 +521,7 @@ const statusText = computed(() => {
           v-bind="editorOptions"
           @paste.capture="onEditorPaste"
           @create="onEditorCreate"
+          @transaction="onEditorTransaction"
           @update="onEditorUpdate"
         />
       </div>

@@ -51,3 +51,22 @@ test('browser operation traces show the current page and keep the tab parameters
   assert.equal(log.title, '浏览器操作 · 操作页面 · details.html?tab=notes · 390 × 844 · 已复用 · 已跳转');
   assert.deepEqual(JSON.parse(log.parameters), input);
 });
+
+test('browser screenshots are resolved to the owned artifact endpoint in both records and timeline', () => {
+  const id = 'a'.repeat(32);
+  const base = 'https://builder.test/api/projects/p/messages/m/artifacts/';
+  const result = { status: 'passed', artifacts: [
+    { id, path: 'shots/browser-1.jpg', mime: 'image/jpeg', url: 'https://other.test/screenshot' },
+    { id: 'b'.repeat(32), path: 'shots/notes.txt', mime: 'text/plain' }
+  ] };
+  const call = { ...tool({ operation: 'open', actions: [{ action: 'screenshot' }] }, result), name: 'browser_operate' };
+  const event = { kind: 'activity', detail: '操作浏览器 · browser_operate', toolCallId: call.id,
+    details: '工具：browser_operate\n状态：complete\n输入：' + call.arguments + '\n结果：' + call.result };
+  const log = toolCommand(call, base);
+  assert.deepEqual(log.artifacts, [
+    { id, path: 'shots/browser-1.jpg', url: base + id, image: true },
+    { id: 'b'.repeat(32), path: 'shots/notes.txt', url: base + 'b'.repeat(32), image: false }
+  ]);
+  assert.deepEqual(activityCommands([event], [call], undefined, base).get(event).artifacts, log.artifacts);
+  assert.deepEqual(activityCommands([event], [], undefined, base).get(event).artifacts, log.artifacts);
+});

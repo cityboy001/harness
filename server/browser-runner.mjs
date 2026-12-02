@@ -114,9 +114,13 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
       const geometry = await target.evaluateAll((elements, limit) => elements.slice(0, limit).map(element => {
         const { x, y, width, height } = element.getBoundingClientRect();
         const style = getComputedStyle(element);
+        const image = element instanceof HTMLImageElement && {
+          source: element.getAttribute('data-preview-src'), complete: element.complete,
+          loaded: element.complete && element.naturalWidth > 0, naturalWidth: element.naturalWidth, naturalHeight: element.naturalHeight
+        };
         return { tag: element.tagName.toLowerCase(), id: element.id.slice(0, 100), x, y, width, height,
           display: style.display, visibility: style.visibility, writingMode: style.writingMode, whiteSpace: style.whiteSpace,
-          clientWidth: element.clientWidth, scrollWidth: element.scrollWidth };
+          clientWidth: element.clientWidth, scrollWidth: element.scrollWidth, ...(image && { image }) };
       }), maxInspectSamples);
       return {
         dom: samples.join('\n').slice(0, 4500),

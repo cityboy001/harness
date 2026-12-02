@@ -6,7 +6,7 @@ import AgentStep from './AgentStep.vue';
 import { activityCommands } from './agent-command';
 import type { AgentEvent, AgentRole, AgentState, AgentToolCall, Conversation } from './api';
 
-const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; tools?: AgentToolCall[]; runStartedAt?: number }>();
+const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; tools?: AgentToolCall[]; runStartedAt?: number; artifactBase?: string }>();
 const emit = defineEmits<{ toggle: [event: Event] }>();
 const execution = computed(() => props.events.filter(
   (event): event is Extract<AgentEvent, { kind: 'activity' }> => event.kind === 'activity'
@@ -14,7 +14,7 @@ const execution = computed(() => props.events.filter(
 const planStates = { pending: '待执行', in_progress: '进行中', completed: '已完成', blocked: '受阻' };
 const activities = computed(() => props.events.filter(event => event.kind === 'activity' || event.kind === 'progress'));
 const standaloneActivities = computed(() => activities.value.filter(event => !event.taskId));
-const commands = computed(() => activityCommands(props.events, props.tools ?? [], props.runStartedAt));
+const commands = computed(() => activityCommands(props.events, props.tools ?? [], props.runStartedAt, props.artifactBase));
 
 function formatElapsed(ms: number) {
   const seconds = Math.floor(ms / 1000);

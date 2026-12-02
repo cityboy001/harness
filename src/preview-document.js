@@ -139,8 +139,13 @@ function frameHost(nonce) {
     }
     for (const node of documentData.querySelectorAll('img[src], source[src], image[href]')) {
       const attr = node.hasAttribute('src') ? 'src' : 'href';
-      const data = projectImage(node.getAttribute(attr));
-      if (data) node.setAttribute(attr, data);
+      const original = node.getAttribute(attr);
+      const data = projectImage(original);
+      if (node.tagName === 'IMG') node.removeAttribute('data-preview-src');
+      if (data) {
+        node.setAttribute(attr, data);
+        if (node.tagName === 'IMG') node.setAttribute('data-preview-src', asset(original));
+      }
     }
     for (const node of documentData.querySelectorAll('[style]')) {
       node.setAttribute('style', rewriteCss(node.getAttribute('style')));

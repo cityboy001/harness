@@ -523,7 +523,8 @@ export async function createApp(config) {
       item.id, request.params.messageId, request.params.artifactId);
     if (!artifact) throw new PublicError(404, '找不到该任务产物。');
     const filename = artifact.path.split('/').at(-1);
-    return reply.header('Content-Disposition', 'attachment; filename="' + filename + '"')
+    const disposition = request.query?.inline === '1' && /^image\/(?:png|jpeg|webp|gif)$/.test(artifact.mime) ? 'inline' : 'attachment';
+    return reply.header('Content-Disposition', disposition + '; filename="' + filename + '"')
       .header('X-Content-Type-Options', 'nosniff').header('Cache-Control', 'private, no-store')
       .type(artifact.mime).send(Buffer.from(artifact.data, 'base64'));
   });

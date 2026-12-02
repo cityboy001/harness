@@ -3,6 +3,8 @@ import type { AgentEvent, AgentToolCall } from './api';
 type Activity = Extract<AgentEvent, { kind: 'activity' }>;
 type CommandState = AgentToolCall['state'];
 
+export interface AgentArtifact { id: string; path: string; url: string; image: boolean }
+
 export interface CommandLog {
   title: string;
   command?: string;
@@ -14,6 +16,7 @@ export interface CommandLog {
   state?: CommandState;
   exitCode?: number;
   truncated?: boolean;
+  artifacts?: AgentArtifact[];
 }
 
 function parseObject(raw?: string | null): Record<string, unknown> | undefined {
@@ -23,7 +26,22 @@ function parseObject(raw?: string | null): Record<string, unknown> | undefined {
   } catch { /* Some older progress details contain a partial JSON record. */ }
 }
 
-function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState, browserOperation = false): CommandLog {
+function artifactsFromResult(result: Record<string, unknown> | undefined, base?: string): AgentArtifact[] {
+  if (!base || !Array.isArray(result?.artifacts)) return [];
+  return result.artifacts.flatMap(artifact => {
+    const { id, path, mime } = artifact ?? {};
+    return typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && typeof path === 'string'
+      ? [{ id, path, url: base + id, image: typeof mime === 'string' && /^image\/(?:png|jpeg|webp|gif)$/.test(mime) }]
+      : [];
+  });
+}
+
+export function toolArtifacts(result: string | null, base: string): AgentArtifact[] {
+  return artifactsFromResult(parseObject(result), base);
+}
+
+function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState,
+  browserOperation = false, artifactBase?: string): CommandLog {
   const input = parseObject(args);
   const command = typeof input?.command === 'string' && input.command.trim() ? input.command : undefined;
   const checks = input?.checks && typeof input.checks === 'object' && !Array.isArray(input.checks)
@@ -33,6 +51,7 @@ function commandLog(args: string, result?: string | null, error?: string | null,
   const acceptance = Array.isArray(checks?.actions) && checks.actions.some(step => step &&
     ['assert_text', 'assert_value', 'assert_count', 'assert_layout', 'assert_visible'].includes(step.action));
   const parsed = result ? parseObject(result) : undefined;
+  const artifacts = artifactsFromResult(parsed, artifactBase);
   const browserPage = parsed?.browserPage as {
     state?: string; start?: { id?: string }; current?: { id?: string; search?: string };
   } | undefined;
@@ -65,13 +84,14 @@ function commandLog(args: string, result?: string | null, error?: string | null,
     error: problem === output ? undefined : problem,
     state: state === 'complete' && (parsed?.status === 'failed' || parsed?.status === 'unavailable') ? 'failed' : state,
     exitCode: typeof parsed?.exitCode === 'number' ? parsed.exitCode : undefined,
-    truncated: parsed?.truncated === true
+    truncated: parsed?.truncated === true,
+    ...(artifacts.length && { artifacts })
   };
 }
 
-export function toolCommand(call: AgentToolCall): CommandLog {
+export function toolCommand(call: AgentToolCall, artifactBase?: string): CommandLog {
   return commandLog(call.arguments, call.result, call.error, call.failed && call.state === 'complete' ? 'failed' : call.state,
-    call.name === 'browser_operate');
+    call.name === 'browser_operate', artifactBase);
 }
 
 export function isCommandTool(name: string) {
@@ -82,15 +102,15 @@ function isCommandActivity(event: AgentEvent): event is Activity {
   return event.kind === 'activity' && isCommandTool(event.detail.split(' · ').at(-1) ?? '');
 }
 
-function activityCommand(event: Activity): CommandLog {
+function activityCommand(event: Activity, artifactBase?: string): CommandLog {
   const details = event.details?.match(/\n输入：([\s\S]*?)(?:\n(结果|错误)：([\s\S]*))?$/);
   const state = event.details?.match(/\n状态：(running|complete|failed|stopped|interrupted)\n/)?.[1] as CommandState | undefined;
   const result = details?.[2] === '结果' ? details[3] : undefined;
   const error = details?.[2] === '错误' ? details[3] : undefined;
-  return commandLog(details?.[1] ?? event.decision ?? '', result, error, state, event.detail.endsWith('browser_operate'));
+  return commandLog(details?.[1] ?? event.decision ?? '', result, error, state, event.detail.endsWith('browser_operate'), artifactBase);
 }
 
-export function activityCommands(events: AgentEvent[], tools: AgentToolCall[], runStartedAt?: number) {
+export function activityCommands(events: AgentEvent[], tools: AgentToolCall[], runStartedAt?: number, artifactBase?: string) {
   const commands = new Map<AgentEvent, CommandLog>();
   const calls = tools.filter(call => isCommandTool(call.name) && !call.agent);
   const callsById = new Map(calls.map(call => [call.id, call]));
@@ -107,7 +127,7 @@ export function activityCommands(events: AgentEvent[], tools: AgentToolCall[], r
         next = index + 1;
       }
     }
-    commands.set(event, call ? toolCommand(call) : activityCommand(event));
+    commands.set(event, call ? toolCommand(call, artifactBase) : activityCommand(event, artifactBase));
   }
   return commands;
 }

@@ -6,7 +6,7 @@ import { commandInstructions, CommandArgumentError, isBrowserAssertion, runComma
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
-import { inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
+import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceEditShape, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
 import { cachedShellSourcePaths, shellReadsProjectSource } from './source-read-command.mjs';
 
 const version = 1;
@@ -18,6 +18,7 @@ const instructions = [
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan，按顺序执行并用 complete_plan_step 提交每个节点的证据。全部完成后复核用户流程。只有需要调整计划时才再次调用 update_plan。',
   '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 或 node 的 readFileSync 分段读取、正则扫描源码。搜索关键词用 inspect_source 的 search.terms，例如 {"search":{"terms":["scrim"]}}。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。参数必须是双引号 JSON，不能使用单引号。不要用 run_command 写 HTML、CSS、JS、JSON 或图片。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON、SVG、PNG、JPG、WEBP、GIF，仅用相对 /api/ 路径发出 JSON 请求。',
   '小范围修改采用短流程：批读相关文件，用 edit_source 写入，正式验收并交付。全文已在“当前工作区源码”时直接据此修改；写入后系统会更新全文，跳过 tail、sed、grep、cat 等复读。改动完成时用 run_command 的 checks 和 deliverSummary 在一次调用中验收并交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本浏览器验收结果的 evidenceCallIds 时，交付只提交这个数组。',
+  '更换背景或插画时，先定位页面实际使用的 img、内联 SVG 或 CSS background-image。第一次写入用同一个 edit_source 提交完整新素材（changes）和所需的 HTML/CSS 引用修改（edits）。然后立即用 browser_operate 在目标视口 inspect 实际元素并截图，检查新素材已加载且视觉效果符合要求。发现具体问题才继续修改同一素材。旧资源确认无引用且确实需要删除时，用 changes 对象中的路径键映射到 null。',
   '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。',
   '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
   ...commandInstructions,
@@ -130,6 +131,9 @@ export async function runWebAgent({
     version, taskId, baseRevision, mode: 'direct', plan: [], recent: [], calls: {}, evidence: {}, pending: null
   };
   if (state.taskId !== taskId || state.baseRevision !== baseRevision) throw invalid('任务工作区和起始版本不匹配。');
+  for (const entry of state.recent) {
+    if (entry.name === 'edit_source' && state.calls[entry.callId]?.ok) delete entry.input;
+  }
   if (supplement) state.supplement = [state.supplement, supplement].filter(Boolean).join('\n').slice(-12000);
   if (state.pending) {
     if (pendingShell(state.pending)) state.recovery = state.pending;
@@ -242,6 +246,12 @@ export async function runWebAgent({
     return result;
   });
   handlers.set('edit_source', async input => {
+    validateSourceEditShape(input);
+    const pending = new Set(state.unreviewedImages ?? []);
+    const rewrites = [...Object.entries(input.changes ?? {}).filter(([, value]) => typeof value === 'string').map(([path]) => path),
+      ...(input.edits ?? []).map(edit => edit?.path)];
+    const unreviewed = rewrites.find(path => pending.has(path));
+    if (unreviewed) throw invalid('素材 ' + unreviewed + ' 已写入。请先完成页面引用，再用 browser_operate 检查实际元素或截图。根据浏览器结果决定如何调整素材。');
     const session = await getWorkspace();
     let applied;
     try {
@@ -253,10 +263,17 @@ export async function runWebAgent({
     const current = await snapshot();
     for (const path of applied.files) {
       knownSources.set(path, Object.hasOwn(current.files, path) ? current.files[path] : null);
+      if (imageSourcePath.test(path)) {
+        if (Object.hasOwn(current.files, path)) pending.add(path);
+        else pending.delete(path);
+      }
     }
+    state.unreviewedImages = [...pending];
     state.sourcePaths = [...knownSources.keys()];
     return { status: 'passed', files: applied.files,
-      nextAction: '这些文件的最新全文已在当前工作区源码中。请直接验收，不要再用命令读写它们。' };
+      nextAction: pending.size
+        ? '新素材已写入。确认 HTML/CSS 引用已接入，再用 browser_operate 检查目标元素并截图。根据实际效果决定下一步。'
+        : '这些文件的最新全文已在当前工作区源码中。请直接验收，不要再用命令读写它们。' };
   });
   handlers.set('confirm_recovery', async ({ result, evidenceCallId }) => {
     const finding = clean(result, 1000);
@@ -574,11 +591,12 @@ export async function runWebAgent({
     const artifacts = result.artifacts;
     if (artifacts) result.artifacts = artifacts.map(({ data, ...metadata }) => metadata);
     const ok = !result.error && !['failed', 'unavailable', 'error'].includes(result.status);
+    if ((name === 'browser_operate' || name === 'run_command') &&
+        result.steps?.some(step => step.ok && ['inspect', 'screenshot'].includes(step.action))) {
+      delete state.unreviewedImages;
+    }
     const historyArguments = name === 'edit_source' && ok
-      ? encode({
-        ...(Array.isArray(args?.edits) && { edits: args.edits.map(edit => edit?.path).filter(Boolean) }),
-        ...(args?.changes && typeof args.changes === 'object' && { changes: Object.keys(args.changes) })
-      })
+      ? undefined
       : name === 'run_command' && typeof args?.regression?.script === 'string'
       ? encode({ ...args, regression: {} })
       : name === 'run_command' && ok
@@ -626,7 +644,8 @@ export async function runWebAgent({
       ? encode(compactToolResult(name, eventResult, { onlyComplete: true })) : fullResult;
     const shortenedResult = fullResultBytes > 1800 ? encode(compactToolResult(name, eventResult)) : currentResult;
     const compactResult = Buffer.byteLength(shortenedResult) < fullResultBytes ? shortenedResult : fullResult;
-    state.recent.push({ callId, name, input: String(historyArguments).slice(0, 400), result: compactResult.slice(0, 1400),
+    state.recent.push({ callId, name, ...(historyArguments !== undefined && { input: String(historyArguments).slice(0, 400) }),
+      result: compactResult.slice(0, 1400),
       ...(result.redundantSourceRead && { redundant: true }) });
     state.recent = state.recent.slice(-14);
     onUsage?.({ toolCalls: 1, toolOutputBytes: fullResultBytes,
@@ -779,22 +798,28 @@ export async function runWebAgent({
       for (const call of calls) {
         const response = await execute(call);
         onlyRedundantReads &&= response.result.redundantSourceRead === true;
-        callIds.push(response.result.callId);
         const original = call.function?.arguments;
         if (response.historyArguments !== original && typeof original === 'string') {
-          argumentBytesOmitted += Math.max(0, Buffer.byteLength(original) - Buffer.byteLength(response.historyArguments));
+          argumentBytesOmitted += Math.max(0, Buffer.byteLength(original) - Buffer.byteLength(response.historyArguments ?? ''));
         }
-        assistant.tool_calls.push(response.historyArguments === original ? call :
-          { ...call, function: { ...call.function, arguments: response.historyArguments } });
-        const toolMessage = { role: 'tool', tool_call_id: call.id, content: response.currentResult };
-        exchange.push(toolMessage);
-        compactMessages.push({ ...toolMessage, content: response.compactResult });
-        resultBytesOmitted += Math.max(0, Buffer.byteLength(response.fullResult) - Buffer.byteLength(response.compactResult));
+        if (response.historyArguments !== undefined) {
+          callIds.push(response.result.callId);
+          assistant.tool_calls.push(response.historyArguments === original ? call :
+            { ...call, function: { ...call.function, arguments: response.historyArguments } });
+          const toolMessage = { role: 'tool', tool_call_id: call.id, content: response.currentResult };
+          exchange.push(toolMessage);
+          compactMessages.push({ ...toolMessage, content: response.compactResult });
+          resultBytesOmitted += Math.max(0, Buffer.byteLength(response.fullResult) - Buffer.byteLength(response.compactResult));
+        }
         if (response.images) images.push(...response.images);
         if (published) return { revision: published };
         if (workspace?.stopped || workspace?.closed) {
           throw new PublicError(response.result.statusCode ?? 503, response.result.error ?? '任务容器已结束，可继续原任务。');
         }
+      }
+      if (!assistant.tool_calls.length) {
+        exchange.shift();
+        compactMessages.shift();
       }
       if (onlyRedundantReads && redirectRead && !state.recovery) {
         if (recoveringReadLoop) throw invalid('任务反复请求已有源码，已停止重复读取。工作区已保留，继续原任务时可直接修改或验收。');

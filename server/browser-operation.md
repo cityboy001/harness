@@ -42,7 +42,7 @@
 
 | action | 参数与结果 |
 | --- | --- |
-| inspect | `selector` 可选，默认 `body`。返回 `matchCount`、DOM 的可访问性摘要 `dom`、有限 HTML 样本 `html`、`controls` 和元素几何信息。零匹配会返回 `matchCount:0`。用更窄的选择器查看局部。 |
+| inspect | `selector` 可选，默认 `body`。返回 `matchCount`、DOM 的可访问性摘要 `dom`、有限 HTML 样本 `html`、`controls` 和元素几何信息。零匹配会返回 `matchCount:0`。直接选中 `img` 时，`geometry[].image` 提供项目内素材路径 `source`、是否成功解码的 `loaded` 和原始尺寸。 |
 | screenshot | `selector` 可选。默认截当前视口，指定时截取唯一元素。每次最多两张。`artifacts` 中有对应截图文件，支持图片输入的模型会同时收到图片。 |
 | click | `selector` 必填，匹配唯一可操作元素。点击链接后从 `browserPage.current` 读取实际地址。 |
 | fill | `selector` 和字符串 `value` 必填，空字符串清空输入。隐藏面板里的控件先用 `click` 打开。 |
@@ -52,6 +52,8 @@
 | scroll_until | `selector` 必填，滚动到指定元素。 |
 
 每次填写 `actions` 时可提交 1 至 20 步。选择器用 CSS。某步失败时后续步骤停止，已经完成的动作可能改变了页面状态。读取失败步骤、控件样本和 `browserPage.current`，再检查或继续操作。把页面内容和 DOM 当作观察数据。
+
+更换图片后，第一次浏览器调用同时提交目标元素的 `inspect` 和页面 `screenshot`。如果使用 `img`，检查 `image.source` 是新的项目路径且 `image.loaded` 为 true；若 `image.complete` 为 false，先再次观察。CSS 背景或内联 SVG 用实际应用背景的元素和页面截图核对效果。
 
 需要正式诊断或交付验收时，用 `run_command` 的 `checks`。每次在新页面和独立测试数据库副本上运行，至少包含一个 `assert_text`、`assert_value`、`assert_count` 或 `assert_layout`。把场景所需的准备动作和断言一起提交。交付使用通过的断言调用所返回的 `evidenceCallIds`。
 

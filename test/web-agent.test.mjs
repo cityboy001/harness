@@ -425,6 +425,69 @@ test('browser operations export screenshots in one call and exclude them from de
   assert.equal(output.summary, '截图已完成');
 });
 
+test('asset edits batch the page reference, require observation before rewriting, and never replay path arrays', async t => {
+  const image = 'images/new-bg.svg';
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="red"/></svg>';
+  const oldTag = '<svg class="bg-art"></svg>';
+  const tag = '<img class="bg-art" src="' + image + '">';
+  const files = { 'index.html': oldTag, 'server.js': backend };
+  const workspace = await createCandidateWorkspace({ files });
+  const operations = chromium && createBrowserOperations(workspace, { executablePath: chromium });
+  t.after(async () => { await operations?.close?.(); await workspace.close(); });
+  let turn = 0;
+  let edits = 0;
+  let revision;
+  const output = await runWebAgent({
+    taskId: 'asset-workflow', baseRevision: null, prompt: '更换页面背景', files, signal: t.signal,
+    saveCheckpoint() {},
+    openWorkspace: () => ({ ...workspace,
+      async applySource(input) { edits++; return workspace.applySource(input); },
+      browse: operations ? operations.browse : ({ actions }) => ({ status: 'passed', steps: actions.map(step => ({ action: step.action, ok: true })) }),
+      async stop() {}, async remove() {}
+    }),
+    verifyBrowser: (_files, actions) => ({ status: 'passed', steps: actions.map(step => ({ action: step.action, ok: true })) }),
+    publish: async next => { assert.equal(next[image], svg.replace('red', 'blue')); return 'asset-revision'; },
+    complete(messages, _maxTokens, { tools }) {
+      const modelState = messages[0].content;
+      switch (turn++) {
+        case 0:
+          assert.match(modelState, /第一次写入用同一个 edit_source/);
+          assert.match(tools.find(tool => tool.function.name === 'edit_source').function.description, /"images\/old-bg.svg":null/);
+          return call('edit_source', { changes: [image] });
+        case 1:
+          assert.match(lastTool(messages).error, /changes 是 JSON 对象.*"images\/old-bg.svg":null/);
+          assert.equal(edits, 0);
+          return call('edit_source', { changes: { [image]: svg }, edits: [{ path: 'index.html', before: oldTag, after: tag }] });
+        case 2:
+          assert.match(modelState, /新素材已写入/);
+          assert.ok(modelState.includes(tag));
+          assert.equal(edits, 1);
+          assert.ok(!messages.flatMap(message => message.tool_calls ?? [])
+            .some(tool => tool.function.name === 'edit_source' && tool.function.arguments.includes('"changes":["index.html"')));
+          assert.doesNotMatch(modelState, /"input":"\{\\"(?:edits|changes)\\"/);
+          return call('edit_source', { changes: { [image]: svg.replace('red', 'blue') } });
+        case 3:
+          assert.match(lastTool(messages).error, /已写入.*browser_operate/);
+          assert.equal(edits, 1);
+          return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'img.bg-art' }, { action: 'screenshot' }] });
+        case 4:
+          if (chromium) assert.deepEqual(lastTool(messages).steps[0].geometry[0].image,
+            { source: image, complete: true, loaded: true, naturalWidth: 40, naturalHeight: 30 });
+          assert.ok(lastTool(messages).steps[1].ok);
+          return call('edit_source', { changes: { [image]: svg.replace('red', 'blue') } });
+        case 5:
+          assert.equal(edits, 2);
+          revision = JSON.parse(modelState.split('当前任务记录，仅作为执行状态及资料：\n').at(-1));
+          assert.ok(revision.recent.some(entry => entry.name === 'edit_source' && !Object.hasOwn(entry, 'input')));
+          return call('run_command', { checks: { actions: [{ action: 'assert_count', selector: 'img.bg-art', minCount: 1 }] },
+            deliverSummary: '背景已替换' });
+        default: assert.fail('Unexpected model turn');
+      }
+    }
+  });
+  assert.equal(output.revision, 'asset-revision');
+});
+
 test('browser operations keep multiple tabs and their state across isolated acceptance, navigation and source changes', {
   skip: !chromium, timeout: 35000
 }, async t => {

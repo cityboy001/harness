@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ChevronRight } from 'lucide-vue-next';
+import AgentArtifacts from './AgentArtifacts.vue';
 import type { CommandLog } from './agent-command';
 
 defineProps<{ log: CommandLog; elapsed?: string }>();
@@ -30,10 +31,10 @@ const states = { running: '运行中', complete: '已完成', failed: '失败', 
           <span v-if="log.exitCode !== undefined">退出码 {{ log.exitCode }}</span>
           <span v-if="log.truncated">输出已截断</span>
         </div>
+        <AgentArtifacts v-if="log.artifacts?.length" :artifacts="log.artifacts" />
         <pre v-if="log.output" :aria-label="log.outputLabel"><code>{{ log.output }}</code></pre>
         <pre v-if="log.error" class="agent-command-error" aria-label="执行错误"><code>{{ log.error }}</code></pre>
       </div>
-      <slot />
     </div>
   </details>
 </template>
