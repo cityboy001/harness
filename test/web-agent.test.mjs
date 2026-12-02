@@ -1109,7 +1109,7 @@ test('an unanswered material decision stops the tool batch and stays unresolved 
   assert.equal(fromReaskedQuestion.summary, '已确认覆盖。');
 });
 
-test('production launcher preserves the task volume when recreating an offline container', {
+test('production launcher uses the web egress bridge and preserves the task volume across restarts', {
   skip: process.env.BUILDER_TEST_WEB_CONTAINER !== '1', timeout: 90000
 }, async t => {
   const id = randomBytes(16).toString('hex');
@@ -1129,6 +1129,9 @@ test('production launcher preserves the task volume when recreating an offline c
   session = open();
   const ready = await session.ready();
   assert.equal(ready.status, 'passed', JSON.stringify(ready));
+  const network = await promisify(execFile)('/usr/bin/sudo', ['-n', '/usr/bin/docker', 'inspect',
+    '--format', '{{.HostConfig.NetworkMode}}', 'ai-site-builder-web-' + id], { timeout: 10000 });
+  assert.equal(network.stdout.trim(), 'ai-site-builder-web-egress');
   const actions = [{ action: 'inspect', selector: 'h1' }];
   const opened = await session.browse({ operation: 'open', actions });
   assert.equal(opened.status, 'passed', JSON.stringify(opened));

@@ -44,26 +44,46 @@ export const sourceTool = {
   }
 };
 
-const editPath = { ...path, description: path.description + ' SVG 写入完整标记文本。PNG、JPG、WEBP、GIF 写入不含 data: 前缀的 base64。' };
+const editPath = { ...path, description: path.description + ' PNG、JPG、WEBP、GIF 写入不含 data: 前缀的 base64。' };
 export const imageSourcePath = /\.(?:svg|png|jpe?g|webp|gif)$/i;
-const replaceImageExample = JSON.stringify({
-  changes: { 'images/new-bg.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#e9dcff"/></svg>' },
-  edits: [{ path: 'index.html', before: 'src="images/old-bg.svg"', after: 'src="images/new-bg.svg"' }]
-});
+const replaceImageExample = '{"changes":{"images/new-bg.svg":`<svg xmlns="http://www.w3.org/2000/svg">\n<rect width="32" height="32"/>\n</svg>`},"edits":[{"path":"index.html","before":`src="images/old-bg.svg"`,"after":`src="images/new-bg.svg"`}]}';
 const removeFileExample = JSON.stringify({ changes: { 'images/old-bg.svg': null } });
-const changesFormat = 'changes 是 JSON 对象，键为相对路径，值为完整内容字符串或删除文件用的 null。删除示例 ' + removeFileExample + '。';
-export const sourceEditExampleText = '参数必须是双引号 JSON，键和字符串都用双引号，不能使用单引号。局部修改：'
-  + JSON.stringify({ edits: [{ path: 'app.css', before: 'color:red', after: 'color:#4a6ef0' }] })
-  + '。' + changesFormat + '新增素材并同时更新页面引用：' + replaceImageExample
-  + '。before 换成当前页面里唯一匹配的原文。'
-  + '可以新建 .svg、.png、.jpg、.jpeg、.webp、.gif。SVG 写标记文本，位图写不含 data: 前缀的 base64。'
-  + '在 HTML 或 CSS 里用相对路径引用，例如 images/bg-art.svg，不要在 JS 里拼接图片地址。';
+const changesFormat = 'changes 的键是项目相对路径，值是完整文件内容。删除文件用 null，例如 ' + removeFileExample + '。';
+export const sourceEditExampleText = '在 edit_source 参数中，直接用反引号包住 changes 中的文件内容以及 edits 的 before、after。反引号外不加双引号。正文中的引号、反斜杠和换行照原文写。正文含反引号时，两端使用比正文中任意连续反引号更长的反引号。空正文或以反引号开头、结尾的正文使用标准 JSON 字符串。路径和键用双引号。'
+  + '写入素材并更新引用示例：' + replaceImageExample + '。before 必须唯一匹配当前源码。'
+  + changesFormat + '位图写入不含 data: 前缀的 base64，在 HTML 或 CSS 中用相对路径引用。';
+
+export function parseSourceEditArguments(raw) {
+  try { return JSON.parse(raw); } catch (error) {
+    if (!raw.includes('`')) throw error;
+  }
+  // Skip JSON strings and copy each backtick-delimited body without interpreting it.
+  const tokens = /"(?:\\[\s\S]|[^"\\])*"|`+/g;
+  const backticks = /`+/g;
+  const parts = [];
+  let offset = 0;
+  for (let token; (token = tokens.exec(raw));) {
+    if (token[0][0] !== '`') continue;
+    let previous = token.index - 1;
+    while (previous >= 0 && /\s/.test(raw[previous])) previous--;
+    if (raw[previous] !== ':') throw new SyntaxError('Expected a source value');
+    const start = tokens.lastIndex;
+    backticks.lastIndex = start;
+    let closing;
+    while ((closing = backticks.exec(raw)) && closing[0].length < token[0].length) {}
+    if (!closing || closing[0] !== token[0]) throw new SyntaxError('Unclosed source value');
+    parts.push(raw.slice(offset, token.index), JSON.stringify(raw.slice(start, closing.index)));
+    offset = tokens.lastIndex = backticks.lastIndex;
+  }
+  parts.push(raw.slice(offset));
+  return JSON.parse(parts.join(''));
+}
 
 export const sourceEditTool = {
   type: 'function',
   function: {
     name: 'edit_source',
-    description: '修改项目源码。局部替换用 edits，before 从当前源码原样复制且必须唯一。重写整个文件或新建文件用 changes，值为双引号字符串。不要用 shell 写 HTML、CSS、JS、JSON，不要使用单引号。' + sourceEditExampleText,
+    description: '修改项目源码。局部替换用 edits，重写整个文件或新建文件用 changes。' + sourceEditExampleText,
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {

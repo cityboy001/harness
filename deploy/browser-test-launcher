@@ -6,6 +6,47 @@ set -eu
 docker=/usr/bin/docker
 socket=unix:///var/run/docker.sock
 image=ai-site-builder-browser:1
+network=none
+dns_config=/run/ai-site-builder-web-egress-resolv.conf
+
+prepare_web_egress() (
+  bridge=asb-web-egress
+  exec 9>/run/lock/ai-site-builder-web-egress.lock
+  /usr/bin/flock -x 9
+
+  # Filter this dedicated bridge before any task can use it.
+  ensure_drop() {
+    firewall=$1
+    chain=$2
+    shift 2
+    "$firewall" -w 5 -C "$chain" "$@" -j DROP 2>/dev/null ||
+      "$firewall" -w 5 -I "$chain" 1 "$@" -j DROP
+  }
+  /usr/sbin/iptables -w 5 -C FORWARD -j DOCKER-USER
+  ensure_drop /usr/sbin/iptables INPUT -i "$bridge"
+  ensure_drop /usr/sbin/ip6tables INPUT -i "$bridge"
+  ensure_drop /usr/sbin/ip6tables FORWARD -i "$bridge"
+  for destination in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
+    172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 \
+    203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
+    ensure_drop /usr/sbin/iptables DOCKER-USER -i "$bridge" -d "$destination"
+  done
+
+  if ! "$docker" --host "$socket" network inspect "$network" >/dev/null 2>&1; then
+    "$docker" --host "$socket" network create --driver bridge --ipv6=false \
+      --opt "com.docker.network.bridge.name=$bridge" \
+      --opt com.docker.network.bridge.enable_icc=false "$network" >/dev/null
+  fi
+  settings=$("$docker" --host "$socket" network inspect --format \
+    '{{.Driver}} {{index .Options "com.docker.network.bridge.name"}} {{index .Options "com.docker.network.bridge.enable_icc"}} {{.EnableIPv6}}' "$network")
+  [ "$settings" = "bridge $bridge false false" ]
+
+  # Docker's embedded resolver is outside gVisor's loopback stack.
+  if [ ! -f "$dns_config" ]; then
+    (umask 022; printf '%s\n' 'nameserver 1.1.1.1' 'nameserver 223.5.5.5' 'options timeout:2 attempts:2' > "$dns_config")
+  fi
+)
+
 if [ "$#" -ne 0 ]; then
   [ "$#" -eq 2 ]
   task=$2
@@ -29,7 +70,10 @@ if [ "$#" -ne 0 ]; then
       exit
       ;;
     run)
-      set -- --name "$volume" --mount "type=volume,source=$volume,target=/task"
+      network=ai-site-builder-web-egress
+      prepare_web_egress
+      set -- --name "$volume" --mount "type=volume,source=$volume,target=/task" \
+        --mount "type=bind,source=$dns_config,target=/etc/resolv.conf,readonly"
       ;;
     *) exit 2 ;;
   esac
@@ -37,7 +81,7 @@ fi
 
 exec /usr/bin/timeout --kill-after=3 1800 "$docker" --host "$socket" run \
   --rm -i --init --pull=never --label com.ai-site-builder.preview=1 \
-  --runtime=runsc --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --runtime=runsc --network="$network" --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --user pwuser --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 \
   --memory=512m --memory-swap=512m --cpus=1 --pids-limit=128 --log-driver=none \
   "$@" "$image"
