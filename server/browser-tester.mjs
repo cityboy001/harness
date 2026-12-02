@@ -70,6 +70,7 @@ export function openBrowserSession(child, input, signal) {
     snapshot() { return request({ op: 'snapshot' }, 20000); },
     // Source replies add paths, hashes and ranges to a full workspace snapshot.
     inspectSource(input) { return request({ op: 'inspect_source', input }, 15000, sessionOutputLimit + 1024 * 1024); },
+    applySource(input) { return request({ op: 'apply_source', input }, 20000); },
     checkBackend(source) { return request({ op: 'check_backend', source }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
     artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },

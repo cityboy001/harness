@@ -13,7 +13,7 @@ import { stopChromium } from './candidate-chromium.mjs';
 import { maxScreenshotBytes } from './generation-browser.mjs';
 import { Guest } from './preview.mjs';
 import { previewInput } from './preview-requests.mjs';
-import { inspectWorkspaceSource, webSourcePath as projectPath } from './workspace-source.mjs';
+import { applySourceEdits, inspectWorkspaceSource, maxFullSourceBytes, webSourcePath as projectPath } from './workspace-source.mjs';
 
 const maxBody = 80000;
 const exec = promisify(execFile);
@@ -69,7 +69,8 @@ async function readBoundedFile(path, limit) {
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > limit) throw new Error('文件不是普通文件或超过大小限制。');
+    if (!stat.isFile()) throw new Error('文件不是普通文件。');
+    if (stat.size > limit) throw new Error('文件超过大小限制。');
     const buffer = Buffer.alloc(stat.size + 1);
     let used = 0;
     while (used < buffer.length) {
@@ -93,9 +94,10 @@ async function readProjectFile(root, name) {
     const path = join(root, name);
     if (!(await lstat(path)).isFile()) throw new Error('仅支持读取普通文件。');
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-      .decode(await readBoundedFile(path, name === 'server.js' ? 240000 : 48000));
+      .decode(await readBoundedFile(path, maxFullSourceBytes));
   } catch (error) {
     if (error.code === 'ENOENT') return null;
+    if (error.message === '文件超过大小限制。') throw new Error('源码文件超过 3MB，不能整文件读取。');
     throw error;
   }
 }
@@ -112,8 +114,8 @@ async function publicFiles(root, { bounded = false } = {}) {
       else if (entry.isFile() && name !== 'server.js' && projectPath.test(name)) {
         const source = await readProjectFile(root, name);
         if (source !== null) {
-          if (bounded && (++count > 256 || (size += Buffer.byteLength(source)) > 2 * 1024 * 1024)) {
-            throw new Error('项目源码快照超出 256 个文件或 2 MB 的限制。');
+          if (bounded && (++count > 256 || (size += Buffer.byteLength(source)) > maxFullSourceBytes * 4)) {
+            throw new Error('项目源码快照超出 256 个文件或 12 MB 的限制。');
           }
           files[name] = source;
         }
@@ -222,8 +224,8 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
     const files = await publicFiles(root, { bounded: true });
     const backend = await readProjectFile(root, 'server.js');
     if (backend !== null) files['server.js'] = backend;
-    if (Object.keys(files).length > 256 || Buffer.byteLength(JSON.stringify(files)) > 2 * 1024 * 1024) {
-      throw new Error('项目源码快照超出 256 个文件或 2 MB 的限制。');
+    if (Object.keys(files).length > 256 || Buffer.byteLength(JSON.stringify(files)) > maxFullSourceBytes * 4) {
+      throw new Error('项目源码快照超出 256 个文件或 12 MB 的限制。');
     }
     return files;
   }
@@ -379,6 +381,21 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
         }
         await prune('', 0);
         if (next['server.js'] !== undefined) await loadBackend();
+      },
+      async applySource(input) {
+        const diff = applySourceEdits(await snapshotFiles(), input);
+        const written = [];
+        for (const [name, value] of Object.entries(diff)) {
+          const destination = join(root, name);
+          if (value === null) await rm(destination);
+          else {
+            await mkdir(dirname(destination), { recursive: true });
+            await writeFile(destination, value);
+          }
+          written.push(name);
+        }
+        if (Object.hasOwn(diff, 'server.js')) await loadBackend();
+        return { status: 'passed', files: written };
       },
       async readFiles(paths) {
         if (!Array.isArray(paths) || !paths.length || paths.length > 256) throw new Error('请指定 1 至 256 个项目文件。');

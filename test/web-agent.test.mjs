@@ -111,6 +111,22 @@ test('browser acceptance normalizes unambiguous top-level launch options and rej
     { page: 'calendar.html', viewport });
   assert.throws(() => validateCommand({ ...input, checks: { page: 'other.html', actions } }), /page.*不一致/);
   assert.throws(() => validateCommand({ ...input, checks: { viewport: { width: 375, height: 812 }, actions } }), /viewport.*不一致/);
+  const delivered = validateCommand({ checks: { actions, deliverSummary: '已调整' } });
+  assert.equal(delivered.deliverSummary, '已调整');
+  assert.equal(delivered.steps[0].action, 'assert_value');
+  const visible = validateCommand({ checks: { actions: [
+    { action: 'assert_visible', selector: '.nav' },
+    { action: 'assert_visible', selector: '.title', value: '备忘录' }
+  ] } });
+  assert.equal(visible.steps[0].action, 'assert_count');
+  assert.equal(visible.steps[0].minCount, 1);
+  assert.equal(visible.steps[1].action, 'assert_text');
+  assert.equal(visible.steps[1].value, '备忘录');
+  const opened = validateCommand({ checks: { page: 'index.html', actions: [
+    { action: 'open', page: 'index.html' },
+    { action: 'assert_text', selector: 'h1', value: '备忘录' }
+  ] } });
+  assert.deepEqual(opened.steps.map(step => step.action), ['assert_text']);
 });
 
 test('browser layout errors explain missing selectors and exact zero counts pass validation', () => {
@@ -227,26 +243,25 @@ test('web agent batches source lookups and keeps older source out of model histo
           const result = lastTool(messages);
           assert.deepEqual(result.matches[1].locations, [{ path: 'css/app.css', line: 5 }]);
           const css = result.files.find(file => file.path === 'css/app.css');
+          assert.equal(css.complete, true);
           assert.equal(css.snippets.length, 1);
           assert.equal(css.snippets[0].startLine, 1);
           assert.equal(css.snippets[0].endLine, 7);
-          assert.match(css.snippets[0].content, /CURRENT_SOURCE_/);
+          assert.match(messages[0].content, /CURRENT_SOURCE_/);
           response = call('inspect_source', { reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
           break;
         }
         case 2:
-          assert.doesNotMatch(text, /CURRENT_SOURCE_/);
+          assert.equal(lastTool(messages).reusedSource, true);
+          assert.match(text, /CURRENT_SOURCE_/);
           assert.match(text, /color: blue/);
           response = call('inspect_source', { reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
           break;
-        case 3: {
-          const result = lastTool(messages);
-          assert.ok(result.previousCallId);
-          assert.equal(result.files[0].snippets[0].content, undefined);
-          assert.match(result.nextAction, /已连续读取源码/);
+        case 3:
+          assert.match(messages[0].content, /正在从重复读取循环恢复/);
+          assert.equal(messages.findLast(message => message.role === 'tool'), undefined);
           response = call('run_command', { command });
           break;
-        }
         case 4:
           assert.equal(lastTool(messages).status, 'passed');
           assert.equal(lastTool(messages).completedCommand, true);
@@ -265,9 +280,9 @@ test('web agent batches source lookups and keeps older source out of model histo
   assert.equal(totals.inputTokens, 400);
   assert.equal(totals.outputTokens, 80);
   assert.equal(totals.toolCalls, 4);
-  assert.equal(totals.sourceLines, 10);
-  assert.equal(totals.repeatedSourceLines, 2);
-  assert.equal(totals.avoidedSourceLines, 2);
+  assert.equal(totals.sourceLines, 8);
+  assert.equal(totals.repeatedSourceLines, 0);
+  assert.equal(totals.avoidedSourceLines, 14);
   assert.ok(totals.historyBytesOmitted > 4000);
   assert.ok(totals.toolOutputBytes > 2300);
   assert.match(trace.find(event => event.name === 'inspect_source' && event.state === 'complete').result, /CURRENT_SOURCE_/);

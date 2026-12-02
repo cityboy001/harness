@@ -3,6 +3,8 @@ import { PublicError } from './models.mjs';
 
 export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json)$/i;
 export const maxWorkspaceSourceFiles = 256;
+// 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
+export const maxFullSourceBytes = 3 * 1024 * 1024;
 const maxMatchesPerTerm = 10;
 const path = { type: 'string', description: '项目内相对源码路径，例如 css/app.css。' };
 const line = { type: 'integer', minimum: 1 };
@@ -11,7 +13,7 @@ export const sourceTool = {
   type: 'function',
   function: {
     name: 'inspect_source',
-    description: '读取当前工作区源码。小项目可传 {} 一次读完整项目，或用 paths 一次读完多个文件。也支持关键词和行区间。',
+    description: '读取当前工作区源码。不知道有哪些文件时传 {}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -30,7 +32,43 @@ export const sourceTool = {
           type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
           items: { type: 'object', additionalProperties: false, required: ['path'],
             properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
-              endLine: { ...line, description: '含结束行，省略时读到文件末尾。' } } }
+              endLine: { ...line, description: '含结束行。不超过 3MB 的文件会忽略行号并返回全文。' } } }
+        }
+      }
+    }
+  }
+};
+
+const editPath = { ...path, description: '项目内相对源码路径，例如 css/app.css。' };
+export const sourceEditExampleText = '参数必须是双引号 JSON，键和字符串都用双引号，不能使用单引号。局部修改：'
+  + JSON.stringify({ edits: [{ path: 'app.css', before: 'color:red', after: 'color:#4a6ef0' }] })
+  + '。重写整个文件或新建文件：' + JSON.stringify({ changes: { 'app.css': 'body{margin:0}\n' } })
+  + '。changes 的键是文件路径，值是完整内容，不能提交空对象。';
+
+export const sourceEditTool = {
+  type: 'function',
+  function: {
+    name: 'edit_source',
+    description: '修改项目源码。局部替换用 edits，before 从当前源码原样复制且必须唯一。重写整个文件或新建文件用 changes，值为双引号字符串。不要用 shell 写 HTML、CSS、JS、JSON，不要使用单引号。' + sourceEditExampleText,
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        edits: {
+          type: 'array', minItems: 1, maxItems: 24,
+          description: '按顺序精确替换。before 必须是该文件当前内容里唯一的一段原文。示例：' + JSON.stringify([{ path: 'app.css', before: 'color:red', after: 'color:#4a6ef0' }]),
+          items: {
+            type: 'object', additionalProperties: false, required: ['path', 'before', 'after'],
+            properties: {
+              path: editPath,
+              before: { type: 'string', description: '要替换的原文，不能为空，且在该文件中只能出现一次。' },
+              after: { type: 'string', description: '替换后的文本，可以是空字符串。' }
+            }
+          }
+        },
+        changes: {
+          type: 'object',
+          additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+          description: '键是项目内相对路径，值是完整文件内容。删除已有文件时值为 null。至少包含一个路径，不能是空对象。',
         }
       }
     }
@@ -89,6 +127,55 @@ export function mergeLineRanges(ranges) {
   return merged;
 }
 
+export function applySourceEdits(files, input) {
+  const bad = message => { throw new PublicError(422, message); };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('edit_source 参数必须是对象。');
+  const unknown = Object.keys(input).find(key => key !== 'edits' && key !== 'changes');
+  if (unknown) bad('edit_source 不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。局部替换用 edits，重写整个文件或新建用 changes。');
+  const { edits, changes: replacements } = input;
+  if (edits === undefined && replacements === undefined) bad('请提供 edits 或 changes。');
+  if (replacements !== undefined && (replacements === null || typeof replacements !== 'object' || Array.isArray(replacements))) {
+    bad('changes 必须是文件路径到新内容的对象，删除已有文件时使用 null。');
+  }
+  if (edits !== undefined && (!Array.isArray(edits) || edits.length < 1 || edits.length > 24)) bad('edits 每次提交 1 至 24 条局部替换。');
+  const changes = Object.assign(Object.create(null), replacements);
+  for (const [name, value] of Object.entries(changes)) {
+    if (!validPath(name)) bad('不支持的文件路径 ' + JSON.stringify(name.slice(0, 96)) + '。使用项目内的 HTML、CSS、JS 或 JSON 相对路径。');
+    if (value !== null && typeof value !== 'string') bad('文件 ' + name + ' 的内容必须是字符串。删除已有文件时使用 null。');
+  }
+  for (const [index, edit] of (edits ?? []).entries()) {
+    const { path: name, before, after } = edit ?? {};
+    const label = '第 ' + (index + 1) + ' 条局部替换';
+    if (!validPath(name)) bad(label + '的文件路径缺失或格式不支持。');
+    const location = label + '涉及文件 ' + name;
+    const source = Object.hasOwn(changes, name) ? changes[name] : files?.[name];
+    if (typeof source !== 'string') bad(location + '，该文件不存在或已在本次提交中删除。新文件请写入 changes。');
+    if (typeof before !== 'string' || !before) bad(location + '，原文 before 必须是非空字符串。');
+    if (typeof after !== 'string') bad(location + '，替换内容 after 必须是字符串。');
+    const start = source.indexOf(before);
+    if (start < 0 || start !== source.lastIndexOf(before)) {
+      bad(location + (start < 0 ? '，找不到这段原文。' : '，这段原文出现多次。') + 'before 需要唯一匹配。');
+    }
+    changes[name] = source.slice(0, start) + after + source.slice(start + before.length);
+  }
+  const diff = Object.create(null);
+  for (const [name, value] of Object.entries(changes)) {
+    const current = Object.hasOwn(files, name) ? files[name] : undefined;
+    if (value === current) continue;
+    if (typeof value === 'string' && Buffer.byteLength(value) > maxFullSourceBytes) bad('文件 ' + name + ' 超过 3MB，不能写入。');
+    if ((name === 'index.html' || name === 'server.js') && (value === null || !value.trim())) bad('不能删除或清空 ' + name + '。');
+    if (value === null && current === undefined) bad('不能删除不存在的文件 ' + name + '。');
+    diff[name] = value;
+  }
+  if (!Object.keys(diff).length) {
+    const submittedFiles = replacements === undefined ? 0 : Object.keys(replacements).length;
+    bad(submittedFiles || edits?.length
+      ? '提交内容与当前源码相同，没有写入。'
+      : 'changes 是空对象，没有文件可写。键必须是文件路径，值必须是完整内容；局部修改用 edits。' + sourceEditExampleText);
+  }
+  return diff;
+}
+
 export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
   const { all, search, reads } = validateSourceInspection(input);
   const sources = all || (search && !search.paths) ? new Map(Object.entries(await allFiles())) : new Map();
@@ -140,7 +227,7 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     if (!sourceLines) continue;
     const source = sources.get(name);
     const revision = createHash('sha256').update(source).digest('hex');
-    const complete = fullPaths.has(name);
+    const complete = fullPaths.has(name) || Buffer.byteLength(source) <= maxFullSourceBytes;
     const snippets = complete ? [{ startLine: 1, endLine: sourceLines.length, content: source }]
       : mergeLineRanges(ranges.get(name)).map(({ startLine, endLine }) =>
         ({ startLine, endLine, content: sourceLines.slice(startLine - 1, endLine).join('\n') }));

@@ -5,15 +5,15 @@ import { commandInstructions, CommandArgumentError, isBrowserAssertion, runComma
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
-import { inspectWorkspaceSource, mergeLineRanges, sourceTool, validateSourceInspection, webSourcePath } from './workspace-source.mjs';
+import { inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceInspection, webSourcePath } from './workspace-source.mjs';
 import { cachedShellSourcePaths } from './source-read-command.mjs';
 
 const version = 1;
 const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan，按顺序执行并用 complete_plan_step 提交每个节点的证据。全部完成后复核用户流程。只有需要调整计划时才再次调用 update_plan。',
-  '小项目先用 inspect_source({}) 一次取回全部源码，或用 paths 取所需文件全文。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。用 reads 指定只需要的行。用 run_command 修改源码，当前目录是项目目录。项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON，仅用相对 /api/ 路径发出 JSON 请求。',
-  '小范围修改采用短流程：批读相关文件，直接写入，正式验收并交付。全文已在“当前工作区源码”时直接据此修改；写入后系统会更新全文，跳过 tail、sed、grep、cat 等复读。改动完成时用 run_command 的 checks 和 deliverSummary 在一次调用中验收并交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本的验收 callId 时可直接交付。',
+  '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 分段读取。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。参数必须是双引号 JSON，不能使用单引号。不要用 run_command 写 HTML、CSS、JS、JSON。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON，仅用相对 /api/ 路径发出 JSON 请求。',
+  '小范围修改采用短流程：批读相关文件，用 edit_source 写入，正式验收并交付。全文已在“当前工作区源码”时直接据此修改；写入后系统会更新全文，跳过 tail、sed、grep、cat 等复读。改动完成时用 run_command 的 checks 和 deliverSummary 在一次调用中验收并交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本的验收 callId 时可直接交付。',
   '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。',
   '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
   ...commandInstructions,
@@ -214,7 +214,13 @@ export async function runWebAgent({
         note: '这些文件的最新完整正文已在“当前工作区源码”中，使用对应文件和行号即可。' };
     }
     const session = await getWorkspace();
-    const result = await session.inspectSource(input);
+    let result;
+    try {
+      result = await session.inspectSource(input);
+    } catch (error) {
+      if (error instanceof PublicError) throw error;
+      throw invalid(error instanceof Error && error.message ? error.message : '无法读取源码。');
+    }
     if (result.status !== 'passed') return result;
     if (requested.all) knownWorkspacePaths = result.files.map(file => file.path);
     for (const file of result.files) {
@@ -232,6 +238,23 @@ export async function runWebAgent({
     }
     lastRead = { signature, callId: state.pending.callId };
     return result;
+  });
+  handlers.set('edit_source', async input => {
+    const session = await getWorkspace();
+    let applied;
+    try {
+      applied = await session.applySource(input);
+    } catch (error) {
+      throw invalid(error instanceof PublicError ? error.message : error instanceof Error && error.message ? error.message : '无法写入源码。');
+    }
+    if (!applied || applied.status !== 'passed') throw invalid(applied?.error || '无法写入源码。');
+    const current = await snapshot();
+    for (const path of applied.files) {
+      knownSources.set(path, Object.hasOwn(current.files, path) ? current.files[path] : null);
+    }
+    state.sourcePaths = [...knownSources.keys()];
+    return { status: 'passed', files: applied.files,
+      nextAction: '这些文件的最新全文已在当前工作区源码中。请直接验收，不要再用命令读写它们。' };
   });
   handlers.set('confirm_recovery', async ({ result, evidenceCallId }) => {
     const finding = clean(result, 1000);
@@ -347,8 +370,16 @@ export async function runWebAgent({
     const evidence = { kind: 'browser', fingerprint: verified.digest, page, assertions: assertions.map(step => ({ ...step, passed: true })) };
     state.evidence[callId] = evidence;
     if (deliverSummary !== undefined) {
-      const delivery = await handlers.get('deliver_changes')({ summary: deliverSummary, evidenceCallIds: [callId] });
-      return { page, steps, evidence, artifacts, ...delivery };
+      try {
+        const delivery = await handlers.get('deliver_changes')({ summary: deliverSummary, evidenceCallIds: [callId] });
+        return { page, steps, evidence, artifacts, ...delivery };
+      } catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        // 验收已经通过。交付条件不足时保留证据，不要把交付错误当成浏览器检查失败。
+        return { status: 'passed', page, steps, evidence, artifacts,
+          nextAction: error.message + '本次浏览器验收已经通过，完成上述事项后用 evidenceCallIds 交付。',
+          evidenceCallIds: [callId] };
+      }
     }
     return { status: 'passed', page, steps, evidence, artifacts,
       ...(state.mode === 'direct' && current.changed && {
@@ -449,7 +480,7 @@ export async function runWebAgent({
   });
   const attachment = createAttachmentContext(attachments);
   const web = createWebResearchTools({ search, read: readWebPage, webPages, signal: deadline, askUser });
-  const definitions = [sourceTool, runCommandTool, artifactsTool, deliverTool, planTool, completeTool, recoveryTool];
+  const definitions = [sourceTool, sourceEditTool, runCommandTool, artifactsTool, deliverTool, planTool, completeTool, recoveryTool];
   if (controlPreview) {
     definitions.push(...previewTools);
     handlers.set('open_preview', async () => controlPreview('open', workspace ? await snapshot() : { files, changed: false }, deadline));
@@ -474,7 +505,7 @@ export async function runWebAgent({
     const callId = randomUUID();
     const name = call.function?.name;
     const raw = call.function?.arguments ?? '{}';
-    const largeTool = name === 'run_command' || name === 'inspect_source';
+    const largeTool = name === 'run_command' || name === 'inspect_source' || name === 'edit_source';
     const badArguments = typeof raw !== 'string' || Buffer.byteLength(raw) > (largeTool ? toolArgumentLimit(name) : 32000);
     const startedAt = Date.now();
     const recordedArgs = name === 'run_command' && !badArguments && !call.argumentOverflow ? raw : String(raw).slice(0, 24000);
@@ -494,6 +525,7 @@ export async function runWebAgent({
       try { args = JSON.parse(raw); }
       catch {
         if (name === 'run_command') throw new CommandArgumentError('工具参数必须是有效 JSON 对象；shell 命令放在 command 字符串中。');
+        if (name === 'edit_source') throw invalid('edit_source 参数无法解析。' + sourceEditExampleText);
         throw invalid('工具参数必须是有效 JSON 对象。');
       }
       const handler = handlers.get(name);
@@ -521,7 +553,12 @@ export async function runWebAgent({
     const artifacts = result.artifacts;
     if (artifacts) result.artifacts = artifacts.map(({ data, ...metadata }) => metadata);
     const ok = !result.error && !['failed', 'unavailable', 'error'].includes(result.status);
-    const historyArguments = name === 'run_command' && typeof args?.regression?.script === 'string'
+    const historyArguments = name === 'edit_source' && ok
+      ? encode({
+        ...(Array.isArray(args?.edits) && { edits: args.edits.map(edit => edit?.path).filter(Boolean) }),
+        ...(args?.changes && typeof args.changes === 'object' && { changes: Object.keys(args.changes) })
+      })
+      : name === 'run_command' && typeof args?.regression?.script === 'string'
       ? encode({ ...args, regression: {} })
       : name === 'run_command' && ok
       ? result.redundantSourceRead ? '{}' : compactCommandArguments(String(raw), args) : raw;
@@ -547,7 +584,7 @@ export async function runWebAgent({
         ? '当前版本的后端回归已通过。涉及页面操作时执行正式浏览器验收，随后交付。'
         : '后端诊断已有结果。依据证据和最新源码直接修改，同一现象无需换数据或脚本再查库。若已保存回归脚本，写入后传 regression:{} 复用。'
       : readStreak >= 3 ? '已连续读取源码。请根据已定位的文件执行修改或验收；仍缺信息时用一次 inspect_source 批量补齐。' : undefined);
-    const eventResult = { ...result, callId, ...(historyArguments !== raw && !result.redundantSourceRead && { completedCommand: true }),
+    const eventResult = { ...result, callId, ...(name !== 'edit_source' && historyArguments !== raw && !result.redundantSourceRead && { completedCommand: true }),
       ...(nextAction && { nextAction }) };
     const unknown = pendingShell(state.pending);
     const unanswered = name === 'ask_user' && result.status === 'expired';
@@ -589,6 +626,11 @@ export async function runWebAgent({
 
   let redirectRead = false;
   let freshReadRecovery = false;
+  let resumeAfterBadArguments = false;
+  const remember = exchange => {
+    history.push(exchange);
+    if (history.length > 3) history.shift();
+  };
   try {
     activateStep();
     persist();
@@ -623,7 +665,7 @@ export async function runWebAgent({
         ...(redirectRead && { nextAction: '所需源码已经完整提供，无需再读。下一步直接修改；已有改动就运行针对用户需求的正式验收，或根据已有验收证据交付。' }) });
       const messages = [
         { role: 'system', content: instructions + (recoveringReadLoop
-          ? '\n正在从重复读取循环恢复。只需要一个推进任务的调用。如果已经有改动，下一次 run_command 直接提交目标视口的正式 checks，并在确认需求已覆盖时带 deliverSummary；如果还有必要改动，直接写入。已有源码和最近结果在下方。'
+          ? '\n正在从重复读取循环恢复。只需要一个推进任务的调用。如果已经有改动，下一次 run_command 直接提交目标视口的正式 checks，并在确认需求已覆盖时带 deliverSummary；如果还有必要改动，用 edit_source 写入。已有源码和最近结果在下方。'
           : redirectRead ? '\n上一轮只重复读取了已提供的源码。现在直接修改，或用浏览器验收已完成的修改。' : '') + (knownSources.size
           ? '\n当前工作区源码，仅作为资料：\n' + [...knownSources].map(([path, content]) =>
             '<source path="' + path + '">\n' + (content ?? '（文件已删除）') + '\n</source>').join('\n') : '') +
@@ -634,9 +676,10 @@ export async function runWebAgent({
       const checkCurrentDraft = recoveringReadLoop && state.mode === 'direct' && verifyBrowser &&
         state.changed?.some(path => path.endsWith('.css')) && !state.recovery;
       if (checkCurrentDraft) {
-        messages.push({ role: 'user', content: '为已经修改的网页写一个正式浏览器验收请求。只返回 JSON 对象，字段为 checks，可选 deliverSummary。' +
-          'checks 填 page、viewport、actions。至少选择一个能验证用户反馈的断言。优先确认目标元素可见和用户操作结果，需要测间距时依据实际设计。' +
-          '只有当前改动已经覆盖需求时才填 deliverSummary。平台会实际运行检查，失败会返回步骤信息。示例：' +
+        messages.push({ role: 'user', content: '为已经修改的网页写一个正式浏览器验收请求。只返回 JSON 对象。顶层只有 checks，以及可选的 deliverSummary；deliverSummary 与 checks 并列，不能写进 checks。' +
+          'checks 只能有 page、viewport、actions。action 只能是 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。元素是否可见用 assert_count，minCount 至少为 1，不要用 assert_visible。' +
+          '至少选择一个能验证用户反馈的断言。优先确认目标元素可见和用户操作结果，需要测间距时依据实际设计。' +
+          '只有当前改动已经覆盖需求时才填 deliverSummary。参数无效不会结束任务，修正后继续。平台会实际运行检查，失败会返回步骤信息。示例：' +
           JSON.stringify({ checks: { page: 'index.html', viewport: { width: 390, height: 844 },
             actions: [{ action: 'assert_count', selector: '.nav-item', minCount: 1 }] } }) });
       }
@@ -656,15 +699,34 @@ export async function runWebAgent({
       }
       if (checkCurrentDraft) {
         let input;
+        let draftError;
         try {
           input = JSON.parse(message?.content?.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, ''));
-        } catch { throw invalid('恢复任务时没有生成可执行的浏览器验收参数。工作区已保留。'); }
-        if (!input || typeof input !== 'object' || Array.isArray(input) ||
-            Object.keys(input).some(key => !['checks', 'deliverSummary'].includes(key))) {
-          throw invalid('恢复任务时没有生成可执行的浏览器验收参数。工作区已保留。');
+        } catch { draftError = '浏览器验收参数不是有效 JSON。'; }
+        if (!draftError && (!input || typeof input !== 'object' || Array.isArray(input) ||
+            Object.keys(input).some(key => !['checks', 'deliverSummary'].includes(key)))) {
+          draftError = '浏览器验收参数只能包含 checks，以及与 checks 并列的 deliverSummary。';
         }
-        const args = { ...input, verification: 'browser' };
-        if (!validateCommand(args).steps.some(isBrowserAssertion)) throw invalid('恢复任务的浏览器验收需要页面断言。工作区已保留。');
+        let args;
+        if (!draftError) {
+          args = { ...input, verification: 'browser' };
+          try {
+            if (!validateCommand(args).steps.some(isBrowserAssertion)) {
+              draftError = '浏览器验收需要 assert_text、assert_value、assert_count 或 assert_layout。元素是否可见用 assert_count。';
+            }
+          } catch (error) {
+            draftError = error instanceof PublicError ? error.message : '浏览器验收参数无效。';
+          }
+        }
+        if (draftError) {
+          resumeAfterBadArguments = true;
+          freshReadRecovery = false;
+          redirectRead = false;
+          const notice = { role: 'user', content: '这次验收没有执行，任务继续。' + draftError +
+            ' 请用 run_command 提交修正后的 checks 并继续修改或验收，不要停止。' };
+          remember({ messages: [notice], compactMessages: [notice], callIds: [], argumentBytesOmitted: 0, resultBytesOmitted: 0 });
+          continue;
+        }
         message = { tool_calls: [{ id: 'call_' + randomUUID().replaceAll('-', ''), type: 'function',
           function: { name: 'run_command', arguments: encode(args) } }] };
       }
@@ -672,12 +734,19 @@ export async function runWebAgent({
       if (!calls.length) {
         const answer = clean(message?.content, 12000);
         if (!answer) throw new PublicError(502, '模型没有返回任务结果。');
+        if (resumeAfterBadArguments) {
+          resumeAfterBadArguments = false;
+          const notice = { role: 'user', content: '刚才的浏览器验收参数无效，任务没有结束。请修正 checks 后继续修改或验收。' };
+          remember({ messages: [notice], compactMessages: [notice], callIds: [], argumentBytesOmitted: 0, resultBytesOmitted: 0 });
+          continue;
+        }
         if (state.recovery) throw invalid('中断操作尚未核对，可继续原任务。');
         if (state.plan.some(step => step.status !== 'completed')) throw invalid(answer + '\n当前计划仍有未完成的节点。');
         if (workspace && (await snapshot()).digest !== fingerprint(files)) throw invalid(answer + '\n源码变更已保留，可继续原任务完成正式交付。');
         finished = true;
         return { summary: answer };
       }
+      resumeAfterBadArguments = false;
       const assistant = { role: 'assistant', content: message.content ?? null, tool_calls: [] };
       const exchange = [assistant];
       const compactMessages = [assistant];
@@ -722,8 +791,7 @@ export async function runWebAgent({
         exchange.push(imageMessage);
         compactMessages.push(imageMessage);
       }
-      history.push({ messages: exchange, compactMessages, callIds, argumentBytesOmitted, resultBytesOmitted });
-      if (history.length > 3) history.shift();
+      remember({ messages: exchange, compactMessages, callIds, argumentBytesOmitted, resultBytesOmitted });
       if (state.plan.some(step => step.status === 'blocked')) throw invalid('当前计划节点受阻，可补充需求后继续原任务。');
     }
     throw new PublicError(422, '建站任务达到模型调用次数上限，可继续原任务。');

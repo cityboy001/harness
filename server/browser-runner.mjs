@@ -394,6 +394,7 @@ if (import.meta.main) {
             if (message.op === 'ready') await respond(workspace.ready());
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
             else if (persistent && message.op === 'inspect_source') await respond(await workspace.inspectSource(message.input));
+            else if (persistent && message.op === 'apply_source') await respond(await workspace.applySource(message.input));
             else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'artifacts') await respond(await workspace.artifacts(message.paths));

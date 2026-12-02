@@ -20,14 +20,14 @@ const layoutExample = {
 
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
-  'run_command 有三种用法：普通 shell 只传 command，用它完成源文件修改。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。页面正式验收传 verification:"browser" 和 checks，通常省略 command。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
+  'run_command 有三种用法：普通 shell 只传 command，用来运行测试、查询数据和临时脚本，不写项目源码。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。页面正式验收传 verification:"browser" 和 checks，通常省略 command。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  '离线 Linux 容器使用 /bin/sh，每次从项目根目录开始。可用 Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。源码搜索和区间读取优先用 inspect_source。',
+  '离线 Linux 容器使用 /bin/sh，每次从项目根目录开始。可用 Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，不要用 cat、sed、grep、head、tail 分段读。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   '直接在 checks.actions 用 inspect 查看对应视口的 DOM 和边界，用 screenshot 一步返回截图。只含这两类动作时是诊断；改动交付需要正式断言。仅当这些动作无法完成自定义诊断时才用 CDP，通过 page.frameLocator("#preview") 定位项目内容并在 finally 断开连接。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
-  '正式浏览器验收由服务端打开 checks.page 指定的 HTML 文件，例如 index.html。视口设在 checks.viewport。只有 checks 时可省略 verification。无需 goto 或 wait_for；click 会等待控件可操作，assert_text 会等待文本。先断言初始状态，再执行交互，再断言结果。最小完整示例：' + JSON.stringify(browserExample),
+  '正式浏览器验收由服务端打开 checks.page 指定的 HTML 文件，例如 index.html。视口设在 checks.viewport。checks 只有 page、viewport、actions。deliverSummary 与 checks 并列，写在 run_command 顶层，不能放进 checks。只有 checks 时可省略 verification。页面已经由 checks.page 打开，actions 里不要写 open、goto、navigate 或 wait_for。click 会等待控件可操作，assert_text 会等待文本。元素是否可见用 assert_count，minCount 至少为 1，不要使用 assert_visible。action 只能是 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。先断言初始状态，再执行交互，再断言结果。最小完整示例：' + JSON.stringify(browserExample),
   '移动端布局示例：' + JSON.stringify(layoutExample),
   '测量对齐用 {"action":"assert_layout","selector":".trash-link","reference":".nav","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}。对齐指标可以省略 comparison 和 limit，分别默认为 equals 和 0。间距、Inset 和宽度差需要写出 min/max/equals 以及实际要求的阈值。截图在工具结果中直接返回，只有明确需要重新取回时才用已有 artifactId。',
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
@@ -48,7 +48,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '普通 shell 用 command 修改或检查文件。后端测试用 verification:"backend"，可用 command 检查真实 API，验收时请勿改源码。浏览器验收用 verification:"browser" 和 checks。',
+    description: '运行 shell、后端测试或浏览器验收。修改 HTML、CSS、JS、JSON 用 edit_source，不要在这里写源码。后端测试用 verification:"backend"。浏览器验收用 verification:"browser" 和 checks。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -62,7 +62,7 @@ export const runCommandTool = {
         deliverSummary: { type: 'string', description: '当前修改已完成时可与正式浏览器断言一起提交。断言通过后用这段摘要交付，失败时保留草稿。' },
         checks: {
           type: 'object', additionalProperties: false, required: ['actions'],
-          description: '浏览器步骤。只传 checks 时可省略 verification。页面自动打开，动作使用 action，文本断言使用 value。',
+          description: '浏览器步骤，只能含 page、viewport、actions。deliverSummary 写在 run_command 顶层。页面自动打开。元素是否可见用 assert_count。',
           properties: {
             page, viewport,
             actions: { ...actions, maxItems: maxAcceptanceActions, items: { ...actions.items, properties: actionProperties, additionalProperties: false } }
@@ -99,7 +99,14 @@ export function validateCommand(args) {
     (args?.command === undefined || args?.deliverSummary !== undefined);
   const verification = impliedBrowser ? 'browser' : args?.verification;
   ensureObject(args, properties, 'run_command');
-  const { command, timeoutMs, checks: submittedChecks, deliverSummary, regression } = args;
+  let { command, timeoutMs, checks: submittedChecks, deliverSummary, regression } = args;
+  // 模型常把交付摘要写进 checks。它只属于 run_command 顶层，取出后再校验 checks。
+  if (submittedChecks && typeof submittedChecks === 'object' && !Array.isArray(submittedChecks) &&
+      Object.hasOwn(submittedChecks, 'deliverSummary')) {
+    if (deliverSummary === undefined) deliverSummary = submittedChecks.deliverSummary;
+    submittedChecks = { ...submittedChecks };
+    delete submittedChecks.deliverSummary;
+  }
   if (regression !== undefined) {
     if (verification !== 'backend' || command !== undefined) {
       throw new CommandArgumentError('regression 只用于 verification:"backend"，并且不能与 command 同传。');
@@ -151,8 +158,15 @@ export function validateCommand(args) {
   if (launch.error) throw new CommandArgumentError(launch.error);
   if (Array.isArray(checks.actions) && checks.actions.length <= maxAcceptanceActions) {
     const normalized = [];
-    for (const [index, step] of checks.actions.entries()) {
-      ensureObject(step, actionProperties, '第 ' + (index + 1) + ' 步');
+    for (const [index, original] of checks.actions.entries()) {
+      // 页面由 checks.page 打开，打开类步骤不是验收动作。
+      if (original?.action === 'open' || original?.action === 'navigate') continue;
+      ensureObject(original, actionProperties, '第 ' + (index + 1) + ' 步');
+      const step = original.action === 'assert_visible'
+        ? typeof original.value === 'string' && original.value.trim()
+          ? { ...original, action: 'assert_text' }
+          : { ...original, action: 'assert_count', minCount: original.minCount ?? 1 }
+        : original;
       if (step.action === 'goto' || step.action === 'wait_for' || step.action === 'wait_for_text') {
         throw new CommandArgumentError('第 ' + (index + 1) + ' 步不支持 ' + step.action +
           '。用 checks.page 打开页面，用 assert_text 的 value 等待可见文字。');
