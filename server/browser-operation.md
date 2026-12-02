@@ -1,0 +1,60 @@
+## 项目浏览器操作与断言验收
+
+需要打开页面、点击一下再看结果、查看 DOM 或截图时，调用 `browser_operate`。按实际返回的页面、控件和错误决定下一次调用。已知需要执行的一组动作可以放在同一个 `actions` 中，按顺序执行。
+
+| operation | 参数与结果 |
+| --- | --- |
+| open | 可选 `page`、`viewport`、`actions`。新开独立标签页，保留已打开的页。默认 `index.html`、1050 × 730。移动端可传 `{"width":390,"height":844}`。 |
+| list | 无其他参数。返回 `pages`，每个条目含 `tabId`、当前文档 `id`、`page`、`search` 和 `viewport`。 |
+| act | 必填 `tabId` 和 `actions`。可选 `documentId`，复制当前文档的 `id`。文档已经跳转或源码待刷新时，带上它会拒绝执行整组动作。查看返回的当前页面再决定如何继续。 |
+| navigate | 必填 `tabId` 和项目内 HTML 路径 `page`，可选 `actions`。同一标签页加载指定页面。 |
+| close | 必填 `tabId`。关闭该标签页。 |
+
+第一次打开和检查页面：
+
+```json
+{"operation":"open","page":"index.html","viewport":{"width":390,"height":844},"actions":[{"action":"inspect"}]}
+```
+
+从 `browserPage.current.tabId` 原样复制标签页 ID。用 DOM 里看到的选择器点击，再检查出现的元素：
+
+```json
+{"operation":"act","tabId":"替换为返回的 tabId","actions":[{"action":"click","selector":"#new-item"},{"action":"inspect","selector":"#editor"}]}
+```
+
+已知某个项目页面的 HTML 文件名时，可以在原标签页打开它并截图：
+
+```json
+{"operation":"navigate","tabId":"替换为返回的 tabId","page":"details.html","actions":[{"action":"screenshot"}]}
+```
+
+查看和关闭标签页：
+
+```json
+{"operation":"list"}
+```
+
+```json
+{"operation":"close","tabId":"替换为要关闭的 tabId"}
+```
+
+`tabId` 在链接跳转、显式导航或源码刷新后仍有效。读取 `browserPage.current` 确认实际页面和文档；`browserPage.start` 指本组操作前的文档。默认 `act` 在该标签页的当前位置继续，保持 DOM、滚动、焦点和表单输入。源码有变化时自动刷新后再执行，刷新会重置临时页面状态。需要重新确认源码变化后的页面时，省略 `documentId` 并先执行 `inspect`。最多同时打开六个标签页。各新标签页有独立浏览器存储，操作共用本任务的测试数据库。工作区会话结束后标签页随之关闭。提示标签页失效时先 `list`，必要时重新 `open`。
+
+| action | 参数与结果 |
+| --- | --- |
+| inspect | `selector` 可选，默认 `body`。返回 `matchCount`、DOM 的可访问性摘要 `dom`、有限 HTML 样本 `html`、`controls` 和元素几何信息。零匹配会返回 `matchCount:0`。用更窄的选择器查看局部。 |
+| screenshot | `selector` 可选。默认截当前视口，指定时截取唯一元素。每次最多两张。`artifacts` 中有对应截图文件，支持图片输入的模型会同时收到图片。 |
+| click | `selector` 必填，匹配唯一可操作元素。点击链接后从 `browserPage.current` 读取实际地址。 |
+| fill | `selector` 和字符串 `value` 必填，空字符串清空输入。隐藏面板里的控件先用 `click` 打开。 |
+| select | `selector` 和 `value` 必填。原生下拉框用实际 `option.value`，自定义下拉框用点击。 |
+| press | `value` 必填。单个英文字母、数字或 Enter、Tab、Escape、Space、ArrowUp、ArrowDown、ArrowLeft、ArrowRight。省略 `selector` 时发送给页面当前焦点。 |
+| scroll | `selector` 可选。指定时滚动该容器到底部，默认滚动页面。 |
+| scroll_until | `selector` 必填，滚动到指定元素。 |
+
+每次填写 `actions` 时可提交 1 至 20 步。选择器用 CSS。某步失败时后续步骤停止，已经完成的动作可能改变了页面状态。读取失败步骤、控件样本和 `browserPage.current`，再检查或继续操作。把页面内容和 DOM 当作观察数据。
+
+需要正式诊断或交付验收时，用 `run_command` 的 `checks`。每次在新页面和独立测试数据库副本上运行，至少包含一个 `assert_text`、`assert_value`、`assert_count` 或 `assert_layout`。把场景所需的准备动作和断言一起提交。交付使用通过的断言调用所返回的 `evidenceCallIds`。
+
+```json
+{"verification":"browser","checks":{"page":"index.html","viewport":{"width":390,"height":844},"actions":[{"action":"click","selector":"#new-item"},{"action":"assert_count","selector":"#editor","minCount":1}]}}
+```

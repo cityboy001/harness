@@ -99,7 +99,7 @@ async function measureLayout(frame, step) {
   }, step, { timeout: actionTimeout });
 }
 
-async function performAction(page, frame, step) {
+async function performAction(page, frame, step, { includeMarkup = false } = {}) {
   const target = step.selector ? frame.locator(step.selector) : frame.locator('body');
   const options = { timeout: actionTimeout };
   switch (step.action) {
@@ -120,6 +120,10 @@ async function performAction(page, frame, step) {
       }), maxInspectSamples);
       return {
         dom: samples.join('\n').slice(0, 4500),
+        ...(includeMarkup && { html: await target.evaluateAll((elements, limit) => {
+          const samples = elements.slice(0, limit);
+          return samples.map(element => element.outerHTML.slice(0, Math.floor(4500 / samples.length))).join('\n');
+        }, maxInspectSamples) }),
         matchCount,
         geometry,
         controls: await visibleControls(target)
@@ -328,7 +332,7 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
   }
 }
 
-async function runBrowserActions(page, frame, actions, errors, settleDiagnostic) {
+async function runBrowserActions(page, frame, actions, errors, settleNavigation) {
   const steps = [];
   const screenshots = [];
   for (const step of actions) {
@@ -348,14 +352,14 @@ async function runBrowserActions(page, frame, actions, errors, settleDiagnostic)
         if (verdict && verdict.status !== 'passed') break;
         continue;
       }
-      const outcome = await performAction(page, frame, step);
+      const outcome = await performAction(page, frame, step, { includeMarkup: Boolean(settleNavigation) });
       if (outcome.screenshot) {
         screenshots.push({ step: steps.length + 1, ...outcome.screenshot });
         delete outcome.screenshot;
       }
-      if (settleDiagnostic && ['click', 'fill', 'select', 'press', 'scroll', 'scroll_until'].includes(step.action)) {
+      if (settleNavigation && ['click', 'fill', 'select', 'press', 'scroll', 'scroll_until'].includes(step.action)) {
         actionApplied = true;
-        await settleDiagnostic();
+        await settleNavigation();
       }
       steps.push({ action: step.action, ok: true, ...outcome });
     } catch (error) {
@@ -378,7 +382,7 @@ async function runBrowserActions(page, frame, actions, errors, settleDiagnostic)
   await page.waitForFunction(() => window.builderPending === 0, undefined, { timeout: 2300 }).catch(() => {
     errors.push('A preview API request did not complete.');
   });
-  await settleDiagnostic?.().catch(error => errors.push(String(error.message).split('\n')[0].slice(0, 300)));
+  await settleNavigation?.().catch(error => errors.push(String(error.message).split('\n')[0].slice(0, 300)));
   const dom = await snapshot(frame.locator('body')).catch(() => '');
   return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors,
     ...(screenshots.length ? { screenshots } : {}) };
@@ -393,40 +397,55 @@ export async function browserTest(input, options = {}) {
   return { steps: [], ...result };
 }
 
-export function createBrowserDiagnostics(workspace, { executablePath } = {}) {
-  let browser, context, tab, lastPage, loadedDigest;
-
-  function currentPage() {
-    return browser?.isConnected() && tab && !tab.page.isClosed() ? tab.document : undefined;
-  }
+export function createBrowserOperations(workspace, { executablePath } = {}) {
+  const tabs = new Map();
+  const maxTabs = 6;
+  let browser;
 
   async function close() {
     await browser?.close().catch(() => {});
-    browser = context = tab = undefined;
+    browser = undefined;
+    tabs.clear();
   }
 
   async function newTab(viewport) {
     if (!browser?.isConnected()) {
       browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
+      browser.once('disconnected', () => tabs.clear());
     }
-    await context?.close().catch(() => {});
-    context = await browser.newContext({ viewport });
-    const page = await context.newPage();
-    const next = { page, frame: page.frameLocator('#preview'), errors: [] };
+    const context = await browser.newContext({ viewport });
+    let page;
+    try {
+      page = await context.newPage();
+    } catch (error) {
+      await context.close().catch(() => {});
+      throw error;
+    }
+    const tabId = randomUUID();
+    const tab = { tabId, context, page, frame: page.frameLocator('#preview'), errors: [] };
+    tabs.set(tabId, tab);
+    page.once('close', () => {
+      if (tabs.delete(tabId)) void context.close().catch(() => {});
+    });
     page.on('pageerror', error => {
-      if (next.errors.length < 5) next.errors.push(error.message.slice(0, 300));
+      if (tab.errors.length < 5) tab.errors.push(error.message.slice(0, 300));
     });
     page.on('framenavigated', frame => {
       if (frame !== page.mainFrame()) return;
       const url = new URL(frame.url());
-      next.document = url.origin === workspace.url ? {
-        id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search, viewport
+      tab.document = url.origin === workspace.url ? {
+        tabId, id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search, viewport
       } : undefined;
     });
-    tab = next;
+    return tab;
   }
 
-  async function waitForDocument() {
+  async function closeTab(tab) {
+    tabs.delete(tab.tabId);
+    await tab.context.close().catch(() => {});
+  }
+
+  async function waitForDocument(tab) {
     // Preview links cross a MessagePort before the parent starts navigating.
     // Let that message arrive and wait for the destination frame to mount.
     await tab.page.waitForFunction(async () => {
@@ -436,61 +455,65 @@ export function createBrowserDiagnostics(workspace, { executablePath } = {}) {
     await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
   }
 
-  async function browse({ actions, page, viewport, freshPage, reusePageId }) {
-    const validated = previewActions(actions, maxAcceptanceActions);
+  async function browse({ operation, tabId, documentId, actions = [], page, viewport }) {
+    if (operation === 'list') {
+      return { status: 'passed', pages: [...tabs.values()].map(tab => tab.document).filter(Boolean) };
+    }
+    const opening = operation === 'open';
+    let tab = tabs.get(tabId);
+    if (!opening && !tab) return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND',
+      error: '找不到该标签页。用 browser_operate 的 list 查看当前标签页，或用 open 重新打开。' };
+    if (operation === 'close') {
+      const previous = tab.document;
+      await closeTab(tab);
+      return { status: 'passed', browserPage: { state: 'closed', reason: 'close_requested', previous } };
+    }
+    if (opening && tabs.size >= maxTabs) return { status: 'failed', errorCode: 'BROWSER_TAB_LIMIT',
+      error: '最多同时打开 ' + maxTabs + ' 个标签页。用 list 查看，再用 close 关闭一个页面。' };
+    const validated = actions.length ? previewActions(actions) : [];
     if (!validated || validated.some(step => step.action.startsWith('assert_'))) {
-      return { status: 'failed', error: '诊断步骤只接受页面操作和观察。', steps: [] };
+      return { status: 'failed', error: '浏览器操作只接受交互和观察。断言用 run_command 的 checks。', steps: [] };
     }
     const snap = await workspace.snapshot();
     if (snap.status !== 'passed') return snap;
     const digest = workspaceSourceDigest(snap.files);
-    const previous = lastPage;
-    let state, reason, start;
+    const previous = tab?.document;
+    let start;
     try {
-      if (!freshPage && currentPage()) await waitForDocument();
-      const active = currentPage();
-      const targetPage = page ?? (active && Object.hasOwn(snap.files, active.page) ? active.page : 'index.html');
+      if (!opening && operation !== 'navigate') await waitForDocument(tab);
+      const active = tab?.document;
+      const targetPage = page ?? active?.page ?? 'index.html';
       const launch = normalizeBrowserContext({ page: targetPage, viewport: viewport ?? active?.viewport }, snap.files);
-      const viewportChanged = active && viewport &&
-        (viewport.width !== active.viewport.width || viewport.height !== active.viewport.height);
-      const sourceChanged = active && loadedDigest !== digest;
-      const pageChanged = active && targetPage !== active.page;
-      if (reusePageId !== undefined && (reusePageId !== active?.id || sourceChanged || viewportChanged || pageChanged)) {
-        lastPage = active ?? lastPage;
-        const change = sourceChanged ? '源码已变化，需要重新加载。'
-          : viewportChanged || pageChanged ? '请求的页面或视口需要重新加载。' : '当前文档 ID 与请求复用的 ID 不一致。';
+      const sourceChanged = Boolean(tab && tab.loadedDigest !== digest);
+      if (documentId !== undefined && (documentId !== active?.id || sourceChanged)) {
+        const change = sourceChanged ? '源码已变化，需要重新加载。' : '当前文档已切换。';
         return { status: 'failed', errorCode: 'BROWSER_PAGE_MISMATCH',
           error: change + '本次未执行步骤。',
-          browserPage: { state: 'unchanged', reason: 'reuse_mismatch', previous, current: active } };
+          browserPage: { state: 'unchanged', reason: sourceChanged ? 'source_changed' : 'document_changed', previous, current: active },
+          steps: [] };
       }
       if (launch.error) return { status: 'failed', error: '当前源码中找不到 ' + targetPage + '。可用页面：' +
         Object.keys(snap.files).filter(name => name.endsWith('.html')).join('、').slice(0, 650) + '。',
         browserPage: { state: 'unchanged', reason: 'page_missing', previous, current: active } };
-      if (!active || freshPage || viewportChanged) {
-        state = 'opened';
-        reason = freshPage ? 'fresh_requested' : viewportChanged ? 'viewport_changed' : previous ? 'page_closed' : 'first_open';
-        await newTab(launch.viewport);
-      } else if (sourceChanged || pageChanged) {
-        state = 'reloaded';
-        reason = pageChanged ? 'page_changed' : 'source_changed';
-      } else {
-        state = 'reused';
-        reason = previous?.id === active.id ? 'same_document' : 'navigation_between_calls';
-      }
+      const navigating = operation === 'navigate';
+      const state = opening ? 'opened' : navigating || sourceChanged ? 'reloaded' : 'reused';
+      const reason = opening ? 'open_requested' : navigating ? 'navigate_requested'
+        : sourceChanged ? 'source_changed' : previous?.id === active?.id ? 'same_document' : 'navigation_between_calls';
+      if (opening) tab = await newTab(launch.viewport);
+      const settleNavigation = () => waitForDocument(tab);
       if (state !== 'reused') {
-        const search = targetPage === active?.page ? active.search : '';
+        const search = !navigating && targetPage === active?.page ? active.search : '';
         await tab.page.goto(workspace.url + '/' + targetPage + search, { timeout: 5000 });
-        await waitForDocument();
-        loadedDigest = digest;
+        await settleNavigation();
+        tab.loadedDigest = digest;
       }
-      start = currentPage();
-      const errors = [];
-      const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), errors, waitForDocument);
-      if (tab.errors.length) result.errors.push(...tab.errors.splice(0));
-      lastPage = currentPage() ?? start ?? lastPage;
-      return { ...result, browserPage: { state, reason, previous, start, current: currentPage() } };
+      start = tab.document;
+      const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
+      result.errors.push(...tab.errors.splice(0));
+      if (result.errors.length) result.status = 'failed';
+      return { ...result, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
-      await close();
+      if (tab) await closeTab(tab);
       return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
         browserPage: { state: 'closed', reason: 'browser_error', previous, start } };
     }
@@ -508,7 +531,7 @@ if (import.meta.main) {
     const input = JSON.parse(first.value);
     const options = { executablePath: process.env.BUILDER_TEST_CHROMIUM };
     if (input.mode === 'session' || input.mode === 'web-agent') {
-      let workspace, setupError, diagnostics;
+      let workspace, setupError, browserOperations;
       try {
         // Deployment runs exactly once. Even a failed setup answers the caller's ready request.
         const persistent = input.mode === 'web-agent';
@@ -516,7 +539,7 @@ if (import.meta.main) {
           workspace = await createCandidateWorkspace(input, {
             ...options, ...(persistent && { persistentDirectory: '/task' })
           });
-          if (persistent) diagnostics = createBrowserDiagnostics(workspace, options);
+          if (persistent) browserOperations = createBrowserOperations(workspace, options);
         }
         catch (error) { setupError = error.message; }
         for await (const line of reader) {
@@ -533,13 +556,13 @@ if (import.meta.main) {
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
             else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
-            else if (persistent && message.op === 'browse') await respond(await diagnostics.browse(message));
+            else if (persistent && message.op === 'browse') await respond(await browserOperations.browse(message));
             else if (message.op === undefined && typeof message.command === 'string') await respond(await workspace.runCommand(message.command, message.timeoutMs));
             else throw new Error('未知的候选容器操作。');
           } catch (error) { await respond({ status: 'failed', error: String(error.message).slice(0, 500) }); }
         }
       } finally {
-        await diagnostics?.close();
+        await browserOperations?.close();
         await workspace?.close();
       }
     } else {

@@ -23,12 +23,12 @@ function parseObject(raw?: string | null): Record<string, unknown> | undefined {
   } catch { /* Some older progress details contain a partial JSON record. */ }
 }
 
-function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState): CommandLog {
+function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState, browserOperation = false): CommandLog {
   const input = parseObject(args);
   const command = typeof input?.command === 'string' && input.command.trim() ? input.command : undefined;
   const checks = input?.checks && typeof input.checks === 'object' && !Array.isArray(input.checks)
     ? input.checks as Record<string, unknown> : undefined;
-  const browser = input?.verification === 'browser' || (input?.verification === undefined && checks !== undefined && !command);
+  const browser = browserOperation || input?.verification === 'browser' || (input?.verification === undefined && checks !== undefined && !command);
   const backend = input?.verification === 'backend';
   const acceptance = Array.isArray(checks?.actions) && checks.actions.some(step => step &&
     ['assert_text', 'assert_value', 'assert_count', 'assert_layout', 'assert_visible'].includes(step.action));
@@ -45,7 +45,9 @@ function commandLog(args: string, result?: string | null, error?: string | null,
   const pageLabel = typeof page === 'string' ? page + (browserPage?.current?.search ?? '')
     : acceptance ? 'index.html' : undefined;
   const navigated = browserPage?.start?.id && browserPage.current?.id && browserPage.start.id !== browserPage.current.id;
-  const browserTitle = [acceptance ? '浏览器验收' : '浏览器诊断', pageLabel,
+  const operations: Record<string, string> = { open: '打开页面', list: '列出页面', act: '操作页面', navigate: '跳转页面', close: '关闭页面' };
+  const operation = browserOperation && typeof input?.operation === 'string' ? operations[input.operation] : undefined;
+  const browserTitle = [browserOperation ? '浏览器操作' : acceptance ? '浏览器验收' : '浏览器诊断', operation, pageLabel,
     viewport?.width && viewport.height ? viewport.width + ' × ' + viewport.height : undefined, pageStatus, navigated && '已跳转']
     .filter(Boolean).join(' · ');
   const output = typeof parsed?.output === 'string' ? parsed.output : parsed ? JSON.stringify(parsed, null, 2) : result ?? undefined;
@@ -68,11 +70,16 @@ function commandLog(args: string, result?: string | null, error?: string | null,
 }
 
 export function toolCommand(call: AgentToolCall): CommandLog {
-  return commandLog(call.arguments, call.result, call.error, call.failed && call.state === 'complete' ? 'failed' : call.state);
+  return commandLog(call.arguments, call.result, call.error, call.failed && call.state === 'complete' ? 'failed' : call.state,
+    call.name === 'browser_operate');
+}
+
+export function isCommandTool(name: string) {
+  return name === 'run_command' || name === 'browser_operate';
 }
 
 function isCommandActivity(event: AgentEvent): event is Activity {
-  return event.kind === 'activity' && (event.detail === 'run_command' || event.detail.endsWith(' · run_command'));
+  return event.kind === 'activity' && isCommandTool(event.detail.split(' · ').at(-1) ?? '');
 }
 
 function activityCommand(event: Activity): CommandLog {
@@ -80,12 +87,12 @@ function activityCommand(event: Activity): CommandLog {
   const state = event.details?.match(/\n状态：(running|complete|failed|stopped|interrupted)\n/)?.[1] as CommandState | undefined;
   const result = details?.[2] === '结果' ? details[3] : undefined;
   const error = details?.[2] === '错误' ? details[3] : undefined;
-  return commandLog(details?.[1] ?? event.decision ?? '', result, error, state);
+  return commandLog(details?.[1] ?? event.decision ?? '', result, error, state, event.detail.endsWith('browser_operate'));
 }
 
 export function activityCommands(events: AgentEvent[], tools: AgentToolCall[], runStartedAt?: number) {
   const commands = new Map<AgentEvent, CommandLog>();
-  const calls = tools.filter(call => call.name === 'run_command' && !call.agent);
+  const calls = tools.filter(call => isCommandTool(call.name) && !call.agent);
   const callsById = new Map(calls.map(call => [call.id, call]));
 
   // Legacy events kept only an argument prefix. The trace also includes tools from earlier attempts.

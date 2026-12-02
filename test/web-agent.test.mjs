@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createApp } from '../server/app.mjs';
-import { browserTest, createBrowserDiagnostics } from '../server/browser-runner.mjs';
+import { browserTest, createBrowserOperations } from '../server/browser-runner.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
@@ -301,7 +301,7 @@ test('web agent batches source lookups and keeps older source out of model histo
   await assert.rejects(workspace.inspectSource({ reads: [{ path: '../server.js' }] }), /项目内路径/);
 });
 
-test('full project reads stay available after diagnostics and refresh after a write', async t => {
+test('full project reads stay available after browser operations and refresh after a write', async t => {
   const files = { 'index.html': '<h1>Notes</h1>\r\n', 'app.css': '/* ' + '甲'.repeat(12000) + ' */\n',
     'app.js': '/* ' + '乙'.repeat(12000) + ' */\n', 'server.js': backend };
   const workspace = await createCandidateWorkspace({ files });
@@ -311,7 +311,7 @@ test('full project reads stay available after diagnostics and refresh after a wr
   const result = await runWebAgent({
     taskId: 'full-source', baseRevision: null, prompt: '修改手机标题', files,
     signal: new AbortController().signal, saveCheckpoint() {},
-    openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {} }),
+    openWorkspace: () => ({ ...workspace, browse: () => ({ status: 'passed' }), async stop() {}, async remove() {} }),
     verifyBrowser: (_files, steps) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })) }),
     publish: async next => { assert.equal(next['app.css'], 'h1{color:red}'); return 'test-revision'; },
     onToolEvent(event) { if (event.name === 'inspect_source' && event.state === 'complete') pinnedRead = JSON.parse(event.result); },
@@ -322,7 +322,7 @@ test('full project reads stay available after diagnostics and refresh after a wr
         case 1:
           assert.deepEqual(Object.fromEntries(pinnedRead.files.map(file => [file.path, file.snippets[0].content])), files);
           assert.match(system, /甲{12000}/);
-          return call('run_command', { checks: { actions: [{ action: 'inspect', selector: 'h1' }] } });
+          return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'h1' }] });
         case 2:
           assert.match(system, /甲{12000}/);
           assert.match(system, /乙{12000}/);
@@ -386,7 +386,7 @@ test('known source shell reads are skipped and a prolonged reread loop preserves
   assert.deepEqual(checkpoint.sourcePaths, ['app.css']);
 });
 
-test('browser diagnostics export screenshots in one call and exclude them from delivery evidence', async () => {
+test('browser operations export screenshots in one call and exclude them from delivery evidence', async () => {
   const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend };
   const actions = [{ action: 'inspect', selector: 'h1' }, { action: 'screenshot' }];
   let turn = 0;
@@ -394,9 +394,10 @@ test('browser diagnostics export screenshots in one call and exclude them from d
     taskId: 'diagnostic-shot', baseRevision: null, prompt: '查看手机布局', files,
     signal: new AbortController().signal, saveCheckpoint() {},
     openWorkspace: () => ({ ready: () => ({ status: 'passed' }), snapshot: () => ({ status: 'passed', files }),
+      browse: ({ actions: steps }) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })),
+        screenshots: [{ step: 2, data: 'image' }] }),
       async stop() {}, async remove() {} }),
-    verifyBrowser: (_files, steps) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })),
-      screenshots: [{ step: 2, data: 'image' }] }),
+    verifyBrowser: () => assert.fail('Browser operation must not call the acceptance runner'),
     saveArtifacts([artifact]) {
       assert.match(artifact.path, /^shots\/browser-.+-2\.jpg$/);
       return [{ ...artifact, id: 'shot', mime: 'image/jpeg' }];
@@ -407,7 +408,7 @@ test('browser diagnostics export screenshots in one call and exclude them from d
     },
     complete(messages) {
       const step = turn++;
-      if (step === 0) return call('run_command', { checks: { actions } });
+      if (step === 0) return call('browser_operate', { operation: 'open', actions });
       const result = lastTool(messages);
       if (step === 1) return call('get_workspace_artifacts', { paths: ['../tmp/m800.png'] });
       if (step === 2) {
@@ -424,7 +425,7 @@ test('browser diagnostics export screenshots in one call and exclude them from d
   assert.equal(output.summary, '截图已完成');
 });
 
-test('diagnostics continue on the same document and identify navigation, reloads and fresh tabs', {
+test('browser operations keep multiple tabs and their state across isolated acceptance, navigation and source changes', {
   skip: !chromium, timeout: 35000
 }, async t => {
   const viewport = { width: 390, height: 844 };
@@ -439,54 +440,61 @@ test('diagnostics continue on the same document and identify navigation, reloads
     'server.js': backend
   };
   const workspace = await createCandidateWorkspace({ files });
-  const diagnostics = createBrowserDiagnostics(workspace, { executablePath: chromium });
+  const operations = createBrowserOperations(workspace, { executablePath: chromium });
   t.after(async () => {
-    await diagnostics.close();
+    await operations.close();
     await workspace.close();
   });
   const inspect = selector => ({ action: 'inspect', selector });
   const click = selector => ({ action: 'click', selector });
   const fill = (selector, value) => ({ action: 'fill', selector, value });
   const commands = [
-    { verification: 'browser', checks: { page: 'index.html', viewport, actions: [click('#open'), inspect('#title')] } },
-    { checks: { actions: [fill('#title', 'Draft')] } },
+    { operation: 'open', page: 'index.html', viewport, actions: [click('#open'), inspect('#title')] },
+    { operation: 'act', actions: [fill('#title', 'Draft')] },
     { checks: { actions: [{ action: 'assert_count', selector: '#title', maxCount: 0 }] } },
-    { checks: { actions: [{ action: 'press', value: 'Enter' }, inspect('#saved')] } },
-    { checks: { actions: [click('a'), inspect('h1'), fill('#detail', 'Keep')] } },
-    { checks: { actions: [fill('#detail', 'Unexpected')] } },
-    { checks: { actions: [click('#missing')] } },
-    { checks: { actions: [inspect('#detail'), inspect('#missing')] } },
-    { checks: { actions: [inspect('h1')] } },
-    { checks: { actions: [inspect('h1'), inspect('#stored')] } },
-    { checks: { viewport: { width: 500, height: 700 }, actions: [inspect('#stored')] } },
-    { checks: { freshPage: true, actions: [inspect('#detail')] } },
-    { checks: { page: 'index.html', actions: [inspect('#title')] } }
+    { operation: 'act', actions: [{ action: 'press', value: 'Enter' }, inspect('#saved')] },
+    { operation: 'act', actions: [click('a'), inspect('h1'), fill('#detail', 'Keep')] },
+    { operation: 'act', actions: [fill('#detail', 'Unexpected')] },
+    { operation: 'act', actions: [click('#missing')] },
+    { operation: 'act', actions: [inspect('#detail'), inspect('#missing')] },
+    { operation: 'act', actions: [inspect('h1')] },
+    { operation: 'act', actions: [inspect('h1'), inspect('#stored')] },
+    { operation: 'open', page: 'details.html', viewport: { width: 500, height: 700 } },
+    { operation: 'list' },
+    { operation: 'navigate', page: 'index.html', actions: [inspect('#title')] },
+    { operation: 'close' },
+    { operation: 'act', actions: [inspect('h1')] },
+    { operation: 'list' },
+    { checks: { page: 'details.html', actions: [{ action: 'assert_text', selector: '#stored', value: 'Empty' }] } }
   ];
   let turn = 0;
-  let first, details, reloaded, resized, fresh;
+  let first, details, reloaded, fresh;
   let verified = 0;
   const result = await runWebAgent({
     taskId: 'browser-journey', baseRevision: null, prompt: '逐步检查编辑流程', files,
     signal: t.signal, saveCheckpoint() {},
-    openWorkspace: () => ({ ...workspace, browse: diagnostics.browse, async stop() {}, async remove() {} }),
+    openWorkspace: () => ({ ...workspace, browse: operations.browse, async stop() {}, async remove() {} }),
     verifyBrowser(files, actions, _signal, context) {
       verified++;
       return browserTest({ files, actions, ...context }, { executablePath: chromium });
     },
-    async complete(messages) {
+    async complete(messages, _maxTokens, { tools }) {
       const index = turn++;
+      assert.ok(tools.some(tool => tool.function.name === 'browser_operate'));
+      assert.match(messages[0].content, /browserPage.current.tabId/);
       if (index) {
         const result = lastTool(messages);
         const { browserPage: page, steps } = result;
-        assert.equal(result.status, [6, 7, 9].includes(index) ? 'failed' : 'passed', JSON.stringify(result));
-        if (index !== 3) assert.equal(result.evidence, undefined);
+        assert.equal(result.status, [6, 7, 9, 15].includes(index) ? 'failed' : 'passed', JSON.stringify(result));
+        if (![3, 17].includes(index)) assert.equal(result.evidence, undefined);
         switch (index) {
           case 1:
-            assert.equal(page.reason, 'first_open');
+            assert.equal(page.reason, 'open_requested');
             first = page.current;
             assert.deepEqual(first.viewport, viewport);
             assert.equal(steps[1].controls[0].id, 'title');
-            commands[index].checks.reusePageId = first.id;
+            assert.match(steps[1].html, /<input id="title"/);
+            commands[index].documentId = first.id;
             break;
           case 2:
             assert.equal(page.state, 'reused');
@@ -506,9 +514,10 @@ test('diagnostics continue on the same document and identify navigation, reloads
             details = page.current;
             assert.equal(details.page, 'details.html');
             assert.equal(details.search, '?tab=notes');
+            assert.equal(details.tabId, first.tabId);
             assert.notEqual(details.id, first.id);
             assert.match(steps[1].dom, /Details/);
-            commands[index].checks.reusePageId = first.id;
+            commands[index].documentId = first.id;
             break;
           case 6:
             assert.equal(result.errorCode, 'BROWSER_PAGE_MISMATCH');
@@ -518,13 +527,13 @@ test('diagnostics continue on the same document and identify navigation, reloads
           case 7:
             assert.match(result.error, /找不到 #missing/);
             assert.deepEqual(page.current, details);
-            commands[index].checks.reusePageId = details.id;
+            commands[index].documentId = details.id;
             break;
           case 8:
             assert.equal(steps[0].controls[0].value, 'Keep');
             assert.equal(steps[1].matchCount, 0);
             await workspace.writeFiles({ ...files, 'details.html': files['details.html'].replace('Details', 'Updated') });
-            commands[index].checks.reusePageId = details.id;
+            commands[index].documentId = details.id;
             break;
           case 9:
             assert.equal(result.errorCode, 'BROWSER_PAGE_MISMATCH');
@@ -539,33 +548,48 @@ test('diagnostics continue on the same document and identify navigation, reloads
             assert.match(steps[1].dom, /Keep/);
             break;
           case 11:
-            assert.equal(page.reason, 'viewport_changed');
-            resized = page.current;
-            assert.notEqual(resized.id, reloaded.id);
-            assert.equal(resized.search, details.search);
-            assert.deepEqual(result.viewport, commands[index - 1].checks.viewport);
-            assert.match(steps[0].dom, /Empty/);
+            assert.equal(page.state, 'opened');
+            fresh = page.current;
+            assert.notEqual(fresh.tabId, reloaded.tabId);
+            assert.equal(fresh.search, '');
+            assert.deepEqual(result.viewport, commands[index - 1].viewport);
+            assert.match(result.dom, /Empty/);
             break;
           case 12:
-            assert.equal(page.reason, 'fresh_requested');
-            fresh = page.current;
-            assert.notEqual(fresh.id, resized.id);
-            assert.deepEqual(fresh.viewport, resized.viewport);
+            assert.deepEqual(result.pages, [reloaded, fresh]);
             break;
           case 13:
-            assert.equal(page.reason, 'page_changed');
+            assert.equal(page.reason, 'navigate_requested');
             assert.deepEqual(page.previous, fresh);
             assert.equal(page.current.page, 'index.html');
             assert.notEqual(page.current.id, fresh.id);
+            assert.equal(page.current.tabId, fresh.tabId);
             await workspace.writeFiles(files);
+            break;
+          case 14:
+            assert.equal(page.state, 'closed');
+            break;
+          case 15:
+            assert.equal(result.errorCode, 'BROWSER_TAB_NOT_FOUND');
+            break;
+          case 16:
+            assert.deepEqual(result.pages, [reloaded]);
+            break;
+          case 17:
+            assert.equal(page.reason, 'acceptance');
+            assert.equal(result.evidence.kind, 'browser');
             break;
         }
       }
-      return index < commands.length ? call('run_command', commands[index]) : answer('逐步调试完成。');
+      const command = commands[index];
+      if (!command) return answer('逐步调试完成。');
+      if (command.checks) return call('run_command', command);
+      if (['act', 'navigate', 'close'].includes(command.operation)) command.tabId = (index >= 12 ? fresh : first).tabId;
+      return call('browser_operate', command);
     }
   });
   assert.equal(result.summary, '逐步调试完成。');
-  assert.equal(verified, 1);
+  assert.equal(verified, 2);
 });
 
 test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
@@ -754,7 +778,9 @@ test('invalid commands explain the correction without opening the workspace or r
     [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, viewport: { width: 100, height: 800 } } }, /视口宽度/],
     [{ verification: 'browser', checks: { actions: [{ action: 'assert_text', text: 'Saved' }] } }, /"text".*value/],
     [{ verification: 'browser', checks: { actions: [{ action: 'assert_count', selector: 'button', count: 1 }] } }, /"count".*minCount\/maxCount/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'wait_for', selector: 'button' }] } }, /用 checks\.page.*assert_text/]
+    [{ verification: 'browser', checks: { actions: [{ action: 'wait_for', selector: 'button' }] } }, /用 checks\.page.*assert_text/],
+    [{ checks: { page: 'index.html', viewport: { width: 390, height: 844 },
+      actions: [{ action: 'click', selector: 'button' }, { action: 'inspect' }] } }, /至少需要.*browser_operate/]
   ];
   let turn = 0;
   let checkpoint;
@@ -795,6 +821,7 @@ test('command failures report the actual failed step and reuse matching delivery
     openWorkspace: () => ({
       ready: async () => ({ status: 'passed' }),
       snapshot: async () => ({ status: 'passed', files }),
+      browse: async () => ({ status: 'passed', dom: '- button "Saved"', steps: [{ action: 'inspect', ok: true }] }),
       async runCommand(command) {
         if (command === 'missing-tool') return { status: 'failed', exitCode: 127, output: 'missing-tool: not found' };
         assert.equal(command, edit);
@@ -826,7 +853,7 @@ test('command failures report the actual failed step and reuse matching delivery
         case 4:
           assert.match(lastTool(messages).error, /第 1 步 click.*找不到 #save/);
           assert.equal(lastTool(messages).dom, '- button "Saved"');
-          return call('run_command', { checks: { actions: [{ action: 'inspect', selector: 'button' }] } });
+          return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'button' }] });
         case 5:
           assert.equal(lastTool(messages).status, 'passed');
           assert.equal(lastTool(messages).dom, '- button "Saved"');
@@ -847,7 +874,7 @@ test('command failures report the actual failed step and reuse matching delivery
     }
   });
   assert.deepEqual(result, { revision: 'test-revision' });
-  assert.equal(checked, 3);
+  assert.equal(checked, 2);
 });
 
 test('backend verification reports the source edit and the browser identifies QuickJS startup failure', { timeout: 30000 }, async t => {
@@ -1040,12 +1067,12 @@ test('production launcher preserves the task volume when recreating an offline c
   const ready = await session.ready();
   assert.equal(ready.status, 'passed', JSON.stringify(ready));
   const actions = [{ action: 'inspect', selector: 'h1' }];
-  const opened = await session.browse({ actions });
+  const opened = await session.browse({ operation: 'open', actions });
   assert.equal(opened.status, 'passed', JSON.stringify(opened));
-  const reusePageId = opened.browserPage.current.id;
-  const reused = await session.browse({ actions, reusePageId });
+  const { tabId, id: documentId } = opened.browserPage.current;
+  const reused = await session.browse({ operation: 'act', tabId, documentId, actions });
   assert.equal(reused.status, 'passed', JSON.stringify(reused));
-  assert.equal(reused.browserPage.current.id, reusePageId);
+  assert.equal(reused.browserPage.current.id, documentId);
   const updatedPage = '<h1>After restart</h1><!--' + '备'.repeat(10000) + '-->\n';
   const scriptPrefix = ('# ' + 'x'.repeat(160) + '\n').repeat(700);
   const written = await session.runCommand(scriptPrefix + "cat > index.html <<'HTML'\n" + updatedPage + 'HTML\ngit status --short');
@@ -1055,11 +1082,11 @@ test('production launcher preserves the task volume when recreating an offline c
   await control('stop');
   session = open(true);
   assert.equal((await session.ready()).status, 'passed');
-  const stale = await session.browse({ actions, reusePageId });
-  assert.equal(stale.errorCode, 'BROWSER_PAGE_MISMATCH', JSON.stringify(stale));
-  const reopened = await session.browse({ actions });
+  const stale = await session.browse({ operation: 'act', tabId, actions });
+  assert.equal(stale.errorCode, 'BROWSER_TAB_NOT_FOUND', JSON.stringify(stale));
+  const reopened = await session.browse({ operation: 'open', actions });
   assert.equal(reopened.status, 'passed', JSON.stringify(reopened));
-  assert.notEqual(reopened.browserPage.current.id, reusePageId);
+  assert.notEqual(reopened.browserPage.current.tabId, tabId);
   assert.match(reopened.steps[0].dom, /After restart/);
   assert.deepEqual((await session.snapshot()).files, { ...files, 'index.html': updatedPage });
   const source = await session.inspectSource({ search: { terms: ['After restart'] }, reads: [{ path: 'index.html', endLine: 1 }] });

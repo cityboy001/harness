@@ -46,6 +46,7 @@ const labels = {
   list_knowledge_files: '查找知识库文件', read_knowledge_file: '读取知识库文件',
   search_web: '联网搜索', read_web_page: '读取网页', ask_user: '询问用户', capture_preview: '截取项目预览',
   inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令',
+  browser_operate: '操作浏览器',
   inspect_source: '搜索和读取源码', edit_source: '修改源码'
 };
 
@@ -102,7 +103,7 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
           const label = command ? commandLabel(event.arguments) : labels[event.name];
           onProgress?.('正在' + (label ?? '调用工具 ' + event.name) + '…');
           updates.set(event.id, onActivity?.(label ? `${label} · ${event.name}` : event.name,
-            event.arguments.slice(0, 600), undefined, command ? event.id : undefined));
+            event.arguments.slice(0, 600), undefined, command || event.name === 'browser_operate' ? event.id : undefined));
         }
       } else {
         store.run('UPDATE agent_tool_calls SET state = ?, result = ?, error = ?, elapsed_ms = ? WHERE id = ? AND message_id = ?',

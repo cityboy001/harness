@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DynamicStructuredTool } from '@langchain/core/tools';
+import { browserOperationInstructions, validateBrowserOperation } from '../server/browser-operation.mjs';
 import { playwrightInstructions } from '../server/browser-tool-guide.mjs';
 import { playwrightTool, previewActionError } from '../server/generation-browser.mjs';
 import { buildWebsite, commandTool } from '../server/generation.mjs';
+import { validateCommand } from '../server/web-command.mjs';
 
-const examples = [...playwrightInstructions.matchAll(/```json\n([\s\S]*?)\n```/g)].map(match => JSON.parse(match[1]));
+const jsonExamples = guide => [...guide.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)].map(match => JSON.parse(match[1]));
+const examples = jsonExamples(playwrightInstructions);
 
 test('all browser manual examples match the actual tool schema and acceptance validator', async () => {
   assert.equal(examples.length, 5);
@@ -22,6 +25,17 @@ test('all browser manual examples match the actual tool schema and acceptance va
       assert.ok(check.actions.some(step => step.action.startsWith('assert_') && !step.precondition));
     }
   }
+});
+
+test('the web agent guide examples validate against the browser operation and assertion tools', () => {
+  const examples = jsonExamples(browserOperationInstructions);
+  assert.deepEqual(examples.map(example => example.operation ?? example.verification), ['open', 'act', 'navigate', 'list', 'close', 'browser']);
+  for (const example of examples) {
+    assert.doesNotThrow(() => example.checks ? validateCommand(example) : validateBrowserOperation(example));
+  }
+  assert.throws(() => validateBrowserOperation({ operation: 'open', actions: [{ action: 'assert_text', value: 'Ready' }] }),
+    /断言用 run_command/);
+  assert.throws(() => validateBrowserOperation({ operation: 'act', actions: [{ action: 'inspect' }] }), /需要 tabId/);
 });
 
 test('the full guide and browser failure evidence reach the model on every tool turn', async () => {

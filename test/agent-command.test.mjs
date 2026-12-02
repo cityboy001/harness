@@ -40,3 +40,14 @@ test('browser diagnostics show the actual destination and viewport after reusing
   });
   assert.equal(toolCommand(call).title, '浏览器诊断 · details.html?tab=notes · 390 × 844 · 已复用 · 已跳转');
 });
+
+test('browser operation traces show the current page and keep the tab parameters', () => {
+  const input = { operation: 'act', tabId: 'tab-1', actions: [{ action: 'click', selector: 'a' }] };
+  const call = { ...tool(input, { status: 'passed', page: 'details.html', viewport,
+    browserPage: { state: 'reused', start: { id: 'before' }, current: { id: 'after', search: '?tab=notes' } } }),
+  name: 'browser_operate' };
+  const event = { kind: 'activity', detail: '操作浏览器 · browser_operate', toolCallId: call.id };
+  const log = activityCommands([event], [call]).get(event);
+  assert.equal(log.title, '浏览器操作 · 操作页面 · details.html?tab=notes · 390 × 844 · 已复用 · 已跳转');
+  assert.deepEqual(JSON.parse(log.parameters), input);
+});

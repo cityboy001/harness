@@ -1,0 +1,80 @@
+import { readFileSync } from 'node:fs';
+import { browserTool, normalizeBrowserContext, previewActionError, previewActions } from './generation-browser.mjs';
+import { CommandArgumentError, ensureObject } from './web-command.mjs';
+import { webSourcePath } from './workspace-source.mjs';
+
+export const browserOperationInstructions = readFileSync(new URL('./browser-operation.md', import.meta.url), 'utf8').trim();
+
+const { page, viewport, actions } = browserTool.function.parameters.properties;
+const actionNames = ['inspect', 'screenshot', 'click', 'fill', 'select', 'press', 'scroll', 'scroll_until'];
+const actionFields = {
+  action: { type: 'string', enum: actionNames },
+  selector: actions.items.properties.selector,
+  value: actions.items.properties.value
+};
+const operations = {
+  open: ['page', 'viewport', 'actions'],
+  list: [],
+  act: ['tabId', 'documentId', 'actions'],
+  navigate: ['tabId', 'page', 'actions'],
+  close: ['tabId']
+};
+const properties = {
+  operation: { type: 'string', enum: Object.keys(operations), description: 'open 新开页面，list 查看标签页，act 在已有页执行步骤，navigate 在原标签页切换项目 HTML，close 关闭指定标签页。' },
+  tabId: { type: 'string', description: 'act、navigate、close 必填。复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。跨页面跳转保持不变。' },
+  documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
+  page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，open 默认为 index.html，navigate 必填。' },
+  viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
+  actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。断言用 run_command 的 checks。',
+    items: { type: 'object', additionalProperties: false, required: ['action'], properties: actionFields } }
+};
+
+export const browserOperationTool = {
+  type: 'function',
+  function: {
+    name: 'browser_operate',
+    description: '打开、列出、导航、关闭项目预览标签页，在同一 tabId 上逐步点击、填写、读 DOM 或截图。每次调用后根据结果决定下一步。正式断言和交付验收用 run_command 的 checks。',
+    parameters: { type: 'object', additionalProperties: false, required: ['operation'], properties }
+  }
+};
+
+export function validateBrowserOperation(input) {
+  ensureObject(input, properties, 'browser_operate');
+  const { operation, tabId, documentId, page: target, viewport: size, actions: steps } = input;
+  if (typeof operation !== 'string' || !Object.hasOwn(operations, operation)) {
+    throw new CommandArgumentError('operation 必须是 open、list、act、navigate 或 close。');
+  }
+  const allowed = operations[operation];
+  const unexpected = Object.keys(input).filter(key => key !== 'operation' && !allowed.includes(key));
+  if (unexpected.length) {
+    throw new CommandArgumentError(operation + ' 不支持 ' + unexpected.join('、') +
+      '。可用字段：' + ['operation', ...allowed].join('、') + '。');
+  }
+  if (allowed.includes('tabId') && (typeof tabId !== 'string' || !tabId.trim())) {
+    throw new CommandArgumentError(operation + ' 需要 tabId。请复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。');
+  }
+  if (documentId !== undefined && (typeof documentId !== 'string' || !documentId.trim())) {
+    throw new CommandArgumentError('documentId 请复制 browserPage.current.id 或 pages[].id。');
+  }
+  if ((target !== undefined || operation === 'navigate') &&
+      (typeof target !== 'string' || !target.endsWith('.html') || !webSourcePath.test(target))) {
+    throw new CommandArgumentError('page 必须是项目内的 HTML 路径，例如 "index.html"。');
+  }
+  if (size !== undefined) {
+    ensureObject(size, viewport.properties, 'viewport');
+    const launch = normalizeBrowserContext({ viewport: size }, { 'index.html': true });
+    if (launch.error) throw new CommandArgumentError(launch.error);
+  }
+  if (steps === undefined && operation !== 'act') return input;
+  if (Array.isArray(steps)) {
+    for (const [index, step] of steps.entries()) {
+      if (!actionNames.includes(step?.action)) {
+        throw new CommandArgumentError('第 ' + (index + 1) + ' 步只支持 ' + actionNames.join('、') + '。断言用 run_command 的 checks。');
+      }
+      ensureObject(step, actionFields, '第 ' + (index + 1) + ' 步');
+    }
+  }
+  const error = previewActionError(steps);
+  if (error) throw new CommandArgumentError('actions 无效。' + error.replace(/^tests/u, 'actions'));
+  return { ...input, actions: previewActions(steps) };
+}

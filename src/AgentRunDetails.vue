@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import AgentProgress from './AgentProgress.vue';
 import AgentCommand from './AgentCommand.vue';
-import { toolCommand } from './agent-command';
+import { isCommandTool, toolCommand } from './agent-command';
 import AgentQuestionCard from './AgentQuestionCard.vue';
 import { api, message, type AgentTrace, type Conversation } from './api';
 
@@ -31,14 +31,14 @@ const filteredTools = computed(() => {
   const query = toolFilter.value.trim().toLowerCase();
   return (trace.value?.tools ?? []).map((call, index) => ({ ...call, order: index + 1 })).filter(call =>
     !query || [call.name, states[call.state], call.arguments, call.result, call.error].some(value => value?.toLowerCase().includes(query)))
-    .map(call => ({ ...call, command: call.name === 'run_command' ? toolCommand(call) : undefined }));
+    .map(call => ({ ...call, command: isCommandTool(call.name) ? toolCommand(call) : undefined }));
 });
 function pretty(value: string | null) {
   if (!value) return '';
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 function artifactLinks(call: { name: string; result: string | null }) {
-  if (!['get_workspace_artifacts', 'run_command'].includes(call.name) || !call.result) return [];
+  if ((!isCommandTool(call.name) && call.name !== 'get_workspace_artifacts') || !call.result) return [];
   try {
     const { artifacts } = JSON.parse(call.result);
     if (!Array.isArray(artifacts)) return [];
