@@ -1,19 +1,19 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
 
-export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json)$/i;
+export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json|svg|png|jpe?g|webp|gif)$/i;
 export const maxWorkspaceSourceFiles = 256;
 // 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
 export const maxFullSourceBytes = 3 * 1024 * 1024;
 const maxMatchesPerTerm = 10;
-const path = { type: 'string', description: '项目内相对源码路径，例如 css/app.css。' };
+const path = { type: 'string', description: '项目内相对路径。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。例如 css/app.css 或 images/bg-art.svg。' };
 const line = { type: 'integer', minimum: 1 };
 
 export const sourceTool = {
   type: 'function',
   function: {
     name: 'inspect_source',
-    description: '读取当前工作区源码。不知道有哪些文件时传 {}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。',
+    description: '读取当前工作区源码。不知道有哪些文件时传 {}。全文用 paths，例如 {"paths":["app.css","app.js"]}。搜索关键词用 search，例如 {"search":{"terms":["scrim"]}}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -39,11 +39,13 @@ export const sourceTool = {
   }
 };
 
-const editPath = { ...path, description: '项目内相对源码路径，例如 css/app.css。' };
+const editPath = { ...path, description: path.description + ' SVG 写入完整标记文本。PNG、JPG、WEBP、GIF 写入不含 data: 前缀的 base64。' };
 export const sourceEditExampleText = '参数必须是双引号 JSON，键和字符串都用双引号，不能使用单引号。局部修改：'
   + JSON.stringify({ edits: [{ path: 'app.css', before: 'color:red', after: 'color:#4a6ef0' }] })
-  + '。重写整个文件或新建文件：' + JSON.stringify({ changes: { 'app.css': 'body{margin:0}\n' } })
-  + '。changes 的键是文件路径，值是完整内容，不能提交空对象。';
+  + '。重写整个文件或新建文件：' + JSON.stringify({ changes: { 'images/bg-art.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"></svg>' } })
+  + '。changes 的键可以是代码或图片路径，不能提交空对象。'
+  + '可以新建 .svg、.png、.jpg、.jpeg、.webp、.gif。SVG 写标记文本，位图写不含 data: 前缀的 base64。'
+  + '在 HTML 或 CSS 里用相对路径引用，例如 images/bg-art.svg，不要在 JS 里拼接图片地址。';
 
 export const sourceEditTool = {
   type: 'function',
@@ -68,7 +70,7 @@ export const sourceEditTool = {
         changes: {
           type: 'object',
           additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-          description: '键是项目内相对路径，值是完整文件内容。删除已有文件时值为 null。至少包含一个路径，不能是空对象。',
+          description: '键是代码或图片相对路径，值是完整内容。可以新建 .svg 和 .png 等图片。删除已有文件时值为 null。至少包含一个路径，不能是空对象。',
         }
       }
     }
@@ -76,6 +78,25 @@ export const sourceEditTool = {
 };
 
 const validPath = value => typeof value === 'string' && webSourcePath.test(value);
+const rasterExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+function fileExtension(name) {
+  return name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+}
+// 位图在项目里保存为 base64 文本，预览时再转成 data URL。
+export function validateProjectImage(name, value) {
+  if (typeof value === 'string') assertImageContent(name, value, message => { throw new PublicError(422, message); });
+}
+function assertImageContent(name, value, bad) {
+  const ext = fileExtension(name);
+  if (ext === 'svg') {
+    if (!/<svg[\s>]/i.test(value)) bad('文件 ' + name + ' 必须是包含 svg 标签的 SVG 文本。');
+    return;
+  }
+  if (!rasterExtensions.has(ext)) return;
+  const body = value.trim().replace(/\s/g, '');
+  if (body.startsWith('data:')) bad('文件 ' + name + ' 写入不含 data: 前缀的 base64。');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body) || body.length % 4 === 1) bad('文件 ' + name + ' 必须是不含 data: 前缀的 base64。');
+}
 const validLine = value => Number.isSafeInteger(value) && value >= 1;
 const hasOnly = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => keys.includes(key));
@@ -140,13 +161,13 @@ export function applySourceEdits(files, input) {
   if (edits !== undefined && (!Array.isArray(edits) || edits.length < 1 || edits.length > 24)) bad('edits 每次提交 1 至 24 条局部替换。');
   const changes = Object.assign(Object.create(null), replacements);
   for (const [name, value] of Object.entries(changes)) {
-    if (!validPath(name)) bad('不支持的文件路径 ' + JSON.stringify(name.slice(0, 96)) + '。使用项目内的 HTML、CSS、JS 或 JSON 相对路径。');
+    if (!validPath(name)) bad('不支持的文件路径 ' + JSON.stringify(name.slice(0, 96)) + '。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。');
     if (value !== null && typeof value !== 'string') bad('文件 ' + name + ' 的内容必须是字符串。删除已有文件时使用 null。');
   }
   for (const [index, edit] of (edits ?? []).entries()) {
     const { path: name, before, after } = edit ?? {};
     const label = '第 ' + (index + 1) + ' 条局部替换';
-    if (!validPath(name)) bad(label + '的文件路径缺失或格式不支持。');
+    if (!validPath(name)) bad(label + '的文件路径缺失或格式不支持。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。');
     const location = label + '涉及文件 ' + name;
     const source = Object.hasOwn(changes, name) ? changes[name] : files?.[name];
     if (typeof source !== 'string') bad(location + '，该文件不存在或已在本次提交中删除。新文件请写入 changes。');
@@ -162,7 +183,10 @@ export function applySourceEdits(files, input) {
   for (const [name, value] of Object.entries(changes)) {
     const current = Object.hasOwn(files, name) ? files[name] : undefined;
     if (value === current) continue;
-    if (typeof value === 'string' && Buffer.byteLength(value) > maxFullSourceBytes) bad('文件 ' + name + ' 超过 3MB，不能写入。');
+    if (typeof value === 'string') {
+      assertImageContent(name, value, bad);
+      if (Buffer.byteLength(value) > maxFullSourceBytes) bad('文件 ' + name + ' 超过 3MB，不能写入。');
+    }
     if ((name === 'index.html' || name === 'server.js') && (value === null || !value.trim())) bad('不能删除或清空 ' + name + '。');
     if (value === null && current === undefined) bad('不能删除不存在的文件 ' + name + '。');
     diff[name] = value;

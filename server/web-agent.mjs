@@ -6,7 +6,7 @@ import { PublicError, toolArgumentLimit } from './models.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
 import { inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceInspection, webSourcePath } from './workspace-source.mjs';
-import { cachedShellSourcePaths } from './source-read-command.mjs';
+import { cachedShellSourcePaths, shellReadsProjectSource } from './source-read-command.mjs';
 
 const version = 1;
 const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮已改为已保存。', evidenceCallIds: ['browser-call-id'] })
@@ -15,7 +15,7 @@ const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮
 const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan，按顺序执行并用 complete_plan_step 提交每个节点的证据。全部完成后复核用户流程。只有需要调整计划时才再次调用 update_plan。',
-  '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 分段读取。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。参数必须是双引号 JSON，不能使用单引号。不要用 run_command 写 HTML、CSS、JS、JSON。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON，仅用相对 /api/ 路径发出 JSON 请求。',
+  '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 或 node 的 readFileSync 分段读取、正则扫描源码。搜索关键词用 inspect_source 的 search.terms，例如 {"search":{"terms":["scrim"]}}。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。参数必须是双引号 JSON，不能使用单引号。不要用 run_command 写 HTML、CSS、JS、JSON 或图片。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON、SVG、PNG、JPG、WEBP、GIF，仅用相对 /api/ 路径发出 JSON 请求。',
   '小范围修改采用短流程：批读相关文件，用 edit_source 写入，正式验收并交付。全文已在“当前工作区源码”时直接据此修改；写入后系统会更新全文，跳过 tail、sed、grep、cat 等复读。改动完成时用 run_command 的 checks 和 deliverSummary 在一次调用中验收并交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本浏览器验收结果的 evidenceCallIds 时，交付只提交这个数组。',
   '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。',
   '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
@@ -268,7 +268,11 @@ export async function runWebAgent({
     return { status: 'passed', finding };
   });
   handlers.set('run_command', async (args, callId) => {
-    const { command: shell, timeoutMs, verification, launch, steps: actions, deliverSummary, regression } = validateCommand(args);
+    const { command: shell, timeoutMs, verification, launch, steps: actions, deliverSummary, regression,
+      pageSpecified, viewportSpecified } = validateCommand(args);
+    if (shell && !verification && shellReadsProjectSource(shell)) {
+      throw new CommandArgumentError('读取或搜索项目源码请用 inspect_source。全文用 paths，例如 {"paths":["app.css","app.js"]}。关键词用 search，例如 {"search":{"terms":["scrim"]}}。不要用 node 的 readFileSync 或正则扫描源码。');
+    }
     const cached = shell && !verification && !state.recovery ? cachedShellSourcePaths(shell, knownSources) : [];
     if (cached.length) return { status: 'passed', redundantSourceRead: true, reusedPaths: cached,
       nextAction: '这些文件的最新全文已在上下文中，这次没有再执行读取。请直接修改，或验收当前改动。' };
@@ -337,9 +341,39 @@ export async function runWebAgent({
       const available = Object.keys(verified.files).filter(path => path.endsWith('.html')).join('、').slice(0, 650);
       throw new CommandArgumentError('当前源码中找不到 ' + page + '。可验收的页面：' + available + '。');
     }
+    const assertions = actions.filter(isBrowserAssertion);
+    if (!assertions.length && typeof session.browse === 'function') {
+      const explored = await session.browse({ actions, page, viewport, pageSpecified, viewportSpecified });
+      const steps = explored?.steps ?? [];
+      const ok = explored?.status === 'passed' && steps.length === actions.length &&
+        actions.every((action, index) => steps[index]?.ok && steps[index].action === action.action);
+      const artifacts = explored?.screenshots?.length && saveArtifacts
+        ? await recordArtifacts(explored.screenshots.map(({ step, data }) => ({ path: 'shots/browser-' + callId + '-' + step + '.jpg', data })))
+        : undefined;
+      const where = explored?.location ? '当前页面是 ' + explored.location + '。' : '';
+      const continued = {
+        reused: '复用了已打开的浏览器页面，没有刷新。',
+        opened: '新开了浏览器页面。',
+        viewport: '视口变了，已新开页面，之前的点击和输入已清空。',
+        source: '源码变了，已重新加载页面，之前的点击和输入已清空。',
+        page: 'checks.page 与当前地址不同，已打开指定页面。',
+        closed: '这次操作失败，浏览器页面已关闭。下次无断言操作会重新打开。'
+      }[explored?.reason] ?? '浏览器页面未能沿用。下次无断言操作会重新打开。';
+      const boundary = '省略 page 和 viewport 会复用。更换 viewport、源码变化，或 checks.page 指向另一个 HTML，才会重新加载。带断言的正式验收使用另一个干净页面，不复用这次页面。';
+      if (!ok) {
+        const failed = steps.findIndex(step => !step.ok);
+        const failure = steps[failed];
+        return { status: 'failed', errorCode: explored?.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
+          error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
+            : explored?.error ?? '浏览器没有完成这次操作。',
+          steps, errors: explored?.errors, dom: explored?.dom, artifacts, pageState: explored?.reason,
+          nextAction: continued + where + boundary };
+      }
+      return { status: 'passed', page: explored?.location ?? page, viewport, steps, dom: explored.dom, artifacts,
+        pageState: explored.reason, nextAction: continued + where + boundary };
+    }
     const data = await session.databaseSnapshot?.();
     if (data && data.status !== 'passed') throw invalid(data.error ?? '无法复制工作区测试数据。');
-    const assertions = actions.filter(isBrowserAssertion);
     if (assertions.length) {
       attemptedBrowserDigest = verified.digest;
       onUsage?.({ browserChecks: 1, browserRetries: Number(Boolean(state.retryBrowserCheck)) });
@@ -362,7 +396,7 @@ export async function runWebAgent({
       const retryHint = browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复 server.js，再运行验收。'
         : browser.status === 'unavailable' ? '浏览器验收服务未能完成本次检查，可在当前源码上重试。'
         : failure?.action === 'assert_layout' ? '可以在同一视口用 inspect 查看目标和参照的边界，并核对断言是否对应用户要求。'
-        : '每次浏览器验收使用新的测试数据库副本。复测时请保留生成测试状态的操作，并依据实际控件类型和页面文字修正断言。';
+        : '正式验收使用新的干净页面和测试数据库副本，不复用逐步操作的页面。复测时请保留生成测试状态的操作，并依据实际控件类型和页面文字修正断言。';
       return { status: 'failed', errorCode: browser.errorCode === 'BACKEND_START_FAILED' ? browser.errorCode
         : browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
         retryHint,
@@ -387,7 +421,7 @@ export async function runWebAgent({
     }
     return { status: 'passed', page, steps, evidence, artifacts,
       ...(state.mode === 'direct' && current.changed && {
-        nextAction: '当前源码已通过正式验收。deliver_changes 的 evidenceCallIds 只填本结果的 evidenceCallIds，不要追加其他工具的 callId。',
+        nextAction: '当前源码已在干净页面上通过正式验收，没有复用逐步操作的页面。deliver_changes 的 evidenceCallIds 只填本结果的 evidenceCallIds，不要追加其他工具的 callId。',
         evidenceCallIds: [callId]
       }) };
   });

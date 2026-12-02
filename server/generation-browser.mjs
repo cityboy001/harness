@@ -222,7 +222,7 @@ export const browserTool = {
               selector: {
                 type: "string",
                 description:
-                  "预览内的 CSS 选择器。press 可省略以发送页面快捷键。scroll 可指定滚动容器，scroll_until 指定滚动目标。screenshot 指定唯一元素时，会自动滚动到视口外的目标。",
+                  "预览内的 CSS 选择器，click、fill、select 的目标必须已经可见。隐藏面板里的输入框先 click 打开按钮。press 可省略以发送页面快捷键。scroll 可指定滚动容器，scroll_until 指定滚动目标。screenshot 指定唯一元素时，会自动滚动到视口外的目标。",
               },
               value: {
                 type: "string",

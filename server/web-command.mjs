@@ -11,6 +11,18 @@ const browserExample = {
     { action: 'assert_text', selector: '#status', value: '已保存', exact: true }
   ] }
 };
+const diagnosticExample = {
+  checks: { page: 'index.html', viewport: { width: 390, height: 844 }, actions: [
+    { action: 'inspect', selector: '#editor' }
+  ] }
+};
+const hiddenFormExample = {
+  checks: { page: 'index.html', viewport: { width: 390, height: 844 }, actions: [
+    { action: 'click', selector: '#new-item' },
+    { action: 'fill', selector: '#title', value: '示例标题' },
+    { action: 'assert_value', selector: '#title', value: '示例标题' }
+  ] }
+};
 const layoutExample = {
   checks: { page: 'index.html', viewport: { width: 390, height: 844 }, actions: [
     { action: 'assert_layout', selector: '.nav', scope: '.sidebar', metric: 'bottomInset', comparison: 'min', limit: 0 },
@@ -23,11 +35,12 @@ export const commandInstructions = [
   'run_command 有三种用法：普通 shell 只传 command，用来运行测试、查询数据和临时脚本，不写项目源码。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。页面正式验收传 verification:"browser" 和 checks，通常省略 command。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  '离线 Linux 容器使用 /bin/sh，每次从项目根目录开始。可用 Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，不要用 cat、sed、grep、head、tail 分段读。',
+  '离线 Linux 容器使用 /bin/sh，每次从项目根目录开始。可用 Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，关键词用 search.terms。不要用 cat、sed、grep、head、tail，也不要用 node 的 readFileSync 或正则扫描 HTML、CSS、JS、JSON。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
-  '直接在 checks.actions 用 inspect 查看对应视口的 DOM 和边界，用 screenshot 一步返回截图。只含这两类动作时是诊断；改动交付需要正式断言。仅当这些动作无法完成自定义诊断时才用 CDP，通过 page.frameLocator("#preview") 定位项目内容并在 finally 断开连接。',
+  '没有 assert_text、assert_value、assert_count、assert_layout 的 checks 用于逐步查看和操作，可以包含 inspect、screenshot、click、fill、select、press、scroll。同一次 checks 内的步骤按顺序发生在同一页。跨调用时：复用已打开的页面，不刷新；新开页面的情况只有第一次打开、上次浏览器已关闭、这次给出了不同的 viewport、源码发生变化、或 checks.page 明确指定了与当前地址不同的 HTML。省略 page 或 viewport 不会因此新开。页面里点击链接跳走后，下一步不写 page 就留在跳转后的地址。源码变化或更换 checks.page、viewport 会重新加载，之前的点击和输入清空。示例：' + JSON.stringify(diagnosticExample) + '。带上述断言的调用是正式验收，每次使用另一个干净页面和测试数据，不复用逐步操作的页面，也不能用逐步操作的 callId 交付。仅当这些动作无法完成自定义诊断时才用 CDP，通过 page.frameLocator("#preview") 定位项目内容并在 finally 断开连接。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
   '正式浏览器验收由服务端打开 checks.page 指定的 HTML 文件，例如 index.html。视口设在 checks.viewport。checks 只有 page、viewport、actions。deliverSummary 与 checks 并列，写在 run_command 顶层，不能放进 checks。只有 checks 时可省略 verification。页面已经由 checks.page 打开，actions 里不要写 open、goto、navigate 或 wait_for。click 会等待控件可操作，assert_text 会等待文本。元素是否可见用 assert_count，minCount 至少为 1，不要使用 assert_visible。action 只能是 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。先断言初始状态，再执行交互，再断言结果。最小完整示例：' + JSON.stringify(browserExample),
+  'click、fill、select 只能作用在当前视口里已经可见的控件上。编辑器、抽屉或对话框默认隐藏时，先 click 打开它的按钮，再 fill 里面的输入框。不要对 display:none 容器里的 input 直接填写，否则会在 2200 毫秒后超时。隐藏表单示例：' + JSON.stringify(hiddenFormExample),
   '移动端布局示例：' + JSON.stringify(layoutExample),
   '测量对齐用 {"action":"assert_layout","selector":".trash-link","reference":".nav","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}。对齐指标可以省略 comparison 和 limit，分别默认为 equals 和 0。间距、Inset 和宽度差需要写出 min/max/equals 以及实际要求的阈值。截图在工具结果中直接返回，只有明确需要重新取回时才用已有 artifactId。',
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
@@ -48,7 +61,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '运行 shell、后端测试或浏览器验收。修改 HTML、CSS、JS、JSON 用 edit_source，不要在这里写源码。后端测试用 verification:"backend"。浏览器验收用 verification:"browser" 和 checks。',
+    description: '运行 shell、后端测试或浏览器验收。读取源码用 inspect_source，修改 HTML、CSS、JS、JSON 和图片用 edit_source，不要在这里读写源码。后端测试用 verification:"backend"。浏览器验收用 verification:"browser" 和 checks。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -62,7 +75,7 @@ export const runCommandTool = {
         deliverSummary: { type: 'string', description: '当前修改已完成时可与正式浏览器断言一起提交。断言通过后用这段摘要交付，失败时保留草稿。' },
         checks: {
           type: 'object', additionalProperties: false, required: ['actions'],
-          description: '浏览器步骤，只能含 page、viewport、actions。deliverSummary 写在 run_command 顶层。页面自动打开。元素是否可见用 assert_count。',
+          description: '浏览器步骤，只能含 page、viewport、actions。没有 assert_* 时逐步操作并复用页面；省略 page、viewport 不会新开。源码变化、更换 viewport，或 checks.page 指向另一 HTML 时才重新加载。有 assert_* 时是正式验收，使用干净页面，不复用逐步操作。deliverSummary 写在 run_command 顶层。元素是否可见用 assert_count。',
           properties: {
             page, viewport,
             actions: { ...actions, maxItems: maxAcceptanceActions, items: { ...actions.items, properties: actionProperties, additionalProperties: false } }
@@ -197,13 +210,11 @@ export function validateCommand(args) {
   if (problem) throw new CommandArgumentError('浏览器断言参数无效。' + problem);
   const steps = previewActions(checks.actions, maxAcceptanceActions);
   if (steps.some(relativeLayout)) throw new CommandArgumentError('assert_layout 请使用 min、max 或 equals 与明确阈值比较。');
-  if (!steps.every(step => ['inspect', 'screenshot'].includes(step.action)) && !steps.some(isBrowserAssertion)) {
-    throw new CommandArgumentError('至少需要一个 assert_text、assert_value、assert_count 或 assert_layout 页面断言。浏览器诊断只用 inspect 或 screenshot。');
-  }
   if (deliverSummary !== undefined && !steps.some(isBrowserAssertion)) {
     throw new CommandArgumentError('交付需要通过至少一项正式断言。截图和 inspect 可以作为诊断。');
   }
-  return { command, timeoutMs, verification, launch, steps, deliverSummary };
+  return { command, timeoutMs, verification, launch, steps, deliverSummary,
+    pageSpecified: checks.page !== undefined, viewportSpecified: checks.viewport !== undefined };
 }
 
 export function isBrowserAssertion(step) {

@@ -610,8 +610,7 @@ test('invalid commands explain the correction without opening the workspace or r
     [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, viewport: { width: 100, height: 800 } } }, /视口宽度/],
     [{ verification: 'browser', checks: { actions: [{ action: 'assert_text', text: 'Saved' }] } }, /"text".*value/],
     [{ verification: 'browser', checks: { actions: [{ action: 'assert_count', selector: 'button', count: 1 }] } }, /"count".*minCount\/maxCount/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'wait_for', selector: 'button' }] } }, /用 checks\.page.*assert_text/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'click', selector: 'button' }] } }, /至少需要一个 assert_text/]
+    [{ verification: 'browser', checks: { actions: [{ action: 'wait_for', selector: 'button' }] } }, /用 checks\.page.*assert_text/]
   ];
   let turn = 0;
   let checkpoint;

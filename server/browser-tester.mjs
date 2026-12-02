@@ -76,7 +76,8 @@ export function openBrowserSession(child, input, signal) {
     artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },
     readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },
     writeFiles(files) { return request({ op: 'write_files', files }, 20000); },
-    check(payload) { return request({ op: 'check', ...payload }, 50000); }
+    check(payload) { return request({ op: 'check', ...payload }, 50000); },
+    browse(payload) { return request({ op: 'browse', ...payload }, 50000); }
   };
 }
 

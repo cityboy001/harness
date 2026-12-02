@@ -88,6 +88,28 @@ function frameHost(nonce) {
         return '';
       }
     }
+    const rasterMime = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+    function projectImage(value) {
+      const name = asset(value);
+      const file = files[name];
+      if (!name || typeof file !== 'string') return '';
+      const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+      if (ext === 'svg') {
+        return /<svg[\s>]/i.test(file) ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(file) : '';
+      }
+      const mime = rasterMime[ext];
+      if (!mime) return '';
+      const body = file.trim().replace(/\s/g, '');
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body) || body.length % 4 === 1) return '';
+      return 'data:' + mime + ';base64,' + body;
+    }
+    function rewriteCss(css) {
+      if (typeof css !== 'string') return css;
+      return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, _quote, raw) => {
+        const data = projectImage(raw);
+        return data ? 'url("' + data + '")' : match;
+      });
+    }
     function projectPage(value) {
       const page = asset(value);
       if (!page.endsWith('.html') || !Object.hasOwn(files, page)) return null;
@@ -107,13 +129,21 @@ function frameHost(nonce) {
       return { text: path ? files[asset(path)] : original.textContent, type: original.getAttribute('type') };
     });
     for (const node of documentData.querySelectorAll('base, meta, script, iframe, frame, object, embed, video, audio, source:not(picture > source)')) node.remove();
-    const styles = Array.from(documentData.querySelectorAll('style')).map((style) => style.textContent);
+    const styles = Array.from(documentData.querySelectorAll('style')).map((style) => rewriteCss(style.textContent));
     for (const node of documentData.querySelectorAll('style, link')) {
       if (node.tagName === 'LINK' && node.getAttribute('rel') === 'stylesheet') {
         const css = files[asset(node.getAttribute('href') || '')];
-        if (typeof css === 'string') styles.push(css);
+        if (typeof css === 'string') styles.push(rewriteCss(css));
       }
       node.remove();
+    }
+    for (const node of documentData.querySelectorAll('img[src], source[src], image[href]')) {
+      const attr = node.hasAttribute('src') ? 'src' : 'href';
+      const data = projectImage(node.getAttribute(attr));
+      if (data) node.setAttribute(attr, data);
+    }
+    for (const node of documentData.querySelectorAll('[style]')) {
+      node.setAttribute('style', rewriteCss(node.getAttribute('style')));
     }
     for (const node of documentData.querySelectorAll('a')) {
       const href = node.getAttribute('href') || '#';

@@ -1,3 +1,10 @@
+const projectSourceRead = /readFile(?:Sync)?\s*\(\s*['"]((?:[\w.-]+\/){0,3}[\w.-]+\.(?:html|css|js|json|svg|png|jpe?g|webp|gif))['"]/i;
+
+// node 读取项目源码应走 inspect_source，避免用正则扫描整份文件。
+export function shellReadsProjectSource(command) {
+  return typeof command === 'string' && projectSourceRead.test(command) && !/\b(?:PROJECT_URL|DATABASE)\b|\bfetch\s*\(/.test(command);
+}
+
 // Recognize only literal, read-only commands whose inputs are already in the source context.
 export function cachedShellSourcePaths(command, knownSources) {
   const token = /[ \t\r]+|\r?\n|&&|;|\||'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|[\w./:,+=-]+/gy;

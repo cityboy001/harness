@@ -10,6 +10,7 @@ import { createWebResearchTools, userWebPageInstructions, withWebPageContext } f
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 import { historyCallLimit, historyContextInstructions, historyTool } from './project-memory.mjs';
 import { attachmentToolLimit, createAttachmentContext } from './attachments.mjs';
+import { validateProjectImage, webSourcePath } from './workspace-source.mjs';
 
 const maxStaticFileBytes = 48000;
 const maxProjectBytes = 240000;
@@ -29,7 +30,7 @@ function browserToolResult(result, attachImages = true) {
   } : {}) });
 }
 
-export const filePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json)$/i;
+export const filePath = webSourcePath;
 export const projectFileSizeInstructions = `平台以 UTF-8 字节限制文件大小：每个静态文件最多 ${maxStaticFileBytes}。server.js 不单独限制长度，只受每次提交的补丁上限约束。
  每次提交的补丁最多 ${maxChangedBytes} 字节，按提交的 files、changes 或 edits 内容计量。继续旧任务时也使用这些限制。
  多功能网站的 index.html 应聚焦布局与导航，把共享 CSS 和功能脚本放在独立文件中，通过相对路径引用。`;
@@ -130,7 +131,7 @@ const reasoningLanguage = `语言要求：从第一句开始，用简体中文�
 const instruction = `按用户需求开发可独立运行的网站。答复、摘要和说明使用简体中文。所有最终回复必须只含一个 JSON 对象。
  生成网站的用户可见文案默认使用简体中文，按用户明确指定的语言制作页面，保留已有网站约定的语言和需要原样引用的文字。
  JSON 字段名、工具名、代码标识符、文件路径、选择器和需精确匹配的文本保持原样。
- 项目必须有 index.html 和 server.js，其他文件可用 .html、.css、.js 或 .json。
+ 项目必须有 index.html 和 server.js。其他文件可用 .html、.css、.js、.json、.svg、.png、.jpg、.jpeg、.webp、.gif。SVG 写标记文本，位图写不含 data: 前缀的 base64。页面在 HTML 或 CSS 中用相对路径引用图片。
  ${projectFileSizeInstructions}
  使用原生 HTML、CSS、JS，通过 src 引用脚本，用 JS 处理事件，链接使用相对路径。
  预览在沙箱 iframe 中运行。项目导航使用 detail.html?id=123 等相对链接，不得使用建站工作台的绝对地址。
@@ -219,10 +220,14 @@ function applyChanges(changes, prior, read, role, exactPaths) {
   for (const [path, value] of entries) {
     const existing = Object.hasOwn(result, path);
     if (!filePath.test(path)) {
-      throw new EditValidationError(`不支持的文件路径 ${JSON.stringify(path.slice(0, 96))}。使用项目内的 HTML、CSS、JS 或 JSON 相对路径。`);
+      throw new EditValidationError(`不支持的文件路径 ${JSON.stringify(path.slice(0, 96))}。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。`);
     }
     if (value !== null && typeof value !== 'string') {
       throw new EditValidationError(`文件 ${path} 的内容必须是字符串。删除现有文件时使用 null。`);
+    }
+    if (typeof value === 'string') {
+      try { validateProjectImage(path, value); }
+      catch (error) { throw new EditValidationError(error.message); }
     }
     if (path !== 'server.js' && typeof value === 'string' && bytes(value) > maxStaticFileBytes) {
       throw new EditValidationError(`文件 ${path} 有 ${bytes(value)} 字节，超过 ${maxStaticFileBytes} 字节上限。仅保留本任务需要的代码。`);
@@ -262,7 +267,7 @@ function resolveEdits(output, files, exactPaths, unlimited = false) {
   for (const [index, edit] of edits.entries()) {
     const { path, before, after } = edit ?? {};
     const label = `第 ${index + 1} 条局部替换`;
-    if (typeof path !== 'string' || !filePath.test(path)) throw new EditValidationError(label + '的文件路径 path 缺失或格式不支持。');
+    if (typeof path !== 'string' || !filePath.test(path)) throw new EditValidationError(label + '的文件路径 path 缺失或格式不支持。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。');
     const location = `${label}涉及文件 ${path}`;
     const source = Object.hasOwn(changes, path) ? changes[path] : files?.[path];
     if (typeof source !== 'string') throw new EditValidationError(location + '，该文件不存在或已在本次提交中删除。');

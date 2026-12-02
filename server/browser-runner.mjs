@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
 import { createCandidateWorkspace } from './candidate-workspace.mjs';
@@ -274,6 +275,12 @@ async function actionError(frame, step, error) {
   if (count > 1 && message.includes('strict mode violation')) {
     return `${step.selector} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
   }
+  if (['click', 'fill', 'select'].includes(step.action) && count > 0 && /Timeout \d+ms exceeded/.test(message)) {
+    if (count > 1) return step.selector + ' 匹配到 ' + count + ' 个元素。' + step.action + ' 需要唯一且当前可见的控件。';
+    const visible = await target.first().isVisible().catch(() => false);
+    if (!visible) return step.selector + ' 在 DOM 中但当前不可见。先 click 打开它所在的编辑器、抽屉或对话框，再执行 ' + step.action + '。';
+    if (step.action === 'fill') return step.selector + ' 已经可见，但在时限内无法填写。它必须是启用的 input、textarea 或 contenteditable，且没有被其他元素挡住。';
+  }
   if (step.action === 'assert_text' && error.name === 'TimeoutError') {
     const actual = await target.filter({ visible: true }).evaluateAll((elements) => elements.slice(0, 3)
       .map((element) => (element.innerText ?? '').trim().slice(0, 180))).catch(() => []);
@@ -313,58 +320,66 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
   }
 }
 
+async function runBrowserActions(page, frame, actions, errors) {
+  const steps = [];
+  const screenshots = [];
+  for (const step of actions) {
+    try {
+      if (step.action === 'assert_layout') {
+        const frameElement = page.locator('#preview');
+        const location = () => frameElement.evaluate(({ dataset }) => ({ page: dataset.page, search: dataset.search }));
+        const before = await location();
+        const geometry = await measureLayout(frame, step);
+        const after = await location();
+        if (before.page !== after.page || before.search !== after.search) throw new Error('测量时页面发生了跳转。');
+        const measurement = { ...geometry, ...after };
+        const verdict = relativeLayout(step) ? null : compareLayout(step, measurement);
+        steps.push({ action: step.action, ok: !verdict || verdict.status === 'passed', measurement,
+          ...(verdict?.status === 'failed' && { error: verdict.detail }) });
+        if (verdict && verdict.status !== 'passed') break;
+        continue;
+      }
+      const outcome = await performAction(page, frame, step);
+      if (outcome.screenshot) {
+        screenshots.push({ step: steps.length + 1, ...outcome.screenshot });
+        delete outcome.screenshot;
+      }
+      steps.push({ action: step.action, ok: true, ...outcome });
+    } catch (error) {
+      const ambiguous = String(error.message).includes('strict mode violation');
+      const matches = ambiguous && step.selector ? await visibleControls(frame, step.selector).catch(() => []) : [];
+      const controls = matches.length ? matches : await visibleControls(frame).catch(() => []);
+      const errorText = await actionError(frame, step, error);
+      const classToken = step.action === 'assert_text' && /^[A-Za-z_][\w-]{0,39}$/.test(step.value) ? step.value : null;
+      const classMatches = classToken && await frame.locator(step.selector || 'body').evaluateAll(
+        (nodes, token) => nodes.some((node) => Array.from(node.getElementsByClassName(token)).some(
+          (match) => match.getClientRects().length && getComputedStyle(match).visibility === 'visible'
+        )), classToken
+      ).catch(() => false);
+      steps.push({ action: step.action, ok: false, error: errorText, controls, classToken: classMatches ? classToken : undefined });
+      break;
+    }
+  }
+  await page.waitForFunction(() => window.builderPending === 0, undefined, { timeout: 2300 }).catch(() => {
+    errors.push('A preview API request did not complete.');
+  });
+  const dom = await snapshot(frame.locator('body')).catch(() => '');
+  return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors,
+    ...(screenshots.length ? { screenshots } : {}) };
+}
+
 export async function browserTest(input, options = {}) {
   const validated = previewActions(input.actions, maxAcceptanceActions);
   if (!validated) return { status: 'failed', error: '浏览器步骤不符合协议。', steps: [] };
   const actions = previewTestActions(validated);
-  const result = await withBrowserPreview(input, options, async ({ page, frame, errors, api }) => {
-    const steps = [];
-    const screenshots = [];
-    for (const step of actions) {
-      try {
-        if (step.action === 'assert_layout') {
-          const frameElement = page.locator('#preview');
-          const location = () => frameElement.evaluate(({ dataset }) => ({ page: dataset.page, search: dataset.search }));
-          const before = await location();
-          const geometry = await measureLayout(frame, step);
-          const after = await location();
-          if (before.page !== after.page || before.search !== after.search) throw new Error('测量时页面发生了跳转。');
-          const measurement = { ...geometry, ...after };
-          const verdict = relativeLayout(step) ? null : compareLayout(step, measurement);
-          steps.push({ action: step.action, ok: !verdict || verdict.status === 'passed', measurement,
-            ...(verdict?.status === 'failed' && { error: verdict.detail }) });
-          if (verdict && verdict.status !== 'passed') break;
-          continue;
-        }
-        const outcome = await performAction(page, frame, step);
-        if (outcome.screenshot) {
-          screenshots.push({ step: steps.length + 1, ...outcome.screenshot });
-          delete outcome.screenshot;
-        }
-        steps.push({ action: step.action, ok: true, ...outcome });
-      } catch (error) {
-        const ambiguous = String(error.message).includes('strict mode violation');
-        const matches = ambiguous && step.selector ? await visibleControls(frame, step.selector).catch(() => []) : [];
-        const controls = matches.length ? matches : await visibleControls(frame).catch(() => []);
-        const errorText = await actionError(frame, step, error);
-        const classToken = step.action === 'assert_text' && /^[A-Za-z_][\w-]{0,39}$/.test(step.value) ? step.value : null;
-        const classMatches = classToken && await frame.locator(step.selector || 'body').evaluateAll(
-          (nodes, token) => nodes.some((node) => Array.from(node.getElementsByClassName(token)).some(
-            (match) => match.getClientRects().length && getComputedStyle(match).visibility === 'visible'
-          )), classToken
-        ).catch(() => false);
-        steps.push({ action: step.action, ok: false, error: errorText, controls, classToken: classMatches ? classToken : undefined });
-        break;
-      }
-    }
-    await page.waitForFunction(() => window.builderPending === 0, undefined, { timeout: 2300 }).catch(() => {
-      errors.push('A preview API request did not complete.');
-    });
-    const dom = await snapshot(frame.locator('body')).catch(() => '');
-    return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors, api,
-      ...(screenshots.length ? { screenshots } : {}) };
-  });
+  const result = await withBrowserPreview(input, options, ({ page, frame, errors, api }) =>
+    runBrowserActions(page, frame, actions, errors).then(result => ({ ...result, api })));
   return { steps: [], ...result };
+}
+
+function sourceDigest(files) {
+  const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
 if (import.meta.main) {
@@ -377,7 +392,75 @@ if (import.meta.main) {
     const input = JSON.parse(first.value);
     const options = { executablePath: process.env.BUILDER_TEST_CHROMIUM };
     if (input.mode === 'session' || input.mode === 'web-agent') {
-      let workspace, setupError;
+      let workspace, setupError, diagnostic;
+      async function closeDiagnostic() {
+        await diagnostic?.browser.close().catch(() => {});
+        diagnostic = undefined;
+      }
+      async function openDiagnostic(pageName, viewport) {
+        await closeDiagnostic();
+        const browser = await chromium.launch({ executablePath: options.executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
+        try {
+          const context = await browser.newContext({ viewport });
+          const page = await context.newPage();
+          const errors = [];
+          page.on('pageerror', error => { if (errors.length < 5) errors.push(error.message.slice(0, 300)); });
+          await page.goto(workspace.url + '/' + pageName, { timeout: 5000 });
+          const frame = page.frameLocator('#preview');
+          await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+          diagnostic = { browser, page, frame, errors, pageName, viewport };
+        } catch (error) {
+          await browser.close().catch(() => {});
+          throw error;
+        }
+      }
+      function livePage() {
+        try {
+          const name = decodeURIComponent(new URL(diagnostic.page.url()).pathname.slice(1));
+          return name || 'index.html';
+        } catch { return diagnostic.pageName; }
+      }
+      async function loadDiagnostic(pageName) {
+        await diagnostic.page.goto(workspace.url + '/' + pageName, { timeout: 5000 });
+        await diagnostic.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+        diagnostic.pageName = pageName;
+      }
+      async function browse(message) {
+        const snap = await workspace.snapshot();
+        if (snap.status !== 'passed') return snap;
+        const digest = sourceDigest(snap.files);
+        const pageName = message.page || 'index.html';
+        const viewport = message.viewport || { width: 1050, height: 730 };
+        const validated = previewActions(message.actions, maxAcceptanceActions);
+        if (!validated) return { status: 'failed', error: '浏览器步骤不符合协议。', steps: [] };
+        let reason;
+        try {
+          const connected = Boolean(diagnostic?.browser.isConnected());
+          if (!connected) {
+            await openDiagnostic(pageName, viewport);
+            reason = 'opened';
+          } else if (message.viewportSpecified && (viewport.width !== diagnostic.viewport.width || viewport.height !== diagnostic.viewport.height)) {
+            await openDiagnostic(message.pageSpecified ? pageName : livePage(), viewport);
+            reason = 'viewport';
+          } else if (diagnostic.digest !== digest) {
+            await loadDiagnostic(message.pageSpecified ? pageName : livePage());
+            reason = 'source';
+          } else if (message.pageSpecified && pageName !== livePage()) {
+            await loadDiagnostic(pageName);
+            reason = 'page';
+          } else reason = 'reused';
+          diagnostic.digest = digest;
+          if (message.viewportSpecified) diagnostic.viewport = { width: viewport.width, height: viewport.height };
+          const errors = [];
+          const result = await runBrowserActions(diagnostic.page, diagnostic.frame, previewTestActions(validated), errors);
+          if (diagnostic.errors.length) result.errors = [...(result.errors ?? []), ...diagnostic.errors];
+          diagnostic.errors.length = 0;
+          return { ...result, reason, location: livePage() };
+        } catch (error) {
+          await closeDiagnostic();
+          return { status: 'failed', reason: 'closed', error: String(error.message).split('\n')[0].slice(0, 420) };
+        }
+      }
       try {
         // Deployment runs exactly once. Even a failed setup answers the caller's ready request.
         const persistent = input.mode === 'web-agent';
@@ -401,11 +484,15 @@ if (import.meta.main) {
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
             else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
+            else if (persistent && message.op === 'browse') await respond(await browse(message));
             else if (message.op === undefined && typeof message.command === 'string') await respond(await workspace.runCommand(message.command, message.timeoutMs));
             else throw new Error('未知的候选容器操作。');
           } catch (error) { await respond({ status: 'failed', error: String(error.message).slice(0, 500) }); }
         }
-      } finally { await workspace?.close(); }
+      } finally {
+        await closeDiagnostic();
+        await workspace?.close();
+      }
     } else {
       await respond(await browserTest(input, options));
     }
