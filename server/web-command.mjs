@@ -33,7 +33,7 @@ export const commandInstructions = [
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
   '样式改动按用户要求在相关视口验收。先用 inspect 确认可见性及父子关系。仅在用户要求贴边时检查边距接近零。日期页可能自动选中今天，先看实际状态，再断言所需行为。',
   '用 assert_value 验证 input、select 或 textarea 的实际值，可以传空字符串。页面文字含图标、动态前缀时，只有需要完全相等才用 exact:true。正式验收的工作区数据库副本可能已有后端测试记录。需要新记录时在同一用例创建独特记录，再按其文字限定选择器。复测应保留本用例的准备动作和用户要求的断言。',
-  '提交时使用成功验收的工具结果顶层 callId，通常只需最新一条浏览器证据。源码摘要、读写命令和失败调用的 ID 都不是交付证据。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
+  '提交 deliver_changes 时，evidenceCallIds 只复制最近一次通过的浏览器验收结果里的 evidenceCallIds。源码摘要、edit_source、inspect_source、普通 shell、后端检查和失败调用的 callId 都不是交付证据，追加后整次交付失败。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
 ];
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
