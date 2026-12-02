@@ -18,6 +18,9 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let stream: EventSource | undefined;
 let alive = true;
 const tracePath = computed(() => `projects/${props.projectId}/messages/${props.item.id}/trace`);
+const usage = computed(() => trace.value?.context?.webAgentUsage);
+const wholeNumber = new Intl.NumberFormat('zh-CN');
+const formatCount = (value: number | undefined) => value === undefined ? '—' : wholeNumber.format(value);
 const elapsed = computed(() => {
   const base = props.item.agent_elapsed_ms;
   return base == null ? props.item.state === 'running' ? Math.max(0, now.value - props.item.created) : undefined
@@ -35,7 +38,7 @@ function pretty(value: string | null) {
   try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return value; }
 }
 function artifactLinks(call: { name: string; result: string | null }) {
-  if (call.name !== 'get_workspace_artifacts' || !call.result) return [];
+  if (!['get_workspace_artifacts', 'run_command'].includes(call.name) || !call.result) return [];
   try {
     const { artifacts } = JSON.parse(call.result);
     if (!Array.isArray(artifacts)) return [];
@@ -134,6 +137,27 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
       <p v-if="error" class="danger-text" role="alert">{{ error }} <button type="button" class="link" @click="connect">重试</button></p>
       <p v-else-if="!trace" class="meta">正在加载记录…</p>
       <template v-if="trace">
+        <details v-if="usage">
+          <summary>用量统计</summary>
+          <dl class="agent-usage">
+            <dt>模型轮数</dt><dd>{{ formatCount(usage.modelTurns) }}</dd>
+            <dt>输入 / 输出 token</dt><dd>{{ formatCount(usage.inputTokens) }} / {{ formatCount(usage.outputTokens) }}</dd>
+            <dt>有 token 记录的轮数</dt><dd>{{ formatCount(usage.modelTurnsWithUsage ?? 0) }} / {{ formatCount(usage.modelTurns) }}</dd>
+            <dt>工具调用</dt><dd>{{ formatCount(usage.toolCalls ?? 0) }} 次，返回 {{ formatCount(usage.toolOutputBytes ?? 0) }} 字节</dd>
+            <dt>省略的历史内容</dt><dd>{{ formatCount(usage.historyBytesOmitted ?? 0) }} 字节</dd>
+            <dt>批量工具返回的源码</dt><dd>{{ formatCount(usage.sourceLines ?? 0) }} 行，重复 {{ formatCount(usage.repeatedSourceLines ?? 0) }} 行</dd>
+            <template v-if="usage.avoidedSourceLines">
+              <dt>省略的重复源码</dt><dd>{{ formatCount(usage.avoidedSourceLines) }} 行</dd>
+            </template>
+            <template v-if="usage.redundantReadsSkipped">
+              <dt>跳过的重复源码读取</dt><dd>{{ formatCount(usage.redundantReadsSkipped) }} 次</dd>
+            </template>
+            <template v-if="usage.redundantBackendChecksSkipped">
+              <dt>跳过的同版本回归</dt><dd>{{ formatCount(usage.redundantBackendChecksSkipped) }} 次</dd>
+            </template>
+            <dt>浏览器验收</dt><dd>{{ formatCount(usage.browserChecks ?? 0) }} 次，失败后重试 {{ formatCount(usage.browserRetries ?? 0) }} 次</dd>
+          </dl>
+        </details>
         <details class="agent-reasoning"><summary>模型思考</summary>
           <pre v-if="trace.reasoning">{{ trace.reasoning }}</pre>
           <p v-else class="meta">{{ item.state === 'running' ? '等待模型返回思考内容…' : '模型未返回思考内容。' }}</p>
@@ -141,7 +165,11 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
         <input v-if="trace.tools.length" v-model="toolFilter" type="search" aria-label="筛选工具记录" placeholder="筛选工具名称、参数或结果…">
         <template v-for="call in filteredTools" :key="call.id">
           <AgentCommand v-if="call.command" :log="call.command"
-            :elapsed="call.elapsedMs == null ? undefined : (call.elapsedMs / 1000).toFixed(2) + ' 秒'" />
+            :elapsed="call.elapsedMs == null ? undefined : (call.elapsedMs / 1000).toFixed(2) + ' 秒'">
+            <ul v-if="artifactLinks(call).length">
+              <li v-for="artifact in artifactLinks(call)" :key="artifact.id"><a :href="artifact.url" download>{{ artifact.path }}</a></li>
+            </ul>
+          </AgentCommand>
           <details v-else class="agent-tool-record">
             <summary><span>{{ call.order }}. {{ call.name }}<template v-if="call.agent"> · 子 Agent：{{ call.agent }}</template> · {{ states[call.state] }}</span><span class="agent-tally">{{ call.elapsedMs == null ? '计时中' : (call.elapsedMs / 1000).toFixed(2) + ' 秒' }}</span></summary>
             <p class="meta">{{ new Date(call.startedAt).toLocaleString('zh-CN') }}</p>
@@ -168,5 +196,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
 .agent-record-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .agent-tool-record, .agent-reasoning { min-width: 0; }
 .agent-tool-record summary { white-space: normal; overflow-wrap: anywhere; }
+.agent-usage { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); column-gap: 12px; row-gap: 4px; font-size: .8rem; }
+.agent-usage dd { margin: 0; overflow-wrap: anywhere; }
 .agent-run-records pre { max-height: 260px; max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); padding: 8px; border-radius: 6px; font: inherit; font-size: .78rem; }
 </style>

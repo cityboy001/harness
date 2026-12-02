@@ -763,9 +763,9 @@ async function runBuild(config, prompt, files, completion, { maxTokens, onReason
   });
   if (commandBudget) handlers.set(commandTool.function.name, async (args) => {
     if (!record(args) || Object.keys(args).some(key => !['command', 'candidate'].includes(key)) ||
-        typeof args.command !== 'string' || !args.command.trim() || bytes(args.command) > 16000 ||
+        typeof args.command !== 'string' || !args.command.trim() ||
         (args.candidate !== undefined && typeof args.candidate !== 'string')) {
-      return JSON.stringify({ error: '命令不能为空，且不超过 16 KB。' });
+      return JSON.stringify({ error: '请提供非空 shell 字符串；candidate 可选，须为候选 ID。' });
     }
     if (commandCalls >= commandBudget) return JSON.stringify({ error: '本轮容器命令次数已用完。请单独提交 checks 验收。' });
     commandCalls++;

@@ -6,6 +6,9 @@ type CommandState = AgentToolCall['state'];
 export interface CommandLog {
   title: string;
   command?: string;
+  parameters?: string;
+  parametersLabel?: string;
+  outputLabel?: string;
   output?: string;
   error?: string;
   state?: CommandState;
@@ -22,19 +25,29 @@ function parseObject(raw?: string | null): Record<string, unknown> | undefined {
 
 function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState): CommandLog {
   const input = parseObject(args);
-  const command = typeof input?.command === 'string' ? input.command : undefined;
-  const checks = input?.checks && typeof input.checks === 'object' ? input.checks as { page?: unknown } : undefined;
-  const acceptance = input?.verification === 'browser';
+  const command = typeof input?.command === 'string' && input.command.trim() ? input.command : undefined;
+  const checks = input?.checks && typeof input.checks === 'object' && !Array.isArray(input.checks)
+    ? input.checks as Record<string, unknown> : undefined;
+  const browser = input?.verification === 'browser' || (input?.verification === undefined && checks !== undefined && !command);
+  const backend = input?.verification === 'backend';
+  const acceptance = Array.isArray(checks?.actions) && checks.actions.some(step => step &&
+    ['assert_text', 'assert_value', 'assert_count', 'assert_layout'].includes(step.action));
+  const page = checks?.page ?? input?.page;
+  const viewport = (checks?.viewport ?? input?.viewport) as { width?: number; height?: number } | undefined;
+  const browserTitle = (acceptance ? '浏览器验收' : '浏览器诊断') + ' · ' + (typeof page === 'string' ? page : 'index.html') +
+    (viewport?.width && viewport.height ? ' · ' + viewport.width + ' × ' + viewport.height : '');
   const parsed = result ? parseObject(result) : undefined;
   const output = typeof parsed?.output === 'string' ? parsed.output : parsed ? JSON.stringify(parsed, null, 2) : result ?? undefined;
   const problem = error || (typeof parsed?.error === 'string' ? parsed.error : undefined);
   const summary = command?.trim();
   const firstLine = summary?.split(/\r?\n/, 1)[0];
+  const parameters = input ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'command')) : undefined;
   return {
-    title: firstLine ? firstLine + (summary?.includes('\n') ? ' …' : '')
-      : acceptance ? '浏览器验收 · ' + (typeof checks?.page === 'string' ? checks.page : 'index.html')
-        : 'Shell 命令',
-    command: command ?? (checks ? JSON.stringify(checks, null, 2) : args || undefined),
+    title: browser ? browserTitle : backend ? '后端验收' : firstLine ? firstLine + (summary?.includes('\n') ? ' …' : '') : '调用参数',
+    command,
+    parameters: parameters ? (Object.keys(parameters).length ? JSON.stringify(parameters, null, 2) : undefined) : args || undefined,
+    parametersLabel: browser ? '浏览器参数' : backend ? '验收参数' : '调用参数',
+    outputLabel: browser && !command ? '浏览器结果' : backend && !command ? '后端结果' : '输出',
     output,
     error: problem === output ? undefined : problem,
     state: state === 'complete' && (parsed?.status === 'failed' || parsed?.status === 'unavailable') ? 'failed' : state,

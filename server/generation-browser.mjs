@@ -14,8 +14,8 @@ const actionNames = [
   "assert_layout",
   "screenshot",
 ];
-const insetMetrics = ["leftInset", "rightInset", "topInset", "bottomInset"];
-const alignmentMetrics = new Set([
+export const insetMetrics = ["leftInset", "rightInset", "topInset", "bottomInset"];
+export const alignmentMetrics = new Set([
   "leftAlignment",
   "rightAlignment",
   "topAlignment",
@@ -421,6 +421,9 @@ export function previewActionError(
         ].includes(step.action)) &&
       !selector
     ) {
+      if (step.action === "assert_layout" && step.selector === undefined) {
+        return `${label}的 assert_layout 缺少 selector（实际被测元素）。示例：{"action":"assert_layout","selector":"#editor","scope":"#workspace","metric":"rightInset","comparison":"max","limit":1}。`;
+      }
       return `${label}的 selector 无效（${step.action}，实际为${receivedType(step.selector)}）。需要 1 至 240 字符的 CSS 选择器。`;
     }
     if (step.action === "fill" && !text) {
@@ -453,14 +456,14 @@ export function previewActionError(
       step.action === "assert_count" &&
       (((step.maxCount === undefined || step.minCount !== undefined) &&
         (!Number.isInteger(step.minCount) ||
-          step.minCount < 1 ||
+          step.minCount < (step.maxCount === undefined ? 1 : 0) ||
           step.minCount > 500)) ||
         (step.maxCount !== undefined &&
           (!Number.isInteger(step.maxCount) ||
             step.maxCount < (step.minCount ?? 0) ||
             step.maxCount > 500)))
     ) {
-      return `${label}的 assert_count 需要有效的 minCount（1 至 500）或 maxCount（0 至 500）。`;
+      return `${label}的 assert_count 需要有效的数量范围。确认零个用 maxCount:0，确认确切数量可让 minCount 和 maxCount 相等；单独的 minCount 必须在 1 至 500。`;
     }
     if (
       step.acceptanceId !== undefined &&
@@ -488,7 +491,7 @@ export function previewActionError(
         tolerance,
       } = step;
       if ((!referenceMetrics.has(metric) || scope !== undefined) && !validSelector(scope))
-        return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。`;
+        return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。Inset 用 selector 指定被测元素、scope 指定容器，例如 selector:"#editor", scope:"#workspace"。`;
       if (!layoutMetrics.includes(metric))
         return `${label}的 metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join("、")}。`;
       if (!layoutComparisons.includes(comparison)) {

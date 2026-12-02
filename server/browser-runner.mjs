@@ -27,9 +27,10 @@ async function visibleControls(scope, selector = 'button, input, select, textare
 async function measureLayout(frame, step) {
   return frame.locator('html[data-builder-preview-ready]').evaluate(async (root, { scope, selector, reference, metric }) => {
     const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
-    const unique = (parent, css, label) => {
+    const unique = (parent, css, label, missingHint) => {
       const matches = parent.querySelectorAll(css);
-      if (matches.length !== 1) throw new Error(`${label} ${css} 匹配到 ${matches.length} 个元素，需要唯一匹配。`);
+      if (matches.length !== 1) throw new Error(`${label} ${css} 匹配到 ${matches.length} 个元素，需要唯一匹配。` +
+        (!matches.length ? missingHint?.() ?? '' : ''));
       return matches[0];
     };
     const rect = (element, label) => {
@@ -44,7 +45,11 @@ async function measureLayout(frame, step) {
     };
     const read = () => {
       const container = scope ? unique(root.ownerDocument, scope, '组件容器') : root;
-      const target = unique(container, selector, scope ? '容器内目标' : '页面内目标');
+      const inset = metric === 'leftInset' || metric === 'rightInset' || metric === 'topInset' || metric === 'bottomInset';
+      const missingHint = inset && scope ? () => root.ownerDocument.querySelector(selector)
+          ? '目标存在于页面，但不在 ' + scope + ' 内。比较两个独立元素的间距时，使用 verticalSpacing 或 horizontalSpacing，并将容器改填 reference。'
+          : '' : undefined;
+      const target = unique(container, selector, scope ? '容器内目标' : '页面内目标', missingHint);
       const other = reference ? unique(container, reference, scope ? '容器内参考元素' : '页面内参考元素') : null;
       if (target === other) throw new Error('目标与参考元素必须不同。');
       return [rect(container, '组件容器'), rect(target, '目标'), other ? rect(other, '参考元素') : null];
@@ -99,9 +104,17 @@ async function performAction(page, frame, step) {
       const sampleCount = Math.min(matchCount, maxInspectSamples);
       const samples = await Promise.all(Array.from({ length: sampleCount }, async (_, index) =>
         (await snapshot(target.nth(index))).slice(0, Math.floor(4500 / sampleCount))));
+      const geometry = await target.evaluateAll((elements, limit) => elements.slice(0, limit).map(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return { tag: element.tagName.toLowerCase(), id: element.id.slice(0, 100), x, y, width, height,
+          display: style.display, visibility: style.visibility, writingMode: style.writingMode, whiteSpace: style.whiteSpace,
+          clientWidth: element.clientWidth, scrollWidth: element.scrollWidth };
+      }), maxInspectSamples);
       return {
         dom: samples.join('\n').slice(0, 4500),
         matchCount,
+        geometry,
         controls: await visibleControls(target)
       };
     }
@@ -380,6 +393,7 @@ if (import.meta.main) {
             const message = JSON.parse(line);
             if (message.op === 'ready') await respond(workspace.ready());
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
+            else if (persistent && message.op === 'inspect_source') await respond(await workspace.inspectSource(message.input));
             else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'artifacts') await respond(await workspace.artifacts(message.paths));

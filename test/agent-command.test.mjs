@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { activityCommands, toolCommand } from '../src/agent-command.ts';
+
+const tool = (args, result) => ({
+  id: 'call-1', name: 'run_command', state: 'complete', startedAt: 1, elapsedMs: 100,
+  arguments: JSON.stringify(args), result: JSON.stringify(result), error: null
+});
+const viewport = { width: 390, height: 844 };
+
+test('checks-only progress shows browser diagnostics and preserves its actual parameters', () => {
+  const checks = { page: 'index.html', viewport, actions: [{ action: 'screenshot' }] };
+  const call = tool({ checks }, { status: 'passed', steps: [{ action: 'screenshot', ok: true }] });
+  const event = { kind: 'activity', detail: '在容器中执行命令 · run_command', toolCallId: call.id };
+  const log = activityCommands([event], [call]).get(event);
+  assert.equal(log.title, '浏览器诊断 · index.html · 390 × 844');
+  assert.equal(log.command, undefined);
+  assert.deepEqual(JSON.parse(log.parameters), { checks });
+  assert.equal(log.outputLabel, '浏览器结果');
+});
+
+test('shell scripts and browser acceptance parameters are shown separately', () => {
+  const command = 'node --check app.js\nprintf "checked"';
+  const checks = { actions: [{ action: 'assert_text', value: '分类' }] };
+  const shell = toolCommand(tool({ command }, { status: 'passed', output: 'checked', exitCode: 0 }));
+  assert.equal(shell.command, command);
+  assert.equal(shell.parameters, undefined);
+  assert.equal(shell.output, 'checked');
+  assert.equal(shell.exitCode, 0);
+  const mixed = toolCommand(tool({ command, verification: 'browser', checks }, { status: 'passed' }));
+  assert.match(mixed.title, /^浏览器验收/);
+  assert.equal(mixed.command, command);
+  assert.deepEqual(JSON.parse(mixed.parameters), { verification: 'browser', checks });
+});

@@ -45,8 +45,18 @@ const labels = {
   read_document: '读取当前文档', edit_document: '修改当前文档', search_knowledge: 'RAG 检索知识库',
   list_knowledge_files: '查找知识库文件', read_knowledge_file: '读取知识库文件',
   search_web: '联网搜索', read_web_page: '读取网页', ask_user: '询问用户', capture_preview: '截取项目预览',
-  inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令'
+  inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令',
+  inspect_source: '搜索和读取源码'
 };
+
+function commandLabel(raw) {
+  let input;
+  try { input = JSON.parse(raw); } catch { return '建站工具'; }
+  if (typeof input?.command === 'string' && input.command.trim()) return '执行 Shell 命令';
+  if (input?.verification === 'backend') return '验收后端';
+  if (input?.checks || input?.verification === 'browser') return '运行浏览器检查';
+  return '建站工具';
+}
 
 // 所有工作区共用；完整工具记录与模型返回的思考内容写入 SQLite，UI 摘要另行限长。
 export function createAgentTrace({ store, messageId, context, notify, onActivity, onProgress }) {
@@ -54,6 +64,7 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
   let reasoning = store.get('SELECT body FROM message_reasoning WHERE message_id = ?', messageId)?.body ?? '';
   let saved = reasoning;
   let lastWrite = 0;
+  let webAgentUsage;
   const updates = new Map();
   function flush() {
     if (saved === reasoning) return;
@@ -66,8 +77,15 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
   return {
     flush,
     fail(error) {
-      store.run('UPDATE agent_run_context SET context = ? WHERE message_id = ?', JSON.stringify({ ...context,
-        failure: { name: error.name, message: error.message, stack: error.stack, at: Date.now() } }), messageId);
+      store.run("UPDATE agent_run_context SET context = json_set(context, '$.failure', json(?)) WHERE message_id = ?",
+        JSON.stringify({ name: error.name, message: error.message, stack: error.stack, at: Date.now() }), messageId);
+    },
+    onWebAgentUsage(increments) {
+      webAgentUsage ??= JSON.parse(store.get("SELECT json_extract(context, '$.webAgentUsage') AS usage FROM agent_run_context WHERE message_id = ?",
+        messageId)?.usage ?? '{}');
+      for (const [key, value] of Object.entries(increments)) webAgentUsage[key] = (webAgentUsage[key] ?? 0) + value;
+      store.run("UPDATE agent_run_context SET context = json_set(context, '$.webAgentUsage', json(?)) WHERE message_id = ?",
+        JSON.stringify(webAgentUsage), messageId);
     },
     onReasoning(chunk) {
       if (!chunk) return;
@@ -81,8 +99,9 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
         event.id, event.name, event.arguments, event.startedAt, event.agent ?? null, messageId);
         if (!event.agent) {
           const command = event.name === 'run_command';
-          onProgress?.(command ? '正在执行容器命令…' : '正在' + (labels[event.name] ?? '调用工具 ' + event.name) + '…');
-          updates.set(event.id, onActivity?.(labels[event.name] ? `${labels[event.name]} · ${event.name}` : event.name,
+          const label = command ? commandLabel(event.arguments) : labels[event.name];
+          onProgress?.('正在' + (label ?? '调用工具 ' + event.name) + '…');
+          updates.set(event.id, onActivity?.(label ? `${label} · ${event.name}` : event.name,
             event.arguments.slice(0, 600), undefined, command ? event.id : undefined));
         }
       } else {

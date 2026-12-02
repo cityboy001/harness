@@ -98,10 +98,17 @@ export interface AgentToolCall {
   state: 'running' | 'complete' | 'failed' | 'stopped' | 'interrupted'; startedAt: number; elapsedMs: number | null;
   failed?: boolean; agent?: string;
 }
+interface WebAgentUsage {
+  modelTurns?: number; modelTurnsWithUsage?: number; inputTokens?: number; outputTokens?: number;
+  toolCalls?: number; toolOutputBytes?: number; historyBytesOmitted?: number; sourceLines?: number;
+  repeatedSourceLines?: number; avoidedSourceLines?: number; redundantReadsSkipped?: number; redundantBackendChecksSkipped?: number;
+  browserChecks?: number; browserRetries?: number;
+}
 export interface AgentTrace {
   message: { id: string; prompt: string; response: string | null; model_name: string; created: number;
     state: Conversation['state']; agent_started_at?: number | null; agent_elapsed_ms: number | null };
-  context: Record<string, unknown> | null; reasoning: string; events: AgentEvent[]; tools: AgentToolCall[];
+  context: (Record<string, unknown> & { webAgentUsage?: WebAgentUsage }) | null;
+  reasoning: string; events: AgentEvent[]; tools: AgentToolCall[];
 }
 export interface AgentErrorRun {
   id: string; projectId: string; projectName: string; chatId: string | null; chatTitle: string | null;

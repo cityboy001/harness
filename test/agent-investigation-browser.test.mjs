@@ -452,6 +452,8 @@ test('real preview inspects repeated card footers and continues to a scoped inte
   assert.match(result.steps[0].dom, /加购菜品 3/);
   assert.doesNotMatch(result.steps[0].dom, /加购菜品 4/);
   assert.equal(result.steps[0].controls.length, 8);
+  assert.equal(result.steps[0].geometry.length, 4);
+  assert.ok(result.steps[0].geometry.every(item => item.tag === 'footer' && item.width > 0 && item.height > 0));
 });
 
 test('real preview accepts a rewritten static navigation selector after scoped interactions', {

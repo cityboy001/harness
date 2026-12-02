@@ -16,16 +16,24 @@ const states = { running: '运行中', complete: '已完成', failed: '失败', 
       <span v-if="elapsed" class="agent-command-time">{{ elapsed }}</span>
     </summary>
     <div class="agent-command-body">
-      <pre v-if="log.command" aria-label="执行内容"><code>{{ log.command }}</code></pre>
+      <div v-if="log.command" class="agent-command-result">
+        <div class="agent-command-meta">Shell 命令</div>
+        <pre aria-label="Shell 命令"><code>{{ log.command }}</code></pre>
+      </div>
+      <div v-if="log.parameters" class="agent-command-result">
+        <div class="agent-command-meta">{{ log.parametersLabel }}</div>
+        <pre :aria-label="log.parametersLabel"><code>{{ log.parameters }}</code></pre>
+      </div>
       <div v-if="log.output || log.error || log.exitCode !== undefined" class="agent-command-result">
         <div class="agent-command-meta">
-          <span v-if="log.output">输出</span>
+          <span v-if="log.output">{{ log.outputLabel }}</span>
           <span v-if="log.exitCode !== undefined">退出码 {{ log.exitCode }}</span>
           <span v-if="log.truncated">输出已截断</span>
         </div>
-        <pre v-if="log.output" aria-label="命令输出"><code>{{ log.output }}</code></pre>
-        <pre v-if="log.error" class="agent-command-error" aria-label="命令错误"><code>{{ log.error }}</code></pre>
+        <pre v-if="log.output" :aria-label="log.outputLabel"><code>{{ log.output }}</code></pre>
+        <pre v-if="log.error" class="agent-command-error" aria-label="执行错误"><code>{{ log.error }}</code></pre>
       </div>
+      <slot />
     </div>
   </details>
 </template>
@@ -102,8 +110,8 @@ const states = { running: '运行中', complete: '已完成', failed: '失败', 
   border-radius: 6px;
   color: var(--ink);
   background: var(--canvas);
-  white-space: pre;
-  overflow-wrap: normal;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font: .78rem/1.55 var(--mono);
   tab-size: 4;
 }

@@ -1219,6 +1219,7 @@ export async function createApp(config) {
             saveCheckpoint(value) {
               store.run('UPDATE generation_runs SET checkpoint = ? WHERE message_id = ?', JSON.stringify(value), messageId);
             },
+            onUsage: trace.onWebAgentUsage,
             onPlan(mode, plan) {
               onActivity(plan.length ? '建站任务计划' : '直接执行', undefined, {
                 mode, steps: plan.map(step => step.task), completed: plan.filter(step => step.status === 'completed').length,

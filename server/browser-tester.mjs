@@ -68,6 +68,8 @@ export function openBrowserSession(child, input, signal) {
     ready() { return request({ op: 'ready' }, 20000); },
     runCommand(command, timeoutMs = 20000) { return request({ command, timeoutMs }, timeoutMs + 10000); },
     snapshot() { return request({ op: 'snapshot' }, 20000); },
+    // Source replies add paths, hashes and ranges to a full workspace snapshot.
+    inspectSource(input) { return request({ op: 'inspect_source', input }, 15000, sessionOutputLimit + 1024 * 1024); },
     checkBackend(source) { return request({ op: 'check_backend', source }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
     artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },

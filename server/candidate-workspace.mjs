@@ -13,8 +13,8 @@ import { stopChromium } from './candidate-chromium.mjs';
 import { maxScreenshotBytes } from './generation-browser.mjs';
 import { Guest } from './preview.mjs';
 import { previewInput } from './preview-requests.mjs';
+import { inspectWorkspaceSource, webSourcePath as projectPath } from './workspace-source.mjs';
 
-const projectPath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json)$/i;
 const maxBody = 80000;
 const exec = promisify(execFile);
 
@@ -147,7 +147,23 @@ async function inputBody(request) {
 
 async function executeShell(command, cwd, env, timeoutMs = 20000) {
   const windows = process.platform === 'win32';
-  const child = spawn(command, { cwd, env, shell: true, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const options = { cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+  if (Buffer.byteLength(command) <= (windows ? 7000 : 64 * 1024)) {
+    return shellResult(spawn(command, { ...options, shell: true }), windows, timeoutMs);
+  }
+  // Large scripts must not be passed as a single process argument.
+  const directory = await mkdtemp(join(env.TMPDIR ?? env.TEMP ?? tmpdir(), 'builder-command-'));
+  try {
+    const script = join(directory, windows ? 'command.cmd' : 'command.sh');
+    await writeFile(script, command, { mode: 0o600 });
+    const child = windows ? spawn('"' + script + '"', { ...options, shell: true }) : spawn('/bin/sh', [script], options);
+    return await shellResult(child, windows, timeoutMs);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  }
+}
+
+function shellResult(child, windows, timeoutMs) {
   return new Promise(resolve => {
     const chunks = [];
     let size = 0;
@@ -181,7 +197,10 @@ async function executeShell(command, cwd, env, timeoutMs = 20000) {
     child.once('error', error => finish(null, error.message));
     child.once('close', code => finish(code));
     // A background process may still own the pipes after its launching shell has exited.
-    child.once('exit', code => { drain = setTimeout(() => finish(code), 150); });
+    child.once('exit', code => {
+      clearTimeout(timeout);
+      drain = setTimeout(() => finish(code), 150);
+    });
   });
 }
 
@@ -199,6 +218,15 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
   const api = [];
   let loaded;
   let queue = Promise.resolve();
+  async function snapshotFiles() {
+    const files = await publicFiles(root, { bounded: true });
+    const backend = await readProjectFile(root, 'server.js');
+    if (backend !== null) files['server.js'] = backend;
+    if (Object.keys(files).length > 256 || Buffer.byteLength(JSON.stringify(files)) > 2 * 1024 * 1024) {
+      throw new Error('项目源码快照超出 256 个文件或 2 MB 的限制。');
+    }
+    return files;
+  }
   async function close() {
     if (env) await stopChromium(env.CDP).catch(() => {});
     if (server) {
@@ -365,13 +393,13 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
         return { status: 'passed', changes };
       },
       async snapshot() {
-        const files = await publicFiles(root, { bounded: true });
-        const backend = await readProjectFile(root, 'server.js');
-        if (backend !== null) files['server.js'] = backend;
-        if (Object.keys(files).length > 256 || Buffer.byteLength(JSON.stringify(files)) > 2 * 1024 * 1024) {
-          throw new Error('项目源码快照超出 256 个文件或 2 MB 的限制。');
-        }
-        return { status: 'passed', files };
+        return { status: 'passed', files: await snapshotFiles() };
+      },
+      inspectSource(input) {
+        return inspectWorkspaceSource(input, {
+          readFile: path => readProjectFile(root, path),
+          allFiles: snapshotFiles
+        });
       },
       async checkBackend(source) {
         const job = queue.then(() => guest.send({ type: 'check', source }, 7000));
@@ -427,7 +455,7 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
         return { status: 'passed', files };
       },
       async runCommand(command, timeoutMs) {
-        if (typeof command !== 'string' || !command.trim() || Buffer.byteLength(command) > 16000) throw new Error('命令不能为空，且不超过 16 KB。');
+        if (typeof command !== 'string' || !command.trim()) throw new Error('请提供非空 shell 字符串。');
         if (persistentDirectory) {
           const limit = Number.isInteger(timeoutMs) ? Math.min(Math.max(timeoutMs, 100), 60000) : 20000;
           return executeShell(command, root, env, limit);

@@ -684,6 +684,10 @@ test('stage_changes accepts over 128 KiB, over 24 files and more than five saved
   };
   const oversized = await toolResponse('too-large', 'run_playwright', JSON.stringify({ source: '食'.repeat(45000) }));
   assert.equal(oversized.message.tool_calls[0].argumentOverflow, true);
+  const shellArgs = JSON.stringify({ command: '"'.repeat(48000) });
+  const shell = await toolResponse('quoted-shell', 'run_command', shellArgs);
+  assert.equal(shell.message.tool_calls[0].function.arguments, shellArgs);
+  assert.equal(shell.message.tool_calls[0].argumentOverflow, undefined);
   const valid = await toolResponse('valid', 'stage_changes', payload);
   assert.equal(valid.message.tool_calls[0].function.arguments, payload);
   assert.equal(valid.message.tool_calls[0].argumentOverflow, undefined);
