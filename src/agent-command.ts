@@ -31,12 +31,23 @@ function commandLog(args: string, result?: string | null, error?: string | null,
   const browser = input?.verification === 'browser' || (input?.verification === undefined && checks !== undefined && !command);
   const backend = input?.verification === 'backend';
   const acceptance = Array.isArray(checks?.actions) && checks.actions.some(step => step &&
-    ['assert_text', 'assert_value', 'assert_count', 'assert_layout'].includes(step.action));
-  const page = checks?.page ?? input?.page;
-  const viewport = (checks?.viewport ?? input?.viewport) as { width?: number; height?: number } | undefined;
-  const browserTitle = (acceptance ? '浏览器验收' : '浏览器诊断') + ' · ' + (typeof page === 'string' ? page : 'index.html') +
-    (viewport?.width && viewport.height ? ' · ' + viewport.width + ' × ' + viewport.height : '');
+    ['assert_text', 'assert_value', 'assert_count', 'assert_layout', 'assert_visible'].includes(step.action));
   const parsed = result ? parseObject(result) : undefined;
+  const browserPage = parsed?.browserPage as {
+    state?: string; start?: { id?: string }; current?: { id?: string; search?: string };
+  } | undefined;
+  const page = parsed?.page ?? checks?.page ?? input?.page;
+  const viewport = (parsed?.viewport ?? checks?.viewport ?? input?.viewport) as { width?: number; height?: number } | undefined;
+  const pageStatus = browserPage?.state === 'reused' ? '已复用'
+    : browserPage?.state === 'opened' ? '新开页面'
+    : browserPage?.state === 'reloaded' ? '已重新加载'
+    : browserPage?.state === 'closed' ? '页面已关闭' : undefined;
+  const pageLabel = typeof page === 'string' ? page + (browserPage?.current?.search ?? '')
+    : acceptance ? 'index.html' : undefined;
+  const navigated = browserPage?.start?.id && browserPage.current?.id && browserPage.start.id !== browserPage.current.id;
+  const browserTitle = [acceptance ? '浏览器验收' : '浏览器诊断', pageLabel,
+    viewport?.width && viewport.height ? viewport.width + ' × ' + viewport.height : undefined, pageStatus, navigated && '已跳转']
+    .filter(Boolean).join(' · ');
   const output = typeof parsed?.output === 'string' ? parsed.output : parsed ? JSON.stringify(parsed, null, 2) : result ?? undefined;
   const problem = error || (typeof parsed?.error === 'string' ? parsed.error : undefined);
   const summary = command?.trim();

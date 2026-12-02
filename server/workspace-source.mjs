@@ -5,6 +5,11 @@ export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:h
 export const maxWorkspaceSourceFiles = 256;
 // 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
 export const maxFullSourceBytes = 3 * 1024 * 1024;
+export function workspaceSourceDigest(files) {
+  const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 const maxMatchesPerTerm = 10;
 const path = { type: 'string', description: '项目内相对路径。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。例如 css/app.css 或 images/bg-art.svg。' };
 const line = { type: 'integer', minimum: 1 };

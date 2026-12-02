@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { createApp } from '../server/app.mjs';
-import { browserTest } from '../server/browser-runner.mjs';
+import { browserTest, createBrowserDiagnostics } from '../server/browser-runner.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
@@ -422,6 +422,150 @@ test('browser diagnostics export screenshots in one call and exclude them from d
     }
   });
   assert.equal(output.summary, '截图已完成');
+});
+
+test('diagnostics continue on the same document and identify navigation, reloads and fresh tabs', {
+  skip: !chromium, timeout: 35000
+}, async t => {
+  const viewport = { width: 390, height: 844 };
+  const files = {
+    'index.html': '<button id="open">Open</button><input id="title" hidden><output id="saved">None</output>' +
+      '<a href="details.html?tab=notes">Details</a><script>' +
+      'document.querySelector("#open").onclick=()=>document.querySelector("#title").hidden=false;' +
+      'document.querySelector("#title").onkeydown=e=>{if(e.key==="Enter")document.querySelector("#saved").textContent=e.target.value;};</script>',
+    'details.html': '<h1>Details</h1><input id="detail"><output id="stored"></output><script>' +
+      'document.querySelector("#stored").textContent=localStorage.getItem("detail")||"Empty";' +
+      'document.querySelector("#detail").oninput=e=>localStorage.setItem("detail",e.target.value);</script>',
+    'server.js': backend
+  };
+  const workspace = await createCandidateWorkspace({ files });
+  const diagnostics = createBrowserDiagnostics(workspace, { executablePath: chromium });
+  t.after(async () => {
+    await diagnostics.close();
+    await workspace.close();
+  });
+  const inspect = selector => ({ action: 'inspect', selector });
+  const click = selector => ({ action: 'click', selector });
+  const fill = (selector, value) => ({ action: 'fill', selector, value });
+  const commands = [
+    { verification: 'browser', checks: { page: 'index.html', viewport, actions: [click('#open'), inspect('#title')] } },
+    { checks: { actions: [fill('#title', 'Draft')] } },
+    { checks: { actions: [{ action: 'assert_count', selector: '#title', maxCount: 0 }] } },
+    { checks: { actions: [{ action: 'press', value: 'Enter' }, inspect('#saved')] } },
+    { checks: { actions: [click('a'), inspect('h1'), fill('#detail', 'Keep')] } },
+    { checks: { actions: [fill('#detail', 'Unexpected')] } },
+    { checks: { actions: [click('#missing')] } },
+    { checks: { actions: [inspect('#detail'), inspect('#missing')] } },
+    { checks: { actions: [inspect('h1')] } },
+    { checks: { actions: [inspect('h1'), inspect('#stored')] } },
+    { checks: { viewport: { width: 500, height: 700 }, actions: [inspect('#stored')] } },
+    { checks: { freshPage: true, actions: [inspect('#detail')] } },
+    { checks: { page: 'index.html', actions: [inspect('#title')] } }
+  ];
+  let turn = 0;
+  let first, details, reloaded, resized, fresh;
+  let verified = 0;
+  const result = await runWebAgent({
+    taskId: 'browser-journey', baseRevision: null, prompt: '逐步检查编辑流程', files,
+    signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({ ...workspace, browse: diagnostics.browse, async stop() {}, async remove() {} }),
+    verifyBrowser(files, actions, _signal, context) {
+      verified++;
+      return browserTest({ files, actions, ...context }, { executablePath: chromium });
+    },
+    async complete(messages) {
+      const index = turn++;
+      if (index) {
+        const result = lastTool(messages);
+        const { browserPage: page, steps } = result;
+        assert.equal(result.status, [6, 7, 9].includes(index) ? 'failed' : 'passed', JSON.stringify(result));
+        if (index !== 3) assert.equal(result.evidence, undefined);
+        switch (index) {
+          case 1:
+            assert.equal(page.reason, 'first_open');
+            first = page.current;
+            assert.deepEqual(first.viewport, viewport);
+            assert.equal(steps[1].controls[0].id, 'title');
+            commands[index].checks.reusePageId = first.id;
+            break;
+          case 2:
+            assert.equal(page.state, 'reused');
+            assert.deepEqual(page.current, first);
+            assert.deepEqual(result.viewport, viewport);
+            break;
+          case 3:
+            assert.equal(page.reason, 'acceptance');
+            assert.equal(result.evidence.kind, 'browser');
+            break;
+          case 4:
+            assert.deepEqual(page.start, first);
+            assert.match(steps[1].dom, /Draft/);
+            break;
+          case 5:
+            assert.deepEqual(page.start, first);
+            details = page.current;
+            assert.equal(details.page, 'details.html');
+            assert.equal(details.search, '?tab=notes');
+            assert.notEqual(details.id, first.id);
+            assert.match(steps[1].dom, /Details/);
+            commands[index].checks.reusePageId = first.id;
+            break;
+          case 6:
+            assert.equal(result.errorCode, 'BROWSER_PAGE_MISMATCH');
+            assert.deepEqual(steps, []);
+            assert.deepEqual(page.current, details);
+            break;
+          case 7:
+            assert.match(result.error, /找不到 #missing/);
+            assert.deepEqual(page.current, details);
+            commands[index].checks.reusePageId = details.id;
+            break;
+          case 8:
+            assert.equal(steps[0].controls[0].value, 'Keep');
+            assert.equal(steps[1].matchCount, 0);
+            await workspace.writeFiles({ ...files, 'details.html': files['details.html'].replace('Details', 'Updated') });
+            commands[index].checks.reusePageId = details.id;
+            break;
+          case 9:
+            assert.equal(result.errorCode, 'BROWSER_PAGE_MISMATCH');
+            assert.deepEqual(page.current, details);
+            break;
+          case 10:
+            assert.equal(page.reason, 'source_changed');
+            reloaded = page.current;
+            assert.notEqual(reloaded.id, details.id);
+            assert.equal(reloaded.search, details.search);
+            assert.match(steps[0].dom, /Updated/);
+            assert.match(steps[1].dom, /Keep/);
+            break;
+          case 11:
+            assert.equal(page.reason, 'viewport_changed');
+            resized = page.current;
+            assert.notEqual(resized.id, reloaded.id);
+            assert.equal(resized.search, details.search);
+            assert.deepEqual(result.viewport, commands[index - 1].checks.viewport);
+            assert.match(steps[0].dom, /Empty/);
+            break;
+          case 12:
+            assert.equal(page.reason, 'fresh_requested');
+            fresh = page.current;
+            assert.notEqual(fresh.id, resized.id);
+            assert.deepEqual(fresh.viewport, resized.viewport);
+            break;
+          case 13:
+            assert.equal(page.reason, 'page_changed');
+            assert.deepEqual(page.previous, fresh);
+            assert.equal(page.current.page, 'index.html');
+            assert.notEqual(page.current.id, fresh.id);
+            await workspace.writeFiles(files);
+            break;
+        }
+      }
+      return index < commands.length ? call('run_command', commands[index]) : answer('逐步调试完成。');
+    }
+  });
+  assert.equal(result.summary, '逐步调试完成。');
+  assert.equal(verified, 1);
 });
 
 test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
@@ -895,6 +1039,13 @@ test('production launcher preserves the task volume when recreating an offline c
   session = open();
   const ready = await session.ready();
   assert.equal(ready.status, 'passed', JSON.stringify(ready));
+  const actions = [{ action: 'inspect', selector: 'h1' }];
+  const opened = await session.browse({ actions });
+  assert.equal(opened.status, 'passed', JSON.stringify(opened));
+  const reusePageId = opened.browserPage.current.id;
+  const reused = await session.browse({ actions, reusePageId });
+  assert.equal(reused.status, 'passed', JSON.stringify(reused));
+  assert.equal(reused.browserPage.current.id, reusePageId);
   const updatedPage = '<h1>After restart</h1><!--' + '备'.repeat(10000) + '-->\n';
   const scriptPrefix = ('# ' + 'x'.repeat(160) + '\n').repeat(700);
   const written = await session.runCommand(scriptPrefix + "cat > index.html <<'HTML'\n" + updatedPage + 'HTML\ngit status --short');
@@ -904,6 +1055,12 @@ test('production launcher preserves the task volume when recreating an offline c
   await control('stop');
   session = open(true);
   assert.equal((await session.ready()).status, 'passed');
+  const stale = await session.browse({ actions, reusePageId });
+  assert.equal(stale.errorCode, 'BROWSER_PAGE_MISMATCH', JSON.stringify(stale));
+  const reopened = await session.browse({ actions });
+  assert.equal(reopened.status, 'passed', JSON.stringify(reopened));
+  assert.notEqual(reopened.browserPage.current.id, reusePageId);
+  assert.match(reopened.steps[0].dom, /After restart/);
   assert.deepEqual((await session.snapshot()).files, { ...files, 'index.html': updatedPage });
   const source = await session.inspectSource({ search: { terms: ['After restart'] }, reads: [{ path: 'index.html', endLine: 1 }] });
   assert.equal(source.status, 'passed', JSON.stringify(source));

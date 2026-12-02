@@ -78,7 +78,7 @@ flowchart TD
 
 | 类型 | 工具与输入 | 行为与输出 |
 | --- | --- | --- |
-| 命令执行 | `run_command({ command?, timeoutMs?, verification?, checks? })` | 在容器项目目录执行 shell，返回调用 ID、退出码、限量输出和超时状态。用于读写源码、运行测试、查看 SQLite、管理 Chromium 和运行 CDP 脚本。`verification` 可标记为 `browser` 或 `backend`。正式浏览器验收通过 `checks` 指定页面和动作。 |
+| 命令执行 | `run_command({ command?, timeoutMs?, verification?, checks? })` | 在容器项目目录执行 shell、运行后端测试、操作诊断页面或执行正式浏览器验收。源码用 `inspect_source` 和 `edit_source`。浏览器步骤写在 `checks`。 |
 | 容器文件取回 | `get_workspace_artifacts({ paths?, artifactIds? })` | 按 `shots/` 下的相对路径提取文件，或按已保存的产物 ID 重新读取。返回产物 ID、路径、类型和大小。图片随工具结果作为视觉输入传给支持图片的模型，其他文件提供受权限控制的查看或下载引用。 |
 | 正式交付 | `deliver_changes({ summary, evidenceCallIds })` | 引用本任务的验证调用，请求交付当前工作区的净改动。服务端核对证据、冻结写入并应用增删改，返回新项目版本、变更路径或冲突原因。 |
 | 联网搜索 | `search_web({ query })` | 通过工作台的搜索服务查询公开网页，返回标题、链接和摘要。用于查找官方文档、技术资料和公开数据。 |
@@ -88,7 +88,13 @@ flowchart TD
 
 普通命令只需 `command`。后端检查使用 `verification: "backend"` 和执行断言的 `command`。正式浏览器验收通常只传 `verification: "browser"` 和 `checks`。`checks.page` 填项目内的 HTML 文件名，默认 `index.html`。步骤用 `action`，文本断言用 `value`。工具自动打开目标页面，点击和文字断言会等待目标状态。Shell 每次从项目根目录启动，`timeoutMs` 以毫秒计，默认 20000，只限制 shell。
 
-服务端为每次工具调用分配 `callId` 并保存执行状态。正式页面验证通过 `run_command` 提交 `verification: "browser"` 和 `checks: { page?, viewport?, actions }`。工作台把当前源码快照和测试 SQLite 的一致性副本交给独立的 Playwright 验收容器。验收容器运行交互步骤和页面断言，返回结构化结果。工作区内的 Chromium 标签页用于日常迭代，Agent 的 shell 环境与正式验收进程隔离。单独的用途标记、标准输出或退出码不足以作为正式浏览器验证证据。
+每个建站任务有一个活动诊断标签页。无断言的 `checks` 支持 `click`、`fill`、`select`、`press`、`scroll`、`scroll_until`、`inspect` 和 `screenshot`，可以先操作和观察，再按结果调用下一步。省略 `page` 和 `viewport` 时沿用当前地址（包括链接跳转后的查询参数）及视口。首次打开默认使用 `index.html` 和 1050 × 730。
+
+返回的 `browserPage` 包含 `state` 和 `reason`，以及有值时的 `previous`、`start`、`current`。这三个字段分别指上次返回的文档、本次执行前的文档、操作结束时的文档，均提供 `id`、`page`、`search` 和 `viewport`。同一文档复用时 ID 不变，导航或重新加载会换 ID。传 `checks.reusePageId` 可以锁定上次的 `current.id`。页面变了或必须加载时直接报错，动作不会执行。动作失败时，通过返回的当前文档继续检查。
+
+显式切换 HTML 或源码变更会在原标签页加载文档，保留浏览器存储。更换视口或传 `checks.freshPage: true` 会新开标签页，清空浏览器存储。诊断使用工作区测试数据库，任务结束或工作区重启后需要重新打开页面。
+
+正式验收包含至少一项页面断言。工作台把当前源码和工作区测试 SQLite 的一致性副本交给独立的 Playwright 验收容器，浏览器从新页面和空的浏览器存储开始。需要特定页面状态时，在验收步骤里重做准备操作。每次调用都有 `callId`，验收通过后才会登记可交付的浏览器证据。
 
 服务端记录验证开始和结束时的源码指纹。正式证据要求执行器成功完成至少一条页面断言，且验证前后指纹一致。交付时核对证据属于当前任务，且对应即将同步的源码。后端测试可标记为 `backend`，作为补充证据。交付时引用成功验收结果顶层的 `callId`。普通读写命令的 ID 无法作为交付证据。如果误带此类 ID，且当前源码已有匹配的浏览器验收，错误结果会列出可重试交付的证据 ID。重复提交同一任务时返回已有交付结果。
 

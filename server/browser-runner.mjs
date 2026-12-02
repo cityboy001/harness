@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
 import { createCandidateWorkspace } from './candidate-workspace.mjs';
 import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
+import { workspaceSourceDigest } from './workspace-source.mjs';
 
 const actionTimeout = 2200;
 const maxInspectSamples = 4;
@@ -14,15 +15,18 @@ async function snapshot(target) {
 }
 
 async function visibleControls(scope, selector = 'button, input, select, textarea, a, [role="button"]') {
-  return scope.locator(selector).evaluateAll((nodes) =>
-    nodes.filter((node) => node.getClientRects().length).slice(0, 20).map((node) => ({
+  return scope.evaluateAll((roots, selector) => [...new Set(roots.flatMap(root =>
+    [...(root.matches(selector) ? [root] : []), ...root.querySelectorAll(selector)]
+  ))].filter(node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible')
+    .slice(0, 20).map(node => ({
       tag: node.tagName.toLowerCase(),
       id: node.id.slice(0, 100),
       class: node.getAttribute('class')?.slice(0, 100),
       name: node.getAttribute('name')?.slice(0, 100),
       href: (node.getAttribute('data-preview-href') || node.getAttribute('href'))?.slice(0, 140),
-      label: (node.getAttribute('aria-label') || node.textContent || '').trim().slice(0, 100)
-    })));
+      label: (node.getAttribute('aria-label') || node.textContent || '').trim().slice(0, 100),
+      ...(node.matches('input:not([type="password"]), textarea, select') && { value: node.value.slice(0, 300) })
+    })), selector);
 }
 
 async function measureLayout(frame, step) {
@@ -100,7 +104,9 @@ async function performAction(page, frame, step) {
   const options = { timeout: actionTimeout };
   switch (step.action) {
     case 'inspect': {
-      await target.first().waitFor({ ...options, state: 'attached' });
+      await target.first().waitFor({ ...options, state: 'attached' }).catch(error => {
+        if (error.name !== 'TimeoutError') throw error;
+      });
       const matchCount = await target.count();
       const sampleCount = Math.min(matchCount, maxInspectSamples);
       const samples = await Promise.all(Array.from({ length: sampleCount }, async (_, index) =>
@@ -138,6 +144,8 @@ async function performAction(page, frame, step) {
       let temporaryTabIndex = false;
       try {
         temporaryTabIndex = await body.evaluate((element) => {
+          const doc = element.ownerDocument;
+          if (doc.hasFocus() && doc.activeElement && doc.activeElement !== element) return false;
           const needsTabIndex = !element.hasAttribute('tabindex');
           if (needsTabIndex) element.setAttribute('tabindex', '-1');
           element.focus({ preventScroll: true });
@@ -320,10 +328,11 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
   }
 }
 
-async function runBrowserActions(page, frame, actions, errors) {
+async function runBrowserActions(page, frame, actions, errors, settleDiagnostic) {
   const steps = [];
   const screenshots = [];
   for (const step of actions) {
+    let actionApplied = false;
     try {
       if (step.action === 'assert_layout') {
         const frameElement = page.locator('#preview');
@@ -344,11 +353,16 @@ async function runBrowserActions(page, frame, actions, errors) {
         screenshots.push({ step: steps.length + 1, ...outcome.screenshot });
         delete outcome.screenshot;
       }
+      if (settleDiagnostic && ['click', 'fill', 'select', 'press', 'scroll', 'scroll_until'].includes(step.action)) {
+        actionApplied = true;
+        await settleDiagnostic();
+      }
       steps.push({ action: step.action, ok: true, ...outcome });
     } catch (error) {
       const ambiguous = String(error.message).includes('strict mode violation');
-      const matches = ambiguous && step.selector ? await visibleControls(frame, step.selector).catch(() => []) : [];
-      const controls = matches.length ? matches : await visibleControls(frame).catch(() => []);
+      const matches = ambiguous && step.selector
+        ? await visibleControls(frame.locator('body'), step.selector).catch(() => []) : [];
+      const controls = matches.length ? matches : await visibleControls(frame.locator('body')).catch(() => []);
       const errorText = await actionError(frame, step, error);
       const classToken = step.action === 'assert_text' && /^[A-Za-z_][\w-]{0,39}$/.test(step.value) ? step.value : null;
       const classMatches = classToken && await frame.locator(step.selector || 'body').evaluateAll(
@@ -356,13 +370,15 @@ async function runBrowserActions(page, frame, actions, errors) {
           (match) => match.getClientRects().length && getComputedStyle(match).visibility === 'visible'
         )), classToken
       ).catch(() => false);
-      steps.push({ action: step.action, ok: false, error: errorText, controls, classToken: classMatches ? classToken : undefined });
+      steps.push({ action: step.action, ok: false, error: errorText, controls,
+        ...(actionApplied && { actionApplied }), classToken: classMatches ? classToken : undefined });
       break;
     }
   }
   await page.waitForFunction(() => window.builderPending === 0, undefined, { timeout: 2300 }).catch(() => {
     errors.push('A preview API request did not complete.');
   });
+  await settleDiagnostic?.().catch(error => errors.push(String(error.message).split('\n')[0].slice(0, 300)));
   const dom = await snapshot(frame.locator('body')).catch(() => '');
   return { status: steps.every((step) => step.ok) && errors.length === 0 ? 'passed' : 'failed', steps, dom, errors,
     ...(screenshots.length ? { screenshots } : {}) };
@@ -377,9 +393,109 @@ export async function browserTest(input, options = {}) {
   return { steps: [], ...result };
 }
 
-function sourceDigest(files) {
-  const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+export function createBrowserDiagnostics(workspace, { executablePath } = {}) {
+  let browser, context, tab, lastPage, loadedDigest;
+
+  function currentPage() {
+    return browser?.isConnected() && tab && !tab.page.isClosed() ? tab.document : undefined;
+  }
+
+  async function close() {
+    await browser?.close().catch(() => {});
+    browser = context = tab = undefined;
+  }
+
+  async function newTab(viewport) {
+    if (!browser?.isConnected()) {
+      browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
+    }
+    await context?.close().catch(() => {});
+    context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    const next = { page, frame: page.frameLocator('#preview'), errors: [] };
+    page.on('pageerror', error => {
+      if (next.errors.length < 5) next.errors.push(error.message.slice(0, 300));
+    });
+    page.on('framenavigated', frame => {
+      if (frame !== page.mainFrame()) return;
+      const url = new URL(frame.url());
+      next.document = url.origin === workspace.url ? {
+        id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search, viewport
+      } : undefined;
+    });
+    tab = next;
+  }
+
+  async function waitForDocument() {
+    // Preview links cross a MessagePort before the parent starts navigating.
+    // Let that message arrive and wait for the destination frame to mount.
+    await tab.page.waitForFunction(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return window.builderNavigating === false;
+    }, undefined, { timeout: 5000 });
+    await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
+  }
+
+  async function browse({ actions, page, viewport, freshPage, reusePageId }) {
+    const validated = previewActions(actions, maxAcceptanceActions);
+    if (!validated || validated.some(step => step.action.startsWith('assert_'))) {
+      return { status: 'failed', error: '诊断步骤只接受页面操作和观察。', steps: [] };
+    }
+    const snap = await workspace.snapshot();
+    if (snap.status !== 'passed') return snap;
+    const digest = workspaceSourceDigest(snap.files);
+    const previous = lastPage;
+    let state, reason, start;
+    try {
+      if (!freshPage && currentPage()) await waitForDocument();
+      const active = currentPage();
+      const targetPage = page ?? (active && Object.hasOwn(snap.files, active.page) ? active.page : 'index.html');
+      const launch = normalizeBrowserContext({ page: targetPage, viewport: viewport ?? active?.viewport }, snap.files);
+      const viewportChanged = active && viewport &&
+        (viewport.width !== active.viewport.width || viewport.height !== active.viewport.height);
+      const sourceChanged = active && loadedDigest !== digest;
+      const pageChanged = active && targetPage !== active.page;
+      if (reusePageId !== undefined && (reusePageId !== active?.id || sourceChanged || viewportChanged || pageChanged)) {
+        lastPage = active ?? lastPage;
+        const change = sourceChanged ? '源码已变化，需要重新加载。'
+          : viewportChanged || pageChanged ? '请求的页面或视口需要重新加载。' : '当前文档 ID 与请求复用的 ID 不一致。';
+        return { status: 'failed', errorCode: 'BROWSER_PAGE_MISMATCH',
+          error: change + '本次未执行步骤。',
+          browserPage: { state: 'unchanged', reason: 'reuse_mismatch', previous, current: active } };
+      }
+      if (launch.error) return { status: 'failed', error: '当前源码中找不到 ' + targetPage + '。可用页面：' +
+        Object.keys(snap.files).filter(name => name.endsWith('.html')).join('、').slice(0, 650) + '。',
+        browserPage: { state: 'unchanged', reason: 'page_missing', previous, current: active } };
+      if (!active || freshPage || viewportChanged) {
+        state = 'opened';
+        reason = freshPage ? 'fresh_requested' : viewportChanged ? 'viewport_changed' : previous ? 'page_closed' : 'first_open';
+        await newTab(launch.viewport);
+      } else if (sourceChanged || pageChanged) {
+        state = 'reloaded';
+        reason = pageChanged ? 'page_changed' : 'source_changed';
+      } else {
+        state = 'reused';
+        reason = previous?.id === active.id ? 'same_document' : 'navigation_between_calls';
+      }
+      if (state !== 'reused') {
+        const search = targetPage === active?.page ? active.search : '';
+        await tab.page.goto(workspace.url + '/' + targetPage + search, { timeout: 5000 });
+        await waitForDocument();
+        loadedDigest = digest;
+      }
+      start = currentPage();
+      const errors = [];
+      const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), errors, waitForDocument);
+      if (tab.errors.length) result.errors.push(...tab.errors.splice(0));
+      lastPage = currentPage() ?? start ?? lastPage;
+      return { ...result, browserPage: { state, reason, previous, start, current: currentPage() } };
+    } catch (error) {
+      await close();
+      return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
+        browserPage: { state: 'closed', reason: 'browser_error', previous, start } };
+    }
+  }
+  return { browse, close };
 }
 
 if (import.meta.main) {
@@ -392,75 +508,7 @@ if (import.meta.main) {
     const input = JSON.parse(first.value);
     const options = { executablePath: process.env.BUILDER_TEST_CHROMIUM };
     if (input.mode === 'session' || input.mode === 'web-agent') {
-      let workspace, setupError, diagnostic;
-      async function closeDiagnostic() {
-        await diagnostic?.browser.close().catch(() => {});
-        diagnostic = undefined;
-      }
-      async function openDiagnostic(pageName, viewport) {
-        await closeDiagnostic();
-        const browser = await chromium.launch({ executablePath: options.executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
-        try {
-          const context = await browser.newContext({ viewport });
-          const page = await context.newPage();
-          const errors = [];
-          page.on('pageerror', error => { if (errors.length < 5) errors.push(error.message.slice(0, 300)); });
-          await page.goto(workspace.url + '/' + pageName, { timeout: 5000 });
-          const frame = page.frameLocator('#preview');
-          await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
-          diagnostic = { browser, page, frame, errors, pageName, viewport };
-        } catch (error) {
-          await browser.close().catch(() => {});
-          throw error;
-        }
-      }
-      function livePage() {
-        try {
-          const name = decodeURIComponent(new URL(diagnostic.page.url()).pathname.slice(1));
-          return name || 'index.html';
-        } catch { return diagnostic.pageName; }
-      }
-      async function loadDiagnostic(pageName) {
-        await diagnostic.page.goto(workspace.url + '/' + pageName, { timeout: 5000 });
-        await diagnostic.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
-        diagnostic.pageName = pageName;
-      }
-      async function browse(message) {
-        const snap = await workspace.snapshot();
-        if (snap.status !== 'passed') return snap;
-        const digest = sourceDigest(snap.files);
-        const pageName = message.page || 'index.html';
-        const viewport = message.viewport || { width: 1050, height: 730 };
-        const validated = previewActions(message.actions, maxAcceptanceActions);
-        if (!validated) return { status: 'failed', error: '浏览器步骤不符合协议。', steps: [] };
-        let reason;
-        try {
-          const connected = Boolean(diagnostic?.browser.isConnected());
-          if (!connected) {
-            await openDiagnostic(pageName, viewport);
-            reason = 'opened';
-          } else if (message.viewportSpecified && (viewport.width !== diagnostic.viewport.width || viewport.height !== diagnostic.viewport.height)) {
-            await openDiagnostic(message.pageSpecified ? pageName : livePage(), viewport);
-            reason = 'viewport';
-          } else if (diagnostic.digest !== digest) {
-            await loadDiagnostic(message.pageSpecified ? pageName : livePage());
-            reason = 'source';
-          } else if (message.pageSpecified && pageName !== livePage()) {
-            await loadDiagnostic(pageName);
-            reason = 'page';
-          } else reason = 'reused';
-          diagnostic.digest = digest;
-          if (message.viewportSpecified) diagnostic.viewport = { width: viewport.width, height: viewport.height };
-          const errors = [];
-          const result = await runBrowserActions(diagnostic.page, diagnostic.frame, previewTestActions(validated), errors);
-          if (diagnostic.errors.length) result.errors = [...(result.errors ?? []), ...diagnostic.errors];
-          diagnostic.errors.length = 0;
-          return { ...result, reason, location: livePage() };
-        } catch (error) {
-          await closeDiagnostic();
-          return { status: 'failed', reason: 'closed', error: String(error.message).split('\n')[0].slice(0, 420) };
-        }
-      }
+      let workspace, setupError, diagnostics;
       try {
         // Deployment runs exactly once. Even a failed setup answers the caller's ready request.
         const persistent = input.mode === 'web-agent';
@@ -468,6 +516,7 @@ if (import.meta.main) {
           workspace = await createCandidateWorkspace(input, {
             ...options, ...(persistent && { persistentDirectory: '/task' })
           });
+          if (persistent) diagnostics = createBrowserDiagnostics(workspace, options);
         }
         catch (error) { setupError = error.message; }
         for await (const line of reader) {
@@ -484,13 +533,13 @@ if (import.meta.main) {
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
             else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
-            else if (persistent && message.op === 'browse') await respond(await browse(message));
+            else if (persistent && message.op === 'browse') await respond(await diagnostics.browse(message));
             else if (message.op === undefined && typeof message.command === 'string') await respond(await workspace.runCommand(message.command, message.timeoutMs));
             else throw new Error('未知的候选容器操作。');
           } catch (error) { await respond({ status: 'failed', error: String(error.message).slice(0, 500) }); }
         }
       } finally {
-        await closeDiagnostic();
+        await diagnostics?.close();
         await workspace?.close();
       }
     } else {

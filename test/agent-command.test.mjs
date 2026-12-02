@@ -32,3 +32,11 @@ test('shell scripts and browser acceptance parameters are shown separately', () 
   assert.equal(mixed.command, command);
   assert.deepEqual(JSON.parse(mixed.parameters), { verification: 'browser', checks });
 });
+
+test('browser diagnostics show the actual destination and viewport after reusing a page', () => {
+  const call = tool({ checks: { actions: [{ action: 'click', selector: 'a' }] } }, {
+    status: 'passed', page: 'details.html', viewport,
+    browserPage: { state: 'reused', start: { id: 'before' }, current: { id: 'after', search: '?tab=notes' } }
+  });
+  assert.equal(toolCommand(call).title, '浏览器诊断 · details.html?tab=notes · 390 × 844 · 已复用 · 已跳转');
+});

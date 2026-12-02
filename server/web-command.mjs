@@ -11,11 +11,8 @@ const browserExample = {
     { action: 'assert_text', selector: '#status', value: '已保存', exact: true }
   ] }
 };
-const diagnosticExample = {
-  checks: { page: 'index.html', viewport: { width: 390, height: 844 }, actions: [
-    { action: 'inspect', selector: '#editor' }
-  ] }
-};
+const browserDiagnosticInstructions =
+  '浏览器诊断用 run_command 的 checks，只写操作和观察步骤。先调用 {"checks":{"page":"index.html","viewport":{"width":390,"height":844},"actions":[{"action":"click","selector":"#new-item"},{"action":"inspect","selector":"#editor"}]}}，再根据 DOM 和控件决定下一步。后续省略 page 和 viewport 就沿用当前地址和实际视口，包括点击链接后的页面。返回的 browserPage.state 和 reason 说明本次如何开始，previous、start、current 分别是上次页面、本次起始页面和操作结束时的页面，含 id、page、search、viewport。每次加载文档都会分配新 id。要确保仍在同一文档上操作，把 current.id 原样传给 checks.reusePageId；页面已变或需要重新加载时，该调用不会执行动作。需要从新标签页的初始状态开始时传 checks.freshPage:true，可同时指定 page 和 viewport。首次调用、浏览器会话已结束、源码变化、换 HTML 或换视口都可能产生新 id。点击、填写或检查失败后，仍可使用返回的 current.id 继续检查。诊断支持 inspect、screenshot、click、fill、select、press、scroll、scroll_until。正式验收添加断言，使用独立页面和测试数据库副本，只有通过的正式验收能提供交付证据。';
 const hiddenFormExample = {
   checks: { page: 'index.html', viewport: { width: 390, height: 844 }, actions: [
     { action: 'click', selector: '#new-item' },
@@ -32,12 +29,12 @@ const layoutExample = {
 
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
-  'run_command 有三种用法：普通 shell 只传 command，用来运行测试、查询数据和临时脚本，不写项目源码。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。页面正式验收传 verification:"browser" 和 checks，通常省略 command。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
+  'run_command 支持 shell、后端检查、浏览器诊断和正式浏览器验收。普通 shell 只传 command，用来运行测试、查询数据和临时脚本。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。浏览器调用通常只传 checks。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
   '离线 Linux 容器使用 /bin/sh，每次从项目根目录开始。可用 Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，关键词用 search.terms。不要用 cat、sed、grep、head、tail，也不要用 node 的 readFileSync 或正则扫描 HTML、CSS、JS、JSON。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
-  '没有 assert_text、assert_value、assert_count、assert_layout 的 checks 用于逐步查看和操作，可以包含 inspect、screenshot、click、fill、select、press、scroll。同一次 checks 内的步骤按顺序发生在同一页。跨调用时：复用已打开的页面，不刷新；新开页面的情况只有第一次打开、上次浏览器已关闭、这次给出了不同的 viewport、源码发生变化、或 checks.page 明确指定了与当前地址不同的 HTML。省略 page 或 viewport 不会因此新开。页面里点击链接跳走后，下一步不写 page 就留在跳转后的地址。源码变化或更换 checks.page、viewport 会重新加载，之前的点击和输入清空。示例：' + JSON.stringify(diagnosticExample) + '。带上述断言的调用是正式验收，每次使用另一个干净页面和测试数据，不复用逐步操作的页面，也不能用逐步操作的 callId 交付。仅当这些动作无法完成自定义诊断时才用 CDP，通过 page.frameLocator("#preview") 定位项目内容并在 finally 断开连接。',
+  browserDiagnosticInstructions,
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
   '正式浏览器验收由服务端打开 checks.page 指定的 HTML 文件，例如 index.html。视口设在 checks.viewport。checks 只有 page、viewport、actions。deliverSummary 与 checks 并列，写在 run_command 顶层，不能放进 checks。只有 checks 时可省略 verification。页面已经由 checks.page 打开，actions 里不要写 open、goto、navigate 或 wait_for。click 会等待控件可操作，assert_text 会等待文本。元素是否可见用 assert_count，minCount 至少为 1，不要使用 assert_visible。action 只能是 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。先断言初始状态，再执行交互，再断言结果。最小完整示例：' + JSON.stringify(browserExample),
   'click、fill、select 只能作用在当前视口里已经可见的控件上。编辑器、抽屉或对话框默认隐藏时，先 click 打开它的按钮，再 fill 里面的输入框。不要对 display:none 容器里的 input 直接填写，否则会在 2200 毫秒后超时。隐藏表单示例：' + JSON.stringify(hiddenFormExample),
@@ -61,7 +58,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '运行 shell、后端测试或浏览器验收。读取源码用 inspect_source，修改 HTML、CSS、JS、JSON 和图片用 edit_source，不要在这里读写源码。后端测试用 verification:"backend"。浏览器验收用 verification:"browser" 和 checks。',
+    description: '运行 shell、后端测试或浏览器步骤。读取源码用 inspect_source，修改源码用 edit_source。后端测试用 verification:"backend"。浏览器只传 checks 即可。无断言时可跨调用操作页面，有断言时执行正式验收。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -70,14 +67,17 @@ export const runCommandTool = {
         verification: { type: 'string', enum: ['browser', 'backend'] },
         regression: { type: 'object', additionalProperties: false, description: '仅用于后端检查。首次传 script，保存并运行；修改后传 {}，复用同一脚本。此时省略 command。',
           properties: { script: { type: 'string', description: '完整的 Node.js CommonJS 断言脚本。从 process.env.PROJECT_URL 请求隔离项目 API。断言失败需非零退出。' } } },
-        page: { ...page, description: '仅浏览器验收使用。建议放在 checks.page，顶层也兼容。' },
-        viewport: { ...viewport, description: '仅浏览器验收使用。建议放在 checks.viewport，顶层也兼容。' },
+        page: { ...page, description: '浏览器调用使用，推荐写在 checks.page。' },
+        viewport: { ...viewport, description: '浏览器调用使用，推荐写在 checks.viewport。' },
         deliverSummary: { type: 'string', description: '当前修改已完成时可与正式浏览器断言一起提交。断言通过后用这段摘要交付，失败时保留草稿。' },
         checks: {
           type: 'object', additionalProperties: false, required: ['actions'],
-          description: '浏览器步骤，只能含 page、viewport、actions。没有 assert_* 时逐步操作并复用页面；省略 page、viewport 不会新开。源码变化、更换 viewport，或 checks.page 指向另一 HTML 时才重新加载。有 assert_* 时是正式验收，使用干净页面，不复用逐步操作。deliverSummary 写在 run_command 顶层。元素是否可见用 assert_count。',
+          description: '浏览器步骤。无断言时逐步操作，默认沿用当前页面和视口，返回 browserPage。提交 assert_text、assert_value、assert_count 或 assert_layout 时使用独立页面验收。deliverSummary 写在 run_command 顶层。',
           properties: {
-            page, viewport,
+            page: { ...page, description: '项目内的 HTML 文件。诊断时省略则沿用当前地址，首次打开和正式验收默认 index.html。' },
+            viewport: { ...viewport, description: '诊断时省略则沿用当前视口，首次打开和正式验收默认 1050 × 730。' },
+            reusePageId: { type: 'string', description: '仅用于诊断。复制 browserPage.current.id，要求在这份文档上继续，否则不执行步骤。' },
+            freshPage: { type: 'boolean', description: '仅用于诊断。true 时新开标签页，使用空的浏览器存储。不能与 reusePageId 同传。' },
             actions: { ...actions, maxItems: maxAcceptanceActions, items: { ...actions.items, properties: actionProperties, additionalProperties: false } }
           }
         }
@@ -210,10 +210,20 @@ export function validateCommand(args) {
   if (problem) throw new CommandArgumentError('浏览器断言参数无效。' + problem);
   const steps = previewActions(checks.actions, maxAcceptanceActions);
   if (steps.some(relativeLayout)) throw new CommandArgumentError('assert_layout 请使用 min、max 或 equals 与明确阈值比较。');
-  if (deliverSummary !== undefined && !steps.some(isBrowserAssertion)) {
-    throw new CommandArgumentError('交付需要通过至少一项正式断言。截图和 inspect 可以作为诊断。');
+  const { freshPage, reusePageId } = checks;
+  if (freshPage !== undefined && typeof freshPage !== 'boolean') throw new CommandArgumentError('checks.freshPage 须为布尔值。');
+  if (reusePageId !== undefined && (typeof reusePageId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(reusePageId))) {
+    throw new CommandArgumentError('checks.reusePageId 请原样复制 browserPage.current.id。');
   }
-  return { command, timeoutMs, verification, launch, steps, deliverSummary,
+  if (freshPage === true && reusePageId !== undefined) throw new CommandArgumentError('checks.freshPage 和 checks.reusePageId 请选择一种。');
+  const diagnostic = !steps.some(isBrowserAssertion);
+  if (!diagnostic && (freshPage !== undefined || reusePageId !== undefined)) {
+    throw new CommandArgumentError('checks.freshPage 和 checks.reusePageId 仅用于诊断。正式验收会单独打开页面。');
+  }
+  if (diagnostic && deliverSummary !== undefined) {
+    throw new CommandArgumentError('交付需要通过至少一项正式断言。诊断可直接操作页面，请省略 deliverSummary。');
+  }
+  return { command, timeoutMs, verification, launch, steps, deliverSummary, diagnostic, freshPage, reusePageId,
     pageSpecified: checks.page !== undefined, viewportSpecified: checks.viewport !== undefined };
 }
 

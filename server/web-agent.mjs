@@ -5,7 +5,7 @@ import { commandInstructions, CommandArgumentError, isBrowserAssertion, runComma
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
-import { inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceInspection, webSourcePath } from './workspace-source.mjs';
+import { inspectWorkspaceSource, mergeLineRanges, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
 import { cachedShellSourcePaths, shellReadsProjectSource } from './source-read-command.mjs';
 
 const version = 1;
@@ -53,10 +53,6 @@ const previewTools = ['open_preview', 'close_preview'].map(name => tool(name, na
 function invalid(message) { return new PublicError(422, message); }
 function clean(value, max) { return typeof value === 'string' ? value.trim().slice(0, max) : ''; }
 function encode(value) { return typeof value === 'string' ? value : JSON.stringify(value); }
-function fingerprint(files) {
-  const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
-}
 function changesFrom(base, files) {
   const changed = [];
   for (const path of new Set([...Object.keys(base), ...Object.keys(files)])) {
@@ -177,7 +173,7 @@ export async function runWebAgent({
   async function snapshot() {
     const result = await (await getWorkspace()).snapshot();
     if (result.status !== 'passed' || !result.files) throw invalid(result.error ?? '无法读取工作区快照。');
-    const digest = fingerprint(result.files);
+    const digest = workspaceSourceDigest(result.files);
     knownWorkspacePaths = Object.keys(result.files);
     workspaceDigest = digest;
     state.changed = changesFrom(files, result.files).map(change => change.path);
@@ -269,7 +265,7 @@ export async function runWebAgent({
   });
   handlers.set('run_command', async (args, callId) => {
     const { command: shell, timeoutMs, verification, launch, steps: actions, deliverSummary, regression,
-      pageSpecified, viewportSpecified } = validateCommand(args);
+      diagnostic, freshPage, reusePageId, pageSpecified, viewportSpecified } = validateCommand(args);
     if (shell && !verification && shellReadsProjectSource(shell)) {
       throw new CommandArgumentError('读取或搜索项目源码请用 inspect_source。全文用 paths，例如 {"paths":["app.css","app.js"]}。关键词用 search，例如 {"search":{"terms":["scrim"]}}。不要用 node 的 readFileSync 或正则扫描源码。');
     }
@@ -290,7 +286,7 @@ export async function runWebAgent({
       command = "node <<'" + delimiter + "'\n" + regressionScript + '\n' + delimiter;
       persist();
     }
-    if (verification === 'browser' && !verifyBrowser) throw new PublicError(503, '正式浏览器验收服务尚未配置。');
+    if (verification === 'browser' && !diagnostic && !verifyBrowser) throw new PublicError(503, '正式浏览器验收服务尚未配置。');
     const session = await getWorkspace();
     const before = verification === 'backend' ? await snapshot() : null;
     if (regressionScript && lastRegression?.fingerprint === before.digest && lastRegression.script === regressionScript) {
@@ -337,44 +333,44 @@ export async function runWebAgent({
     }
     validateFiles(verified.files);
     const { page, viewport } = launch;
-    if (!Object.hasOwn(verified.files, page)) {
+    if ((!diagnostic || typeof session.browse !== 'function') && !Object.hasOwn(verified.files, page)) {
       const available = Object.keys(verified.files).filter(path => path.endsWith('.html')).join('、').slice(0, 650);
-      throw new CommandArgumentError('当前源码中找不到 ' + page + '。可验收的页面：' + available + '。');
+      throw new CommandArgumentError('当前源码中找不到 ' + page + '。可用页面：' + available + '。');
     }
-    const assertions = actions.filter(isBrowserAssertion);
-    if (!assertions.length && typeof session.browse === 'function') {
-      const explored = await session.browse({ actions, page, viewport, pageSpecified, viewportSpecified });
+    if (diagnostic && typeof session.browse === 'function') {
+      const explored = await session.browse({
+        actions, page: pageSpecified ? page : undefined, viewport: viewportSpecified ? viewport : undefined, freshPage, reusePageId
+      });
       const steps = explored?.steps ?? [];
       const ok = explored?.status === 'passed' && steps.length === actions.length &&
         actions.every((action, index) => steps[index]?.ok && steps[index].action === action.action);
+      const browserPage = explored?.browserPage ?? { state: 'unavailable', reason: 'no_page_result' };
+      const current = browserPage.current;
       const artifacts = explored?.screenshots?.length && saveArtifacts
         ? await recordArtifacts(explored.screenshots.map(({ step, data }) => ({ path: 'shots/browser-' + callId + '-' + step + '.jpg', data })))
         : undefined;
-      const where = explored?.location ? '当前页面是 ' + explored.location + '。' : '';
-      const continued = {
-        reused: '复用了已打开的浏览器页面，没有刷新。',
-        opened: '新开了浏览器页面。',
-        viewport: '视口变了，已新开页面，之前的点击和输入已清空。',
-        source: '源码变了，已重新加载页面，之前的点击和输入已清空。',
-        page: 'checks.page 与当前地址不同，已打开指定页面。',
-        closed: '这次操作失败，浏览器页面已关闭。下次无断言操作会重新打开。'
-      }[explored?.reason] ?? '浏览器页面未能沿用。下次无断言操作会重新打开。';
-      const boundary = '省略 page 和 viewport 会复用。更换 viewport、源码变化，或 checks.page 指向另一个 HTML，才会重新加载。带断言的正式验收使用另一个干净页面，不复用这次页面。';
-      if (!ok) {
-        const failed = steps.findIndex(step => !step.ok);
-        const failure = steps[failed];
-        return { status: 'failed', errorCode: explored?.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
-          error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
-            : explored?.error ?? '浏览器没有完成这次操作。',
-          steps, errors: explored?.errors, dom: explored?.dom, artifacts, pageState: explored?.reason,
-          nextAction: continued + where + boundary };
-      }
-      return { status: 'passed', page: explored?.location ?? page, viewport, steps, dom: explored.dom, artifacts,
-        pageState: explored.reason, nextAction: continued + where + boundary };
+      const nextAction = browserPage.reason === 'reuse_mismatch'
+        ? '查看 browserPage.current。切换文档时先确认地址再使用新的 id。需要重新加载时，省略 reusePageId 后再次检查页面。'
+        : current ? '按步骤结果决定下一步。省略 page 和 viewport 会沿用当前地址和视口；指定 checks.reusePageId 可确保继续同一文档。'
+        : '当前没有可确认的活动页面。下次诊断请省略 reusePageId，或重新指定 page 和 viewport。';
+      const details = { browserPage, ...(current && { page: current.page, viewport: current.viewport }),
+        steps, dom: explored?.dom, errors: explored?.errors, artifacts, nextAction };
+      if (ok) return { status: 'passed', ...details };
+      const failed = steps.findIndex(step => !step.ok);
+      const failure = steps[failed];
+      return { status: 'failed', errorCode: explored?.errorCode ??
+        (explored?.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED'),
+        error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
+          : explored?.error ?? explored?.errors?.[0] ?? '浏览器没有完成这次操作。', ...details };
     }
+    if (diagnostic && (!verifyBrowser || freshPage || reusePageId !== undefined)) {
+      throw new PublicError(503, '当前工作区未配置可复用的浏览器诊断会话。');
+    }
+    const assertions = actions.filter(isBrowserAssertion);
+    const browserPage = { state: 'isolated', reason: diagnostic ? 'diagnostic_fallback' : 'acceptance' };
     const data = await session.databaseSnapshot?.();
     if (data && data.status !== 'passed') throw invalid(data.error ?? '无法复制工作区测试数据。');
-    if (assertions.length) {
+    if (!diagnostic) {
       attemptedBrowserDigest = verified.digest;
       onUsage?.({ browserChecks: 1, browserRetries: Number(Boolean(state.retryBrowserCheck)) });
       state.retryBrowserCheck = true;
@@ -391,7 +387,7 @@ export async function runWebAgent({
     if (browser.status !== 'passed' || steps.length !== actions.length || !matches || current.digest !== verified.digest) {
       const failed = steps.findIndex(step => !step.ok);
       if (current.digest !== verified.digest) return { status: 'failed', errorCode: 'SOURCE_CHANGED',
-        error: '浏览器验收期间源码发生变化。停止后台写入后再验收。', steps };
+        error: '浏览器检查期间源码发生变化。请在当前版本重新运行。', page, viewport, browserPage, steps };
       const failure = steps[failed];
       const retryHint = browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复 server.js，再运行验收。'
         : browser.status === 'unavailable' ? '浏览器验收服务未能完成本次检查，可在当前源码上重试。'
@@ -401,25 +397,26 @@ export async function runWebAgent({
         : browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
         retryHint,
         error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
-          : browser.error ?? browser.errors?.[0] ?? '浏览器没有返回全部通过的检查。', steps, errors: browser.errors, dom: browser.dom, artifacts };
+          : browser.error ?? browser.errors?.[0] ?? '浏览器没有返回全部通过的检查。', page, viewport, browserPage, steps, errors: browser.errors, dom: browser.dom, artifacts };
     }
-    if (!assertions.length) return { status: 'passed', page, viewport, steps, dom: browser.dom, artifacts };
+    if (diagnostic) return { status: 'passed', page, viewport, browserPage, steps, dom: browser.dom, artifacts,
+      nextAction: '当前工作区只支持单次诊断，每次都会打开独立页面。' };
     state.retryBrowserCheck = false;
     const evidence = { kind: 'browser', fingerprint: verified.digest, page, assertions: assertions.map(step => ({ ...step, passed: true })) };
     state.evidence[callId] = evidence;
     if (deliverSummary !== undefined) {
       try {
         const delivery = await handlers.get('deliver_changes')({ summary: deliverSummary, evidenceCallIds: [callId] });
-        return { page, steps, evidence, artifacts, ...delivery };
+        return { page, viewport, browserPage, steps, evidence, artifacts, ...delivery };
       } catch (error) {
         if (!(error instanceof PublicError)) throw error;
         // 验收已经通过。交付条件不足时保留证据，不要把交付错误当成浏览器检查失败。
-        return { status: 'passed', page, steps, evidence, artifacts,
+        return { status: 'passed', page, viewport, browserPage, steps, evidence, artifacts,
           nextAction: error.message + '本次浏览器验收已经通过，完成上述事项后用 evidenceCallIds 交付。',
           evidenceCallIds: [callId] };
       }
     }
-    return { status: 'passed', page, steps, evidence, artifacts,
+    return { status: 'passed', page, viewport, browserPage, steps, evidence, artifacts,
       ...(state.mode === 'direct' && current.changed && {
         nextAction: '当前源码已在干净页面上通过正式验收，没有复用逐步操作的页面。deliver_changes 的 evidenceCallIds 只填本结果的 evidenceCallIds，不要追加其他工具的 callId。',
         evidenceCallIds: [callId]
@@ -780,7 +777,7 @@ export async function runWebAgent({
         }
         if (state.recovery) throw invalid('中断操作尚未核对，可继续原任务。');
         if (state.plan.some(step => step.status !== 'completed')) throw invalid(answer + '\n当前计划仍有未完成的节点。');
-        if (workspace && (await snapshot()).digest !== fingerprint(files)) throw invalid(answer + '\n源码变更已保留，可继续原任务完成正式交付。');
+        if (workspace && (await snapshot()).digest !== workspaceSourceDigest(files)) throw invalid(answer + '\n源码变更已保留，可继续原任务完成正式交付。');
         finished = true;
         return { summary: answer };
       }

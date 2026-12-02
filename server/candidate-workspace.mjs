@@ -27,6 +27,7 @@ function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
   frame.dataset.search = location.search;
   frame.setAttribute('sandbox', sandbox);
   window.builderPending = 0;
+  window.builderNavigating = false;
   frame.onload = () => {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = async ({ data }) => {
@@ -36,7 +37,10 @@ function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
         sessionStorage.setItem('preview', JSON.stringify(storage));
       } else if (data.type === 'navigate') {
         const next = validateRoute(data, files);
-        if (next && (next.page !== page || next.search !== location.search)) location.assign('/' + next.page + next.search);
+        if (next && (next.page !== page || next.search !== location.search)) {
+          window.builderNavigating = true;
+          location.assign('/' + next.page + next.search);
+        }
       } else if (data.type === 'request' && Number.isSafeInteger(data.id)) {
         if (window.builderPending >= 8) {
           port1.postMessage({ id: data.id, status: 429, body: { error: 'Too many preview calls' } });
@@ -374,8 +378,8 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
         async function prune(prefix, depth) {
           for (const entry of await readdir(join(root, prefix), { withFileTypes: true })) {
             const name = prefix + entry.name;
-            if (bounded && entry.isSymbolicLink() && projectPath.test(name)) throw new Error('源码路径不能是符号链接。');
-      if (entry.isDirectory() && depth < 3 && /^[a-z0-9_-]{1,32}$/i.test(entry.name)) await prune(name + '/', depth + 1);
+            if (entry.isSymbolicLink() && projectPath.test(name)) throw new Error('源码路径不能是符号链接。');
+            if (entry.isDirectory() && depth < 3 && /^[a-z0-9_-]{1,32}$/i.test(entry.name)) await prune(name + '/', depth + 1);
             else if (entry.isFile() && projectPath.test(name) && !keep.has(name)) await rm(join(root, name));
           }
         }
