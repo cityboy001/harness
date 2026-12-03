@@ -1,55 +1,53 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
+import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxTextFileBytes, maxWorkspaceFileBytes, maxWorkspaceFiles,
+  maxWorkspaceImagesPerCall, projectFileMime, projectFilePath, projectFileSize, sameProjectFile, textProjectFile, workspaceSnapshotFits } from './project-files.mjs';
 
-export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:html|css|js|json|svg|png|jpe?g|webp|gif)$/i;
-export const maxWorkspaceSourceFiles = 256;
+export const webSourcePath = projectFilePath;
+export const maxWorkspaceSourceFiles = maxWorkspaceFiles;
 // 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
-export const maxFullSourceBytes = 3 * 1024 * 1024;
-export const maxWorkspaceSourceBytes = maxFullSourceBytes * 4;
+export const maxFullSourceBytes = maxTextFileBytes;
+export const maxWorkspaceSourceBytes = maxWorkspaceFileBytes;
 export function workspaceSourceDigest(files) {
   const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+  return createHash('sha256').update(JSON.stringify(entries.map(([path, content]) => isBinaryFile(content)
+    ? [path, { bytes: createHash('sha256').update(content).digest('hex') }] : [path, content]))).digest('hex');
 }
 
 const maxMatchesPerTerm = 10;
-const path = { type: 'string', description: '项目内相对路径。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。例如 css/app.css 或 images/bg-art.svg。' };
+const path = { type: 'string', description: '项目根目录下的相对文件路径，例如 css/app.css、images/bg.jpg 或 docs/guide.pdf。' };
 const line = { type: 'integer', minimum: 1 };
 
 export const sourceSearchExample = JSON.stringify({ search: { terms: ['.grid{'], paths: ['app.css'], contextLines: 1 } });
 
-export const sourceTool = {
-  type: 'function',
-  function: {
-    name: 'inspect_source',
-    description: '读取当前工作区源码。把准备修改的文件和需要参考的文件放进同一个 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}，一次读取全文。只有不知道项目有哪些文件时传 {}。搜索用 search，文件范围和上下文行数写在 search 内，例如 ' + sourceSearchExample + '。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3 MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
-    parameters: {
-      type: 'object', additionalProperties: false,
-      properties: {
-        paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '一次读取所列文件的全文，例如 ["index.html","app.css"]。' },
-        search: {
-          type: 'object', additionalProperties: false, required: ['terms'],
-          description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
-          properties: {
-            terms: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 120 },
-              description: '区分大小写的字面字符串。返回每个关键词最多 10 个匹配位置。' },
-            paths: { type: 'array', minItems: 1, maxItems: 12, items: path, description: '省略时查整个项目。' },
-            contextLines: { type: 'integer', minimum: 0, maximum: 8, description: '命中行前后的行数，默认 2。设为 0 时只返回匹配位置。' }
-          }
-        },
-        refresh: { type: 'boolean', description: '源码未变但确实需要重新查看同一批片段时设为 true。' },
-        reads: {
-          type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
-          items: { type: 'object', additionalProperties: false, required: ['path'],
-            properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
-              endLine: { ...line, description: '含结束行。不超过 3MB 的文件会忽略行号并返回全文。' } } }
-        }
-      }
+const readProperties = {
+  paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '一次读取所列文件的全文，例如 ["index.html","app.css"]。' },
+  search: {
+    type: 'object', additionalProperties: false, required: ['terms'],
+    description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
+    properties: {
+      terms: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 120 },
+        description: '区分大小写的字面字符串。返回每个关键词最多 10 个匹配位置。' },
+      paths: { type: 'array', minItems: 1, maxItems: 12, items: path, description: '省略时查整个项目。' },
+      contextLines: { type: 'integer', minimum: 0, maximum: 8, description: '命中行前后的行数，默认 2。设为 0 时只返回匹配位置。' }
     }
+  },
+  refresh: { type: 'boolean', description: '源码未变但确实需要重新查看同一批片段时设为 true。' },
+  reads: {
+    type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
+    items: { type: 'object', additionalProperties: false, required: ['path'],
+      properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
+        endLine: { ...line, description: '含结束行。不超过 3MB 的文件会忽略行号并返回全文。' } } }
   }
 };
 
-const editPath = { ...path, description: path.description + ' PNG、JPG、WEBP、GIF 写入不含 data: 前缀的 base64。' };
-export const imageSourcePath = /\.(?:svg|png|jpe?g|webp|gif)$/i;
+const editPath = { ...path, description: path.description + ' 局部替换用于文本。' };
+export const imageSourcePath = /\.(?:svg|avif|bmp|ico|png|jpe?g|webp|gif)$/i;
+
+export function omitEncodedImages(text) {
+  return text.replace(/data:image\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=]+|(?:\/9j\/|iVBORw0KGgo|UklGR|R0lGOD)[A-Za-z0-9+/=]{100,}/g,
+    '[图片内容已省略]');
+}
 const replaceImageExample = '{"changes":{"images/new-bg.svg":`<svg xmlns="http://www.w3.org/2000/svg">\n<rect width="32" height="32"/>\n</svg>`},"edits":[{"path":"index.html","before":`src="images/old-bg.svg"`,"after":`src="images/new-bg.svg"`}]}';
 const quotedEditExample = JSON.stringify({ edits: [{
   path: 'index.html', before: '<button id="save">保存</button>', after: '<button id="save">保存备忘录</button>'
@@ -67,7 +65,7 @@ export const sourceEditExampleText = sourceEditRetryHint
   + '。正文含反引号时，两端使用比正文中任意连续反引号更长的反引号。空正文或以反引号开头、结尾的正文使用标准 JSON 字符串。路径和键用双引号。'
   + batchEditFormat
   + '写入素材并更新引用示例：' + replaceImageExample + '。'
-  + changesFormat + '位图写入不含 data: 前缀的 base64，在 HTML 或 CSS 中用相对路径引用。';
+  + changesFormat + '用 downloads 下载到项目路径，或用 Shell 直接生成文件。transfers 可原样复制或移动；HTML/CSS 中用相对路径引用。';
 
 export function parseSourceEditArguments(raw) {
   function parse(text) {
@@ -110,66 +108,73 @@ export function parseSourceEditArguments(raw) {
   return parse(parts.join(''));
 }
 
-export const sourceEditTool = {
-  type: 'function',
-  function: {
-    name: 'edit_source',
-    description: '修改项目源码。局部替换用 edits，重写整个文件或新建文件用 changes。' + sourceEditExampleText,
-    parameters: {
-      type: 'object', additionalProperties: false,
+const writeProperties = {
+  edits: {
+    type: 'array', minItems: 1,
+    description: batchEditFormat,
+    items: {
+      type: 'object', additionalProperties: false, required: ['path', 'before', 'after'],
       properties: {
-        edits: {
-          type: 'array', minItems: 1,
-          description: batchEditFormat,
-          items: {
-            type: 'object', additionalProperties: false, required: ['path', 'before', 'after'],
-            properties: {
-              path: editPath,
-              before: { type: 'string', minLength: 1, description: '从 path 对应的最新源码复制唯一原文。' + jsonSourceText },
-              after: { type: 'string', description: '替换后的正文。用空字符串删除这段原文。' + jsonSourceText }
-            }
-          }
-        },
-        changes: {
-          type: 'object', minProperties: 1,
-          additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-          description: changesFormat + '可以和 edits 一起提交，例如 ' + replaceImageExample,
-        }
+        path: editPath,
+        before: { type: 'string', minLength: 1, description: '从 path 对应的最新源码复制唯一原文。' + jsonSourceText },
+        after: { type: 'string', description: '替换后的正文。用空字符串删除这段原文。' + jsonSourceText }
       }
     }
+  },
+  changes: {
+    type: 'object', minProperties: 1,
+    additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    description: changesFormat + '可以和 edits 一起提交，例如 ' + replaceImageExample,
   }
 };
 
-const validPath = value => typeof value === 'string' && webSourcePath.test(value);
-const rasterExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
-function fileExtension(name) {
-  return name.slice(name.lastIndexOf('.') + 1).toLowerCase();
-}
-// 位图在项目里保存为 base64 文本，预览时再转成 data URL。
-export function validateProjectImage(name, value) {
-  if (typeof value === 'string') assertImageContent(name, value, message => { throw new PublicError(422, message); });
-}
-function assertImageContent(name, value, bad) {
-  const ext = fileExtension(name);
-  if (ext === 'svg') {
-    if (!/<svg[\s>]/i.test(value)) bad('文件 ' + name + ' 必须是包含 svg 标签的 SVG 文本。');
-    return;
+export const workspaceFilesTool = {
+  type: 'function',
+  function: {
+    name: 'workspace_files',
+    description: '操作项目工作区的文本和二进制文件。read 列出、读取或搜索，例如 ' + sourceSearchExample +
+      '。二进制返回路径、类型和字节数。write 新增、替换、复制、移动或删除；view 按项目路径看图片。用 downloads 把网址直接写到项目路径，二进制也可由 Shell 直接生成。复制移动用 transfers，删除用 changes 中的 null。',
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['operation'],
+      properties: {
+        operation: { type: 'string', enum: ['read', 'write', 'view'] },
+        ...readProperties,
+        ...writeProperties,
+        downloads: { type: 'array', minItems: 1, maxItems: 3,
+          description: '从任务容器下载文件并原样写到项目路径。可和 edits 一起更新引用，例如 [{"url":"https://example.com/background.jpg","path":"images/bg.jpg"}]。',
+          items: { type: 'object', additionalProperties: false, required: ['url', 'path'],
+            properties: { url: { type: 'string', description: '实际文件的 HTTP 或 HTTPS 地址。' }, path } } },
+        transfers: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
+          description: '复制或移动实际文件。例 [{"from":"images/candidate.jpg","to":"images/background.jpg","move":true}]。move 为 false 时保留原文件。',
+          items: { type: 'object', additionalProperties: false, required: ['from', 'to', 'move'],
+            properties: { from: path, to: path, move: { type: 'boolean' } } } },
+      },
+    },
+  },
+};
+
+export function workspaceFileRequest(input) {
+  const { operation, ...options } = input;
+  if (operation === 'read') validateSourceInspection(options);
+  else if (operation === 'write') validateSourceEditShape(options);
+  else if (operation !== 'view' || Object.keys(options).length !== 1 || !Array.isArray(options.paths) ||
+      !options.paths.length || options.paths.length > maxWorkspaceImagesPerCall || options.paths.some(name => !validPath(name))) {
+    throw new PublicError(422, 'workspace_files 使用 read、write 或 view；view 需要 1 至 3 个项目图片路径。');
   }
-  if (!rasterExtensions.has(ext)) return;
-  const body = value.trim().replace(/\s/g, '');
-  if (body.startsWith('data:')) bad('文件 ' + name + ' 写入不含 data: 前缀的 base64。');
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body) || body.length % 4 === 1) bad('文件 ' + name + ' 必须是不含 data: 前缀的 base64。');
+  return { operation, options };
 }
+
+const validPath = value => typeof value === 'string' && webSourcePath.test(value);
 const validLine = value => Number.isSafeInteger(value) && value >= 1;
 const hasOnly = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => keys.includes(key));
 
 export function validateSourceInspection(input) {
   const bad = message => { throw new PublicError(422, message); };
-  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('inspect_source 参数必须是对象。');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('文件读取参数必须是对象。');
   const { search, paths, reads, readings, refresh, contextLines: topLevelContextLines } = input;
   const unknown = Object.keys(input).find(key => !['search', 'paths', 'reads', 'readings', 'refresh', 'contextLines'].includes(key));
-  if (unknown) bad('inspect_source 不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。全文用 paths，区间用 reads，关键词用 search。');
+  if (unknown) bad('文件读取不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。全文用 paths，区间用 reads，关键词用 search。');
   if (topLevelContextLines !== undefined && search === undefined) {
     bad('contextLines 用于关键词搜索。请放进 search，并提供 search.terms，例如 ' + sourceSearchExample + '。');
   }
@@ -222,25 +227,59 @@ export function mergeLineRanges(ranges) {
 
 export function validateSourceEditShape(input) {
   const bad = message => { throw new PublicError(422, message); };
-  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('edit_source 参数必须是对象。');
-  const unknown = Object.keys(input).find(key => key !== 'edits' && key !== 'changes');
-  if (unknown) bad('edit_source 不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。局部替换用 edits，重写整个文件或新建用 changes。');
-  const { edits, changes: replacements } = input;
-  if (edits === undefined && replacements === undefined) bad('请提供 edits 或 changes。');
+  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('文件写入参数必须是对象。');
+  const unknown = Object.keys(input).find(key => !['edits', 'changes', 'transfers', 'downloads'].includes(key));
+  if (unknown) bad('文件写入不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。');
+  const { edits, changes: replacements, transfers, downloads } = input;
+  if (edits === undefined && replacements === undefined && transfers === undefined && downloads === undefined) bad('请提供 edits、changes、transfers 或 downloads。');
   if (replacements !== undefined && (replacements === null || typeof replacements !== 'object' || Array.isArray(replacements))) {
     bad(changesFormat + '写入并更新引用示例 ' + replaceImageExample + '。');
   }
   if (edits !== undefined && (!Array.isArray(edits) || !edits.length)) bad('edits 必须是包含至少一条局部替换的数组。');
+  if (transfers !== undefined && (!Array.isArray(transfers) || !transfers.length || transfers.length > maxWorkspaceSourceFiles ||
+      transfers.some(item => !hasOnly(item, ['from', 'to', 'move']) || !validPath(item.from) || !validPath(item.to) ||
+        item.from === item.to || typeof item.move !== 'boolean'))) bad('transfers 需要不同的项目相对路径 from、to 和布尔值 move。');
+  if (downloads !== undefined) {
+    if (!Array.isArray(downloads) || !downloads.length || downloads.length > 3 ||
+        downloads.some(item => !hasOnly(item, ['url', 'path']) || !validPath(item.path) || !downloadUrl(item.url))) {
+      bad('downloads 需要 1 至 3 个实际文件网址和对应的项目路径。');
+    }
+    if (new Set(downloads.map(item => item.path)).size !== downloads.length || downloads.some(item => Object.hasOwn(replacements ?? {}, item.path))) {
+      bad('downloads 的目标路径不可重复或与 changes 冲突。');
+    }
+  }
 }
 
-export function applySourceEdits(files, input) {
+function downloadUrl(value) {
+  if (typeof value !== 'string' || value.length > 4096) return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+  } catch { return false; }
+}
+
+export function applySourceEdits(files, input, downloaded = new Map()) {
   validateSourceEditShape(input);
   const bad = message => { throw new PublicError(422, message); };
-  const { edits, changes: replacements } = input;
+  const { edits, changes: replacements, transfers, downloads } = input;
   const changes = Object.assign(Object.create(null), replacements);
   for (const [name, value] of Object.entries(changes)) {
     if (!validPath(name)) bad('不支持的文件路径 ' + JSON.stringify(name.slice(0, 96)) + '。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。');
-    if (value !== null && typeof value !== 'string') bad('文件 ' + name + ' 的内容必须是字符串。删除已有文件时使用 null。');
+    if (value !== null && (typeof value !== 'string' || !textProjectFile.test(name))) {
+      bad('changes 只写入文本。二进制文件 ' + name + ' 可用 downloads、Shell 或 transfers 写入；删除使用 null。');
+    }
+  }
+  for (const { path } of downloads ?? []) {
+    if (!downloaded.has(path)) bad('尚未下载文件 ' + path + '。');
+    changes[path] = downloaded.get(path);
+  }
+  for (const { from, to, move } of transfers ?? []) {
+    if (!Object.hasOwn(files, from) || Object.hasOwn(changes, from) || Object.hasOwn(changes, to)) {
+      bad('无法传送 ' + from + ' → ' + to + '：源文件不存在，或与同批操作冲突。');
+    }
+    if (textProjectFile.test(from) !== textProjectFile.test(to)) bad('复制和移动保留文件原始类型：' + from + ' → ' + to + '。');
+    changes[to] = files[from];
+    if (move) changes[from] = null;
   }
   for (const [index, edit] of (edits ?? []).entries()) {
     const { path: name, before, after } = edit ?? {};
@@ -249,7 +288,7 @@ export function applySourceEdits(files, input) {
     const location = label + '涉及文件 ' + name;
     if (!hasOnly(edit, ['path', 'before', 'after'])) bad(location + '，每条替换只接受 path、before 和 after。');
     const source = Object.hasOwn(changes, name) ? changes[name] : files?.[name];
-    if (typeof source !== 'string') bad(location + '，该文件不存在或已在本次提交中删除。新文件请写入 changes。');
+    if (typeof source !== 'string') bad(location + '，该文件不是可编辑的文本或不存在。新建文本文件请用 changes。');
     if (typeof before !== 'string' || !before) bad(location + '，原文 before 必须是非空字符串。');
     if (typeof after !== 'string') bad(location + '，替换内容 after 必须是字符串。');
     const start = source.indexOf(before);
@@ -258,10 +297,12 @@ export function applySourceEdits(files, input) {
         bad(location + '，before 中有字面 \\n，文件里对应位置是真实换行。请在反引号里直接另起一行后重试。');
       }
       const matchingPaths = start < 0 ? [...new Set([...Object.keys(files), ...Object.keys(changes)])]
-        .filter(path => path !== name &&
-          (Object.hasOwn(changes, path) ? changes[path] : files[path])?.includes(before)).slice(0, 3) : [];
+        .filter(path => {
+          const content = Object.hasOwn(changes, path) ? changes[path] : files[path];
+          return path !== name && typeof content === 'string' && content.includes(before);
+        }).slice(0, 3) : [];
       const hint = matchingPaths.length ? '这段原文出现在 ' + matchingPaths.join('、') + '。请核对 path。'
-        : '请使用 inspect_source 的 search 查找当前原文，再从目标文件复制唯一片段。';
+        : '请使用 workspace_files 的 read 和 search 查找当前原文，再从目标文件复制唯一片段。';
       bad(location + (start < 0 ? '，找不到这段原文。' : '，这段原文出现多次。') + 'before 需要唯一匹配。' + hint + '本批替换尚未写入。');
     }
     changes[name] = source.slice(0, start) + after + source.slice(start + before.length);
@@ -269,20 +310,27 @@ export function applySourceEdits(files, input) {
   const diff = Object.create(null);
   for (const [name, value] of Object.entries(changes)) {
     const current = Object.hasOwn(files, name) ? files[name] : undefined;
-    if (value === current) continue;
     if (typeof value === 'string') {
-      assertImageContent(name, value, bad);
+      if (/\.svg$/i.test(name) && !/<svg[\s>]/i.test(value)) bad('文件 ' + name + ' 必须是包含 svg 标签的 SVG 文本。');
       if (Buffer.byteLength(value) > maxFullSourceBytes) bad('文件 ' + name + ' 超过 3MB，不能写入。');
     }
-    if ((name === 'index.html' || name === 'server.js') && (value === null || !value.trim())) bad('不能删除或清空 ' + name + '。');
-    if (value === null && current === undefined) bad('不能删除不存在的文件 ' + name + '。');
+    if ((name === 'index.html' || name === 'server.js') && (typeof value !== 'string' || !value.trim())) bad('不能删除或清空 ' + name + '。');
+    if (sameProjectFile(value, current) || (value === null && current === undefined)) continue;
     diff[name] = value;
   }
   if (!Object.keys(diff).length) {
     const submittedFiles = replacements === undefined ? 0 : Object.keys(replacements).length;
-    bad(submittedFiles || edits?.length
-      ? '提交内容与当前源码相同，没有写入。'
-      : 'changes 是空对象，没有文件可写。键必须是文件路径，值必须是完整内容；局部修改用 edits。' + sourceEditExampleText);
+    if (submittedFiles || edits?.length || transfers?.length || downloads?.length) return diff;
+    bad('changes 是空对象，没有文件可写。键必须是文件路径，值必须是完整内容；局部修改用 edits。' + sourceEditExampleText);
+  }
+  const next = new Map(Object.entries(files));
+  for (const [name, content] of Object.entries(diff)) {
+    if (content === null) next.delete(name);
+    else next.set(name, content);
+  }
+  if (new Set([...next.keys()].map(name => name.toLowerCase())).size !== next.size) bad('项目包含仅大小写不同的路径。');
+  if (!workspaceSnapshotFits(Object.fromEntries(next))) {
+    bad('提交后会超过项目文件数量或大小上限。');
   }
   return diff;
 }
@@ -295,7 +343,7 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     if (!sources.has(name)) sources.set(name, await readFile(name));
     if (sources.get(name) === null) issues.push({ path: name, error: '未找到源码文件。' });
   }
-  const lines = new Map([...sources].filter(([, source]) => source !== null).map(([name, source]) =>
+  const lines = new Map([...sources].filter(([name, source]) => typeof source === 'string' && !legacyBitmapPath.test(name)).map(([name, source]) =>
     [name, source ? source.replace(/\r?\n$/, '').split(/\r?\n/) : []]));
   const ranges = new Map();
   const fullPaths = new Set(all ? sources.keys() :
@@ -333,15 +381,22 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     }
   }
   const files = [];
-  for (const name of new Set([...fullPaths, ...ranges.keys()])) {
+  const imagePaths = all ? sources.keys() : [...reads.map(read => read.path), ...(search?.paths ?? [])];
+  for (const name of new Set([...fullPaths, ...ranges.keys(), ...[...imagePaths].filter(name => !textProjectFile.test(name))])) {
+    const source = sources.get(name);
+    const bytes = isBinaryFile(source) ? source : legacyBitmapBytes(name, source);
+    if (bytes) {
+      const mime = projectFileMime(name);
+      files.push({ path: name, kind: mime.startsWith('image/') ? 'image' : 'binary', mime, size: projectFileSize(bytes), snippets: [] });
+      continue;
+    }
     const sourceLines = lines.get(name);
     if (!sourceLines) continue;
-    const source = sources.get(name);
     const revision = createHash('sha256').update(source).digest('hex');
     const complete = fullPaths.has(name) || Buffer.byteLength(source) <= maxFullSourceBytes;
-    const snippets = complete ? [{ startLine: 1, endLine: sourceLines.length, content: source }]
+    const snippets = complete ? [{ startLine: 1, endLine: sourceLines.length, content: omitEncodedImages(source) }]
       : mergeLineRanges(ranges.get(name)).map(({ startLine, endLine }) =>
-        ({ startLine, endLine, content: sourceLines.slice(startLine - 1, endLine).join('\n') }));
+        ({ startLine, endLine, content: omitEncodedImages(sourceLines.slice(startLine - 1, endLine).join('\n')) }));
     files.push({ path: name, revision, totalLines: sourceLines.length, ...(complete && { complete }), snippets });
   }
   return { status: 'passed', matches, files, ...(issues.length && { issues }) };

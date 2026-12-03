@@ -34,19 +34,44 @@ function strictSchema(schema) {
   return definition;
 }
 
+function commandRequestSchema({ properties }) {
+  const mode = (verification, fields, required, description) => strictSchema({
+    type: 'object', description, required: ['verification', ...required],
+    properties: { verification: { type: 'string', enum: [verification] }, ...fields },
+  });
+  const { command, timeoutMs, regression, checks, deliverSummary } = properties;
+  return strictObject({ request: { anyOf: [
+    mode('shell', { command, timeoutMs }, ['command'], '下载素材、处理临时文件等普通 Shell 操作。'),
+    mode('backend', { regression }, ['regression'], '检查项目后端 API。首次提供回归脚本，修改后复用。'),
+    mode('browser', { checks, deliverSummary }, ['checks'], '用独立浏览器执行正式页面验收。'),
+  ] } });
+}
+
+function workspaceRequestSchema({ properties }) {
+  const { paths, search, reads, refresh, changes, edits, transfers, downloads } = properties;
+  const mode = (operation, fields, required = []) => strictSchema({ type: 'object', required: ['operation', ...required],
+    properties: { operation: { type: 'string', enum: [operation] }, ...fields } });
+  return strictObject({ request: { anyOf: [
+    mode('read', { paths, search, reads, refresh }),
+    mode('write', { changes, edits, transfers, downloads }),
+    mode('view', { paths }, ['paths']),
+  ] } });
+}
+
 export function deepSeekStrictTools(tools) {
   return tools.map(tool => {
     const { name, parameters } = tool.function;
-    const description = name === 'edit_source'
-      ? '修改项目源码。局部替换用 edits，before 为当前源码中的唯一原文。同一文件可以提交多处替换。' + sourceChangesDescription
-      : tool.function.description;
-    return { ...tool, function: { ...tool.function, description, strict: true, parameters: strictSchema(parameters) } };
+    const schema = name === 'run_command' ? commandRequestSchema(parameters)
+      : name === 'workspace_files' ? workspaceRequestSchema(parameters) : strictSchema(parameters);
+    return { ...tool, function: { ...tool.function, strict: true, parameters: schema } };
   });
 }
 
 export function deepSeekStrictMessages(messages, tools) {
-  const note = strictToolInstruction + (tools.some(tool => tool.function.name === 'edit_source')
-    ? 'edit_source.changes 以数组传入，例如 [{"path":"app.css","content":"body { margin: 0; }"}]。每个 path 只出现一次。'
+  const note = strictToolInstruction + (tools.some(tool => tool.function.name === 'workspace_files')
+    ? '\nworkspace_files 的参数整体放进 request。查图用 {"request":{"operation":"view","paths":["images/bg.jpg"]}}。write 用 downloads 提交 url 和 path，直接下载到项目。changes 是 [{"path":"app.css","content":"body { margin: 0; }"}] 一类数组；删除文件时 content 填 null。复制或移动用 transfers，未使用的写入字段填 null。'
+    : '') + (tools.some(tool => tool.function.name === 'run_command')
+    ? '\n严格模式下，run_command 的参数整体放进 request。普通 Shell 示例 {"request":{"verification":"shell","command":"pwd","timeoutMs":null}}。后端首次用 {"request":{"verification":"backend","regression":{"script":"Node.js 断言脚本"}}}，仅在已有回归脚本时用 script:null 复用。浏览器验收使用 request.verification=browser、request.checks 和可选的 request.deliverSummary。'
     : '');
   const [first, ...rest] = messages;
   if (first?.role !== 'system' || typeof first.content !== 'string') {
@@ -87,6 +112,11 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
       input = JSON.parse(call.function.arguments);
     } catch {
       return call;
+    }
+    if (['run_command', 'workspace_files'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
+        Object.keys(input).length === 1 && input.request && typeof input.request === 'object' && !Array.isArray(input.request)) {
+      input = { ...input.request };
+      if (call.function.name === 'run_command' && input.verification === 'shell') delete input.verification;
     }
     return { ...call, function: { ...call.function, arguments: JSON.stringify(decodeArguments(schema, input)) } };
   });

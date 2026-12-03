@@ -1,12 +1,13 @@
 import { join } from "node:path";
 import { imageSize } from "image-size";
 import { demoCompletion } from "./demo.mjs";
-import { maxWorkspaceArtifactBytes, maxWorkspaceArtifactMiB } from "./generation-browser.mjs";
+import { maxScreenshotBytes } from "./generation-browser.mjs";
 import { buildWebsite } from "./generation.mjs";
 import { isDeepSeek, PublicError, retryModelCompletion, supportsImageInput } from "./models.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
 import { loadProjectMemory } from "./project-memory.mjs";
 import { runWebAgent } from "./web-agent.mjs";
+import { workspaceSourceDigest } from "./workspace-source.mjs";
 
 export function createWebsiteGenerator({
   config, log, store, preview, completion, testBrowser, openPlaywright,
@@ -21,7 +22,7 @@ export function createWebsiteGenerator({
     attachments, turnCompletion,
   }) {
     const prior = item.active_revision ? revision(item) : undefined;
-    const baseline = prior ? JSON.parse(prior.files) : undefined;
+    const baseline = prior ? store.readRevisionFiles(prior) : undefined;
     let previewDatabase;
     function sandboxContext(context) {
       if (!prior) return context;
@@ -109,6 +110,16 @@ export function createWebsiteGenerator({
               onActivity("正在第 " + attempt + " 次重试模型请求…", reason),
           );
         },
+        reviewScreenshot(messages, toolSignal) {
+          if (!supportsImageInput(model.model, model.imageInput)) {
+            throw new PublicError(422, "当前模型不支持原生读图。请使用支持图片输入的模型完成截图审查。");
+          }
+          setProgress("正在读取浏览器截图…");
+          return retryModelCompletion(completion, model, messages, 2048, {
+            signal: toolSignal,
+            stream: true,
+          });
+        },
         openWorkspace:
           openWebWorkspace &&
           ((toolSignal, options) =>
@@ -157,13 +168,7 @@ export function createWebsiteGenerator({
                     "项目版本已变化，请重新提交修改。",
                   );
                 }
-                store.run(
-                  "INSERT INTO revisions VALUES (?, ?, ?, ?)",
-                  next,
-                  item.id,
-                  (prior?.version ?? 0) + 1,
-                  JSON.stringify(files),
-                );
+                store.insertRevision(next, item.id, (prior?.version ?? 0) + 1, files);
                 store.run(
                   "UPDATE projects SET active_revision = ?, updated = ? WHERE id = ?",
                   next,
@@ -225,17 +230,9 @@ export function createWebsiteGenerator({
                 422,
                 "工作区尚未包含可预览的首页和后端。",
               );
-            const saved = {
-              id: id(),
-              message_id: messageId,
-              files: JSON.stringify(snapshot.files),
-            };
-            store.run(
-              "UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ?",
-              saved.id,
-              saved.files,
-              messageId,
-            );
+            const draftId = id();
+            const saved = { id: draftId, message_id: messageId,
+              files: store.saveDraftFiles(messageId, draftId, snapshot.files) };
             if (current.active_revision) await preview.stop(current.id);
             generationPreview.draft = await startDraft(current, saved, toolSignal, {
               replaceOther: true,
@@ -256,99 +253,28 @@ export function createWebsiteGenerator({
         },
         saveArtifacts(artifacts) {
           return store.transaction(() => {
-            const { total } = store.get(
-              "SELECT coalesce(sum(size),0) AS total FROM web_agent_artifacts WHERE message_id = ?",
+            const budget = 8 * 1024 * 1024;
+            let { total } = store.get(
+              "SELECT coalesce(sum(size), 0) AS total FROM web_agent_artifacts WHERE message_id = ?",
               messageId,
             );
-            let used = total;
             return artifacts.map(({ path, data }) => {
-              if (
-                typeof path !== "string" ||
-                !/^shots\/(?:[\w-]{1,64}\/)*[\w-]{1,64}\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(
-                  path,
-                ) ||
-                typeof data !== "string" ||
-                data.length > Math.ceil(maxWorkspaceArtifactBytes / 3) * 4
-              ) {
-                throw new PublicError(
-                  422,
-                  `产物格式不符合导出要求，单文件最多 ${maxWorkspaceArtifactMiB} MiB。`,
-                );
+              const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "base64");
+              if (!/^screenshots\/browser-[a-f0-9-]+-\d+\.jpg$/i.test(path) || bytes.length > maxScreenshotBytes) {
+                throw new PublicError(422, "浏览器截图格式或大小无效。");
               }
-              const bytes = Buffer.from(data, "base64");
-              if (bytes.length > maxWorkspaceArtifactBytes)
-                throw new PublicError(
-                  422,
-                  `产物 ${path} 超过单文件 ${maxWorkspaceArtifactMiB} MiB 上限。`,
-                );
-              if ((used += bytes.length) > 8 * 1024 * 1024)
-                throw new PublicError(422, "任务产物达到 8 MB 上限。");
-              const extension = path.split(".").at(-1).toLowerCase();
-              const image = {
-                png: "png",
-                jpg: "jpg",
-                jpeg: "jpg",
-                webp: "webp",
-              }[extension];
-              const mime = image
-                ? "image/" + (image === "jpg" ? "jpeg" : image)
-                : {
-                    txt: "text/plain",
-                    json: "application/json",
-                    csv: "text/csv",
-                    pdf: "application/pdf",
-                  }[extension];
-              if (image) {
-                let info;
-                try {
-                  info = imageSize(bytes);
-                } catch {
-                  throw new PublicError(422, "图片内容无法读取。");
-                }
-                if (
-                  info.type !== image ||
-                  !info.width ||
-                  !info.height ||
-                  info.width * info.height > 10000000
-                ) {
-                  throw new PublicError(
-                    422,
-                    "图片内容、后缀或尺寸不符合导出要求。",
-                  );
-                }
-              }
+              total += bytes.length;
+              if (total > budget) throw new PublicError(422, "任务截图达到 8 MiB 上限。");
+              let info;
+              try { info = imageSize(bytes); }
+              catch { throw new PublicError(422, "无法解码浏览器截图。"); }
+              if (info.type !== "jpg" || !info.width || !info.height) throw new PublicError(422, "浏览器截图格式无效。");
               const artifactId = id();
-              store.run(
-                "INSERT INTO web_agent_artifacts VALUES (?, ?, ?, ?, ?, ?)",
-                artifactId,
-                messageId,
-                path,
-                mime,
-                data,
-                bytes.length,
-              );
-              return {
-                id: artifactId,
-                path,
-                mime,
-                size: bytes.length,
-                url: artifactUrl(artifactId),
-                data,
-              };
+              const mime = "image/jpeg";
+              store.run("INSERT INTO web_agent_artifacts VALUES (?, ?, ?, ?, ?, ?)",
+                artifactId, messageId, path, mime, bytes, bytes.length);
+              return { id: artifactId, path, mime, size: bytes.length, url: artifactUrl(artifactId), data };
             });
-          });
-        },
-        readArtifacts(ids) {
-          return ids.map((artifactId) => {
-            if (typeof artifactId !== "string")
-              throw new PublicError(422, "产物 ID 无效。");
-            const artifact = store.get(
-              "SELECT id, path, mime, size, data FROM web_agent_artifacts WHERE id = ? AND message_id = ?",
-              artifactId,
-              messageId,
-            );
-            if (!artifact) throw new PublicError(404, "找不到该任务产物。");
-            return { ...artifact, url: artifactUrl(artifactId) };
           });
         },
         onToolEvent,
@@ -379,7 +305,9 @@ export function createWebsiteGenerator({
       });
       return;
     }
-    const draftFiles = resume ? JSON.parse(resume.draft_files) : undefined;
+    const draftFiles = resume?.draft_files ? store.readDraftFiles(messageId, resume.draft_id, resume.draft_files) : undefined;
+    const before = draftFiles ?? baseline;
+    let candidateDigest = draftFiles ? workspaceSourceDigest(draftFiles) : undefined;
     const context = previousAttempt?.response
       ? "\n\n上次执行结果（供参考）：" +
         previousAttempt.response.slice(0, 1200)
@@ -418,7 +346,7 @@ export function createWebsiteGenerator({
     const output = await buildWebsite(
       model,
       request,
-      draftFiles ?? baseline,
+      before,
       provider,
       {
         autoRoute: config.autoRoute ?? true,
@@ -490,18 +418,11 @@ export function createWebsiteGenerator({
         },
         onCandidate(files) {
           if (generationPreview.signal.aborted) return;
-          const candidate = {
-            id: id(),
-            message_id: messageId,
-            files: JSON.stringify(files),
-          };
-          store.run(
-            "UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ? AND draft_files IS NOT ?",
-            candidate.id,
-            candidate.files,
-            messageId,
-            candidate.files,
-          );
+          const digest = workspaceSourceDigest(files);
+          if (digest !== candidateDigest) {
+            store.saveDraftFiles(messageId, id(), files);
+            candidateDigest = digest;
+          }
           notify();
           if (
             generationPreview.manuallyClosed ||
@@ -591,13 +512,7 @@ export function createWebsiteGenerator({
           ) {
             throw new PublicError(409, "项目版本已变化，请重新提交修改。");
           }
-          store.run(
-            "INSERT INTO revisions VALUES (?, ?, ?, ?)",
-            next,
-            item.id,
-            (prior?.version ?? 0) + 1,
-            JSON.stringify(output.files),
-          );
+          store.insertRevision(next, item.id, (prior?.version ?? 0) + 1, output.files);
           store.run(
             "UPDATE projects SET active_revision = ?, updated = ? WHERE id = ?",
             next,

@@ -1,5 +1,5 @@
 import {
-  alignmentMetrics, browserTool, insetMetrics, maxAcceptanceActions, maxWorkspaceArtifactMiB, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
+  alignmentMetrics, browserTool, insetMetrics, maxAcceptanceActions, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
 } from './generation-browser.mjs';
 import { PublicError } from './models.mjs';
 import { webSourcePath } from './workspace-source.mjs';
@@ -29,11 +29,11 @@ const shellCompatibility = '命令由 Linux 容器的 /bin/sh 按 POSIX sh 语�
 
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
-  'run_command 支持 shell、后端检查和带断言的浏览器验收。需要打开页面、逐步操作或观察时使用 browser_operate。普通 shell 只传 command，用来运行测试、查询数据和临时脚本。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
+  '每次 run_command 只选一种用途。普通 Shell 的 command 是交给 /bin/sh 的脚本，用于下载素材、处理临时文件或执行普通诊断，可加 timeoutMs。verification:"backend" 只用于检验当前项目的后端 API，平台先检查 QuickJS 中的 server.js，然后执行 regression.script 中的 Node.js 断言。regression 是已保存的后端回归脚本的输入，首次填 script，修改后才用空对象复用，绝不能和 command 同传。verification:"browser" 用 checks 做正式页面验收，需要逐步观察或操作页面时用 browser_operate。文件也可用 workspace_files 读取或修改。失败时保留实际退出码。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  shellCompatibility + '每次调用从项目根目录开始。比较两段命令输出时，可在带引号的 heredoc 中用 Node.js 断言，或将输出写到临时文件再比较。可用 curl、Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，关键词用 search.terms。不要用 cat、sed、grep、head、tail，也不要用 node 的 readFileSync 或正则扫描 HTML、CSS、JS、JSON。',
-  '下载公开素材时用 run_command，把同批候选下载到 $SHOTS 的明确文件名，再用 get_workspace_artifacts 的一个 paths 数组查看，例如 {"paths":["a.jpg","b.jpg","c.jpg"]}。每个文件最多 ' + maxWorkspaceArtifactMiB + ' MiB。下载示例：curl --fail --location --silent --show-error --max-time 20 --output "$SHOTS/a.jpg" "https://example.com/asset.jpg"。用户指定 HTTPS 图片链接时保留该链接，按 browser_operate 指引验证实际加载；其他情况可用 edit_source 将素材保存到项目并用相对路径引用。',
+  shellCompatibility + '每次从项目根目录开始。可以直接用 Shell 操作项目中的文本和二进制，也可用 workspace_files 读取、查找、修改、复制或删除。Node 命令可用带引号的 heredoc。可用 curl、Git、Node.js、playwright-core 和 node:sqlite。',
+  '下载公开素材时写到实际项目路径，例如 mkdir -p images && curl --fail --location --silent --show-error --max-time 20 --output images/background.jpg "图片网址"。用 workspace_files 的 view 查看候选图，选好后更新页面引用，删除不需要的候选文件。保留用户指定的文件。正式验收检查目标页面实际效果。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
   'run_command 浏览器验收每次用独立浏览器和新的测试数据库副本，从 checks.page 指定的 HTML 文件开始。每次至少有一个 assert_text、assert_value、assert_count 或 assert_layout。把准备数据、打开抽屉、填写等前置操作写进同一组 checks.actions。checks 只接受 page、viewport、actions。只有 checks 时可省略 verification。deliverSummary 与 checks 并列，写在 run_command 顶层。actions 里用 click 跟随页面链接、用 assert_text 等待文本。元素是否可见用 assert_count，minCount 至少为 1。支持 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。最小完整示例：' + JSON.stringify(browserExample),
@@ -43,7 +43,7 @@ export const commandInstructions = [
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
   '样式改动按用户要求在相关视口验收。先用 inspect 确认可见性及父子关系。仅在用户要求贴边时检查边距接近零。日期页可能自动选中今天，先看实际状态，再断言所需行为。',
   '用 assert_value 验证 input、select 或 textarea 的实际值，可以传空字符串。页面文字含图标、动态前缀时，只有需要完全相等才用 exact:true。正式验收的工作区数据库副本可能已有后端测试记录。需要新记录时在同一用例创建独特记录，再按其文字限定选择器。复测应保留本用例的准备动作和用户要求的断言。',
-  '提交 deliver_changes 时，evidenceCallIds 只复制最近一次通过的浏览器验收结果里的 evidenceCallIds。源码摘要、edit_source、inspect_source、普通 shell、后端检查和失败调用的 callId 都不是交付证据，追加后整次交付失败。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
+  '提交 deliver_changes 时，evidenceCallIds 只复制最近一次通过的浏览器验收结果里的 evidenceCallIds。源码摘要、workspace_files、普通 shell、后端检查和失败调用的 callId 都不是交付证据，追加后整次交付失败。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
 ];
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
@@ -58,7 +58,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '运行 shell、后端测试或独立浏览器验收。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图用 browser_operate。读取源码用 inspect_source，修改源码用 edit_source。',
+    description: '运行 shell、后端测试或独立浏览器验收。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图用 browser_operate。项目文件可用 Shell 和 workspace_files 直接操作。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -120,7 +120,7 @@ export function validateCommand(args) {
   }
   if (regression !== undefined) {
     if (verification !== 'backend' || command !== undefined) {
-      throw new CommandArgumentError('regression 只用于 verification:"backend"，并且不能与 command 同传。');
+      throw new CommandArgumentError('regression 只用于 verification:"backend"，并且不能与 command 同传。下载和临时文件处理请选择普通 Shell，只提供 command。验证项目 API 时只提供 verification:"backend" 和 regression。');
     }
     ensureObject(regression, properties.regression.properties, 'regression');
     if (regression.script !== undefined && (typeof regression.script !== 'string' || !regression.script.trim())) {

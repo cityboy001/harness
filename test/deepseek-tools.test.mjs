@@ -7,7 +7,10 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { chatCompletion } from '../server/models.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
-import { applySourceEdits, inspectWorkspaceSource, sourceEditTool, sourceTool } from '../server/workspace-source.mjs';
+import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
+import { runCommandTool, validateCommand } from '../server/web-command.mjs';
+import { createWebResearchTools } from '../server/web-research.mjs';
+import { applySourceEdits, inspectWorkspaceSource, workspaceFileRequest, workspaceFilesTool } from '../server/workspace-source.mjs';
 
 function mockModel(t, reply) {
   t.mock.method(dns, 'lookup', async () => [{ address: '93.184.215.14', family: 4 }]);
@@ -39,7 +42,73 @@ const toolCall = (name, args) => ({ tool_calls: [{
   id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) },
 }] });
 
-test('Web Agent sends strict tools to DeepSeek beta and preserves inspect_source defaults', async t => {
+test('run_command strict schema makes Shell, backend regression and browser checks mutually exclusive', () => {
+  const schema = deepSeekStrictTools([runCommandTool])[0].function.parameters;
+  const modes = schema.properties.request.anyOf;
+  assert.deepEqual(modes.map(mode => [mode.properties.verification.enum[0], Object.keys(mode.properties)]), [
+    ['shell', ['verification', 'command', 'timeoutMs']],
+    ['backend', ['verification', 'regression']],
+    ['browser', ['verification', 'checks', 'deliverSummary']],
+  ]);
+  assert.ok(modes.every(mode => mode.additionalProperties === false));
+  for (const [request, args] of [
+    [{ verification: 'shell', command: 'pwd', timeoutMs: null }, { command: 'pwd' }],
+    [{ verification: 'backend', regression: { script: null } }, { verification: 'backend', regression: {} }],
+    [{ verification: 'browser', checks: { actions: [{ action: 'assert_text', value: 'Ready' }] }, deliverSummary: null },
+      { verification: 'browser', checks: { actions: [{ action: 'assert_text', value: 'Ready' }] } }],
+  ]) {
+    const [call] = decodeDeepSeekStrictCalls(toolCall('run_command', { request }).tool_calls, [runCommandTool]);
+    assert.deepEqual(JSON.parse(call.function.arguments), args);
+    assert.equal(validateCommand(args).verification, args.verification);
+  }
+});
+
+test('building searches pass more than eight queries without adding domain restrictions', async () => {
+  const queries = [];
+  const { handlers } = createWebResearchTools({
+    searchLimit: Infinity, signal: new AbortController().signal,
+    search: async query => {
+      queries.push(query);
+      return [{ url: 'https://example.com/image' }, { url: 'https://news.qq.com/image' }];
+    },
+  });
+  const search = handlers.get('search_web');
+  for (let index = 0; index < 10; index++) {
+    const results = JSON.parse(await search({ query: '素材 ' + index }));
+    assert.equal(queries.at(-1), '素材 ' + index);
+    assert.deepEqual(results.map(result => result.url), ['https://example.com/image', 'https://news.qq.com/image']);
+  }
+  assert.match(JSON.parse(await search({ query: '素材 0' })).error, /已经搜过/);
+});
+
+test('Web Agent prompts for domestic sources and sends public asset downloads to Shell', async t => {
+  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': 'function handle() {}' };
+  const commands = [];
+  let turn = 0;
+  const command = 'mkdir -p images && curl --fail -o images/image.jpg "https://example.com/image.jpg"';
+  const result = await runWebAgent({
+    taskId: 'domestic-assets', prompt: '准备一张配图', files, signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({
+      ready: async () => ({ status: 'passed' }),
+      snapshot: async () => ({ status: 'passed', files }),
+      runCommand: async command => { commands.push(command); return { status: 'passed', exitCode: 0 }; },
+      async stop() {}, async remove() {},
+    }),
+    complete(messages) {
+      if (turn++ === 0) {
+        assert.match(messages[0].content, /用 search_web 优先搜索国内网站上的公开素材/);
+        assert.match(messages[0].content, /图片来源不需要核对，也不影响验收或交付/);
+        return { message: toolCall('run_command', { command }) };
+      }
+      assert.equal(JSON.parse(messages.at(-1).content).status, 'passed');
+      return { message: { content: '已下载素材。' } };
+    },
+  });
+  assert.deepEqual(commands, [command]);
+  assert.equal(result.summary, '已下载素材。');
+});
+
+test('Web Agent sends the unified strict workspace tool to DeepSeek beta and preserves read defaults', async t => {
   const files = { 'index.html': '<h1>Ready</h1>', 'app.css': '.grid{display:grid}', 'server.js': 'function handle() {}' };
   let turns = 0;
   let received;
@@ -47,20 +116,23 @@ test('Web Agent sends strict tools to DeepSeek beta and preserves inspect_source
     assert.equal(url.href, 'https://api.deepseek.com/beta/chat/completions');
     assert.ok(body.tools.every(tool => tool.function.strict === true));
     assert.match(body.messages[0].content, /可选参数.*null/);
-    const schema = body.tools.find(tool => tool.function.name === 'inspect_source').function.parameters;
+    const schema = body.tools.find(tool => tool.function.name === 'workspace_files').function.parameters;
     assert.equal(schema.additionalProperties, false);
     assert.deepEqual(schema.required, Object.keys(schema.properties));
-    assert.equal(Object.hasOwn(schema.properties, 'contextLines'), false);
-    const search = schema.properties.search.anyOf[0];
+    const modes = schema.properties.request.anyOf;
+    assert.deepEqual(modes.map(mode => mode.properties.operation.enum[0]), ['read', 'write', 'view']);
+    assert.ok(!body.tools.some(tool => ['inspect_source', 'edit_source', 'get_workspace_artifacts'].includes(tool.function.name)));
+    assert.equal(Object.hasOwn(modes[0].properties, 'contextLines'), false);
+    const search = modes[0].properties.search.anyOf[0];
     assert.equal(search.additionalProperties, false);
     assert.deepEqual(search.required, ['terms', 'paths', 'contextLines']);
     assert.equal(search.properties.contextLines.anyOf[0].maximum, 8);
     assert.deepEqual(search.properties.contextLines.anyOf[1], { type: 'null' });
     assert.equal(search.properties.terms.maxItems, undefined);
-    if (turns++ === 0) return toolCall('inspect_source', {
-      paths: null, refresh: null, reads: null,
+    if (turns++ === 0) return toolCall('workspace_files', { request: {
+      operation: 'read', paths: null, refresh: null, reads: null,
       search: { terms: ['.grid{'], paths: ['app.css'], contextLines: null },
-    });
+    } });
     const result = JSON.parse(body.messages.at(-1).content);
     assert.deepEqual(result.matches[0].locations, [{ path: 'app.css', line: 1 }]);
     return { content: '已找到样式。' };
@@ -83,32 +155,38 @@ test('Web Agent sends strict tools to DeepSeek beta and preserves inspect_source
   assert.deepEqual(result, { summary: '已找到样式。' });
 });
 
-test('DeepSeek strict edits preserve file deletion and direct compatible endpoints keep their schema', async t => {
+test('DeepSeek strict workspace writes preserve deletion and binary moves, and compatible endpoints keep their schema', async t => {
   const messages = [{ role: 'user', content: '编辑样式' }];
-  const originalChanges = sourceEditTool.function.parameters.properties.changes;
+  const originalChanges = workspaceFilesTool.function.parameters.properties.changes;
+  const transfer = { from: 'images/candidate.jpg', to: 'images/bg.jpg', move: true };
+  const bitmap = Buffer.from([0, 10, 255]);
   const requests = [];
   mockModel(t, (url, body) => {
     requests.push(url.href);
     if (url.pathname.startsWith('/beta/')) {
-      const changes = body.tools[0].function.parameters.properties.changes.anyOf[0];
+      const write = body.tools[0].function.parameters.properties.request.anyOf[1];
+      const changes = write.properties.changes.anyOf[0];
       assert.equal(changes.type, 'array');
       assert.deepEqual(changes.items.required, ['path', 'content']);
       assert.equal(changes.items.additionalProperties, false);
-      return toolCall('edit_source', { edits: null, changes: [
+      assert.ok(write.required.includes('downloads'));
+      return toolCall('workspace_files', { request: { operation: 'write', downloads: null, edits: null, transfers: [transfer], changes: [
         { path: 'app.css', content: '.grid {}' }, { path: 'old.css', content: null },
-      ] });
+      ] } });
     }
     if (url.hostname === 'api.deepseek.com') assert.equal(body.tools, undefined);
-    else assert.deepEqual(body.tools, [sourceTool]);
+    else assert.deepEqual(body.tools, [workspaceFilesTool]);
     return { content: '完成' };
   });
-  const edited = await chatCompletion(official, messages, 1000, { strictTools: true, tools: [sourceEditTool] });
+  const edited = await chatCompletion(official, messages, 1000, { strictTools: true, tools: [workspaceFilesTool] });
   const args = JSON.parse(edited.message.tool_calls[0].function.arguments);
-  assert.deepEqual(args, { changes: { 'app.css': '.grid {}', 'old.css': null } });
-  assert.deepEqual({ ...applySourceEdits({ 'app.css': '.old {}', 'old.css': 'body {}' }, args) }, args.changes);
+  assert.deepEqual(args, { operation: 'write', transfers: [transfer], changes: { 'app.css': '.grid {}', 'old.css': null } });
+  const old = { 'app.css': '.old {}', 'old.css': 'body {}', 'images/candidate.jpg': bitmap };
+  assert.deepEqual({ ...applySourceEdits(old, workspaceFileRequest(args).options) },
+    { ...args.changes, 'images/bg.jpg': bitmap, 'images/candidate.jpg': null });
   assert.equal(originalChanges.type, 'object');
   await chatCompletion(official, messages, 1000, { strictTools: true });
-  await chatCompletion({ ...official, baseUrl: 'https://example.com/v1' }, messages, 1000, { strictTools: true, tools: [sourceTool] });
+  await chatCompletion({ ...official, baseUrl: 'https://example.com/v1' }, messages, 1000, { strictTools: true, tools: [workspaceFilesTool] });
   assert.deepEqual(requests, [
     'https://api.deepseek.com/beta/chat/completions',
     'https://api.deepseek.com/v1/chat/completions',

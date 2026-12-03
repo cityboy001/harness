@@ -1,5 +1,5 @@
+import { describeProjectFiles } from './project-files.mjs';
+
 export function readBrowserFiles(serialized) {
-  const files = JSON.parse(serialized);
-  delete files["server.js"];
-  return files;
+  return describeProjectFiles(JSON.parse(serialized)).files;
 }

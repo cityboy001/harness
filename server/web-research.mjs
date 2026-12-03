@@ -161,13 +161,14 @@ export function createWebResearchTools({ search, read = readWebPage, webPages = 
   const handlers = new Map([
     ['search_web', async ({ query }) => {
       query = typeof query === 'string' ? query.trim() : '';
-      if (!query || [...query].length > 128 || queries.has(query) || queries.size >= searchLimit) {
-        return JSON.stringify({ error: '查询为空、重复或达到搜索上限。' });
-      }
+      if (!query || [...query].length > 128) return JSON.stringify({ error: '请输入 1 至 128 个字符的搜索词。' });
+      if (queries.has(query)) return JSON.stringify({ error: '这个关键词已经搜过，请使用已有结果或换一个关键词。' });
+      if (queries.size >= searchLimit) return JSON.stringify({ error: '本轮已达到搜索上限。' });
       queries.add(query);
       const update = onActivity?.('正在搜索公开网页', query);
       try {
-        const result = (await search(query, signal)).slice(0, 6).flatMap((item) => {
+        const matches = await search(query, signal);
+        const result = matches.slice(0, 6).flatMap((item) => {
           const url = webUrl(item.url);
           if (!url) return [];
           sources.add(url.href);

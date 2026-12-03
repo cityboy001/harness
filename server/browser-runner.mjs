@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline';
 import { chromium } from 'playwright-core';
 import { createCandidateWorkspace } from './candidate-workspace.mjs';
 import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
 import { workspaceSourceDigest } from './workspace-source.mjs';
+import { readWorkspaceFrames, writeWorkspaceFrame } from './workspace-wire.mjs';
 
 const actionTimeout = 2200;
 const maxInspectSamples = 4;
@@ -540,13 +540,11 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
 }
 
 if (import.meta.main) {
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  const reader = lines[Symbol.asyncIterator]();
-  const respond = result => new Promise((resolve, reject) =>
-    process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve()));
+  const reader = readWorkspaceFrames(process.stdin, () => 48 * 1024 * 1024);
+  const respond = result => writeWorkspaceFrame(process.stdout, result);
   const first = await reader.next();
   if (!first.done) {
-    const input = JSON.parse(first.value);
+    const input = first.value;
     const options = { executablePath: process.env.BUILDER_TEST_CHROMIUM };
     if (input.mode === 'session' || input.mode === 'web-agent') {
       let workspace, setupError, browserOperations;
@@ -560,17 +558,16 @@ if (import.meta.main) {
           if (persistent) browserOperations = createBrowserOperations(workspace, options);
         }
         catch (error) { setupError = error.message; }
-        for await (const line of reader) {
+        for await (const message of reader) {
           try {
             if (setupError) throw new Error(setupError);
-            const message = JSON.parse(line);
             if (message.op === 'ready') await respond(workspace.ready());
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
             else if (persistent && message.op === 'inspect_source') await respond(await workspace.inspectSource(message.input));
             else if (persistent && message.op === 'apply_source') await respond(await workspace.applySource(message.input));
             else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
-            else if (persistent && message.op === 'artifacts') await respond(await workspace.artifacts(message.paths));
+            else if (persistent && message.op === 'image_files') await respond(await workspace.imageFiles(message.paths));
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
             else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
@@ -587,5 +584,5 @@ if (import.meta.main) {
       await respond(await browserTest(input, options));
     }
   }
-  lines.close();
+  await reader.return();
 }

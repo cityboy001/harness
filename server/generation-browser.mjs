@@ -81,9 +81,6 @@ export const maxActions = 20;
 export const maxAcceptanceActions = 36;
 export const maxScreenshotsPerCall = 2;
 export const maxScreenshotBytes = 1_000_000;
-export const maxWorkspaceArtifactMiB = 4;
-export const maxWorkspaceArtifactBytes = maxWorkspaceArtifactMiB * 1024 * 1024;
-export const maxWorkspaceArtifactsPerCall = 3;
 export const maxPlaywrightScreenshotPayloadBytes = 8_000_000;
 
 export function previewTestActions(actions) {

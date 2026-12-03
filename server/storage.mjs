@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scrypt, timi
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { decodeProjectFiles, encodeProjectFiles, legacyBitmapBytes } from './project-files.mjs';
 import { promisify } from 'node:util';
 
 const derive = promisify(scrypt);
@@ -51,6 +52,10 @@ export function openStore(root, encryptionKey) {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       version INTEGER NOT NULL, files TEXT NOT NULL, UNIQUE(project_id, version)
     );
+    CREATE TABLE IF NOT EXISTS revision_binary_files (
+      revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (revision_id, path)
+    );
     CREATE TABLE IF NOT EXISTS project_chats (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       title TEXT, created INTEGER NOT NULL, through_rowid INTEGER, summary TEXT
@@ -83,9 +88,13 @@ export function openStore(root, encryptionKey) {
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
     );
+    CREATE TABLE IF NOT EXISTS draft_binary_files (
+      message_id TEXT NOT NULL REFERENCES generation_runs(message_id) ON DELETE CASCADE,
+      draft_id TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (message_id, path)
+    );
     CREATE TABLE IF NOT EXISTS web_agent_artifacts (
       id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-      path TEXT NOT NULL, mime TEXT NOT NULL, data TEXT NOT NULL, size INTEGER NOT NULL
+      path TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, size INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS web_agent_artifact_task ON web_agent_artifacts(message_id);
     CREATE TABLE IF NOT EXISTS research_projects (
@@ -246,6 +255,38 @@ export function openStore(root, encryptionKey) {
   const run = (sql, ...params) => db.prepare(sql).run(...params);
   return {
     db, get, all, run,
+    insertRevision(id, project, version, files) {
+      const { manifest, binaries } = encodeProjectFiles(files);
+      run('INSERT INTO revisions VALUES (?, ?, ?, ?)', id, project, version, manifest);
+      for (const [path, bytes] of binaries) run('INSERT INTO revision_binary_files VALUES (?, ?, ?)', id, path, bytes);
+    },
+    readRevisionFiles(revision) {
+      return decodeProjectFiles(revision.files, () => new Map(all('SELECT path, data FROM revision_binary_files WHERE revision_id = ?', revision.id)
+        .map(({ path, data }) => [path, data])));
+    },
+    saveDraftFiles(messageId, draftId, files) {
+      const { manifest, binaries } = encodeProjectFiles(files);
+      this.transaction(() => {
+        run('UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ?', draftId, manifest, messageId);
+        run('DELETE FROM draft_binary_files WHERE message_id = ?', messageId);
+        for (const [path, bytes] of binaries) run('INSERT INTO draft_binary_files VALUES (?, ?, ?, ?)', messageId, draftId, path, bytes);
+      });
+      return manifest;
+    },
+    readDraftFiles(messageId, draftId, manifest) {
+      return decodeProjectFiles(manifest, () => new Map(all('SELECT path, data FROM draft_binary_files WHERE message_id = ? AND draft_id = ?', messageId, draftId)
+        .map(({ path, data }) => [path, data])));
+    },
+    readProjectBinary(serialized, path, revisionId, messageId) {
+      const files = JSON.parse(serialized);
+      if (!Object.hasOwn(files, path)) return null;
+      const entry = files[path];
+      if (typeof entry === 'string') return legacyBitmapBytes(path, entry);
+      const row = messageId
+        ? get('SELECT data FROM draft_binary_files WHERE message_id = ? AND draft_id = ? AND path = ?', messageId, revisionId, path)
+        : get('SELECT data FROM revision_binary_files WHERE revision_id = ? AND path = ?', revisionId, path);
+      return row && row.data.byteLength === entry?.bytes ? Buffer.from(row.data) : null;
+    },
     transaction(action) {
       db.exec('BEGIN IMMEDIATE');
       try {

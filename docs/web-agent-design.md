@@ -1,6 +1,6 @@
 # Web Agent 模块与断点恢复设计
 
-本文定义建站 Agent 的目标架构。每个任务拥有一个持久工作区，可独立重启执行容器。Agent 直接在工作区读写代码，保持 Chromium 标签页并通过 CDP 反复刷新验证。交付时，服务端只同步相对于任务起始版本的源码增删改。
+每个建站任务都有一个持久工作区。Agent 在同一目录处理文本和二进制文件，容器重启后继续使用实际文件。交付保存通过验收的完整项目快照，并返回相对起始版本的增删改清单。
 
 ## 模块边界
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 工作台任务服务 | 校验用户和项目权限，创建、停止、恢复任务，持久化 checkpoint，向客户端推送进度，应用最终源码变更。 |
 | Web Agent 模块 | 在同一服务进程内提供独立入口，组装模型上下文，维护计划，调度文件、shell 和浏览器工具，输出运行事件与交付请求。 |
-| 持久工作区 | 按任务保存源码、临时 Git 基线和测试 SQLite。测试库放在源码目录外。 |
+| 持久工作区 | 项目目录保存实际文本文件和原始二进制文件。任务 Git 和目录外的测试 SQLite 用于开发和恢复。 |
 | 执行容器 | 挂载该任务的工作区，运行 shell、预览服务和 Chromium。容器内的浏览器通过本地 CDP 接入。 |
 
 模块入口接收任务 ID、用户需求及最新补充、起始版本、工作区句柄、可选 checkpoint 和取消信号。模型调用、容器管理、事件写入和交付由工作台通过接口注入。前端继续使用任务 ID 订阅进度。立项时记录项目和起始版本，恢复时校验任务归属。
@@ -52,7 +52,7 @@ flowchart TD
     A -->|"读、搜、改或运行 shell"| C["隔离容器与预览服务"]
     C <-->|"读写源码和测试库"| W
     C -->|"路径、退出码和命令输出"| A
-    C -->|"按路径导出截图或文件"| F
+    C -->|"浏览器截图记录"| F
     C -->|"shell 启动 Chromium，脚本通过 CDP 操作"| B["同一个 Chromium 标签页"]
     B -->|"页面和 API 请求"| C
     C -->|"最新页面和测试数据响应"| B
@@ -67,32 +67,63 @@ flowchart TD
 
 1. 代码修改任务启动时，将项目起始源码和 SQLite 一致性副本放入持久卷。新项目从空工作区和空测试库开始。临时 Git 初始化一次，作为任务起始基线。
 2. Agent 直接读、搜、改工作区。首轮修改后打开预览，后续从同一个标签页刷新，检查用户要求的页面行为。容器预览沿用现有的 `srcdoc` 渲染和 API 转发。
-3. 所有文件修改通过容器 shell 完成。Agent 需要查看改动时，通过 `run_command` 运行 `git status --short` 或 `git diff`。中间迭代无需保存候选。
+3. Agent 可通过 `workspace_files` 或 Shell 直接操作项目目录。下载和生成二进制文件时写到目标路径。需要对比图片时使用 `view`，确认后删除不需要发布的候选文件。
 4. 准备交付时，暂停派发新命令，等待在途命令完成，并确认后台进程停止写入源码。交付服务从同一份只读源码快照计算指纹、生成变更清单并读取文件。指纹与验证记录不符时，恢复工作区并重新验证。版本核对与源码更新放在同一事务内。正式项目版本已经变化时，返回冲突并保留工作区。
 
-任务创建时，服务端记录正式项目的起始版本和对应的文件清单。临时 Git 可以帮助发现改动，交付清单以服务端保存的起始源码为准，即使 Agent 改动了 Git 索引或增加了提交，也能识别任务的净改动。同步内容包括新增与修改的文件内容和删除路径。测试 SQLite 留在任务卷。
+任务创建时，服务端记录正式项目的起始版本和对应的文件清单。临时 Git 可以帮助发现改动，交付清单以服务端保存的起始源码为准，即使 Agent 改动了 Git 索引或增加了提交，也能识别任务的净改动。发布事务写入版本清单及 SQLite BLOB，并切换项目的当前版本。容器传输二进制时使用原始字节，正式、草稿和分享预览按版本读取文件。旧版内嵌位图在打开版本时解码，旧任务卷在首次恢复时转换为真实文件。测试 SQLite 留在任务卷。
 
 ## 工具类型与接口
 
-工具调用自动绑定当前任务和工作区，模型参数里无需传任务 ID、候选 ID 或宿主机路径。下表定义目标接口，供 Web Agent 模块实现。
+工具调用自动绑定当前任务和工作区，模型参数里无需传任务 ID、候选 ID 或宿主机路径。下表是建站 Agent 使用的接口。
 
 | 类型 | 工具与输入 | 行为与输出 |
 | --- | --- | --- |
-| 命令执行 | `run_command({ command?, timeoutMs?, verification?, checks? })` | 在容器项目目录执行 shell、运行后端测试、操作诊断页面或执行正式浏览器验收。源码用 `inspect_source` 和 `edit_source`。浏览器步骤写在 `checks`。 |
-| 容器文件取回 | `get_workspace_artifacts({ paths?, artifactIds? })` | 按 `shots/` 下的相对路径提取文件，或按已保存的产物 ID 重新读取。返回产物 ID、路径、类型和大小。图片随工具结果作为视觉输入传给支持图片的模型，其他文件提供受权限控制的查看或下载引用。 |
+| 文件操作 | `workspace_files({ operation, ... })` | `read` 列出、读取和搜索；`write` 下载、写文本、批量替换、复制、移动或删除；`view` 按路径看图片。查询二进制返回路径、类型和字节数。 |
+| 命令执行 | `run_command({ command?, timeoutMs?, verification?, checks? })` | Shell 从项目根目录开始，可直接读写文本和二进制。后端检查用 `regression`，正式浏览器验收用 `checks`。 |
+| 页面操作 | `browser_operate({ operation, page?, viewport?, tabId?, actions? })` | 打开和操作任务 Chromium 来检查实际页面，截图交给读图能力。 |
 | 正式交付 | `deliver_changes({ summary, evidenceCallIds })` | 引用本任务的验证调用，请求交付当前工作区的净改动。服务端核对证据、冻结写入并应用增删改，返回新项目版本、变更路径或冲突原因。 |
 | 联网搜索 | `search_web({ query })` | 通过工作台的搜索服务查询公开网页，返回标题、链接和摘要。用于查找官方文档、技术资料和公开数据。 |
 | 网页读取 | `read_web_page({ url })` | 通过工作台读取搜索结果或用户提供的公开网页正文。 |
 
-镜像内提供 Chromium、Playwright 和启动脚本，容器提供 `$PROJECT_URL`、`$CDP` 和截图目录。Agent 通过 `run_command` 调用启动脚本。脚本幂等地启动后台 Chromium、等待 CDP 就绪并打开项目页。此后每次命令都可以用 Playwright `connectOverCDP` 接入同一个 Chromium 和标签页，刷新外层预览、定位项目 iframe、操作和截图。CDP 客户端退出后 Chromium 继续运行，直到 Agent 显式停止或任务容器退出。工作台右侧的用户预览由 `open_preview` 和 `close_preview` 控制。
+工作台右侧预览由 `open_preview` 和 `close_preview` 控制。任务浏览器的页面、标签和截图操作见 [浏览器工具说明](../server/browser-operation.md)。
 
-普通命令只需 `command`。后端检查使用 `verification: "backend"` 和执行断言的 `command`。正式浏览器验收通常只传 `verification: "browser"` 和 `checks`。`checks.page` 填项目内的 HTML 文件名，默认 `index.html`。步骤用 `action`，文本断言用 `value`。工具自动打开目标页面，点击和文字断言会等待目标状态。Shell 每次从项目根目录启动，`timeoutMs` 以毫秒计，默认 20000，只限制 shell。
+### 文件调用示例
 
-每个建站任务有一个活动诊断标签页。无断言的 `checks` 支持 `click`、`fill`、`select`、`press`、`scroll`、`scroll_until`、`inspect` 和 `screenshot`，可以先操作和观察，再按结果调用下一步。省略 `page` 和 `viewport` 时沿用当前地址（包括链接跳转后的查询参数）及视口。首次打开默认使用 `index.html` 和 1050 × 730。
+普通模式下，`read` 可以同时查询文本和二进制文件。
 
-返回的 `browserPage` 包含 `state` 和 `reason`，以及有值时的 `previous`、`start`、`current`。这三个字段分别指上次返回的文档、本次执行前的文档、操作结束时的文档，均提供 `id`、`page`、`search` 和 `viewport`。同一文档复用时 ID 不变，导航或重新加载会换 ID。传 `checks.reusePageId` 可以锁定上次的 `current.id`。页面变了或必须加载时直接报错，动作不会执行。动作失败时，通过返回的当前文档继续检查。
+```json
+{"operation":"read","paths":["app.css","images/background.jpg"]}
+```
 
-显式切换 HTML 或源码变更会在原标签页加载文档，保留浏览器存储。更换视口或传 `checks.freshPage: true` 会新开标签页，清空浏览器存储。诊断使用工作区测试数据库，任务结束或工作区重启后需要重新打开页面。
+`view` 接受 PNG、JPEG、WebP、GIF 和 BMP 的项目路径。
+
+```json
+{"operation":"view","paths":["images/background.jpg","images/alternative.jpg"]}
+```
+
+```json
+{"operation":"write","changes":{"images/unused.jpg":null,"theme.css":"body { margin: 0; }"},"transfers":[{"from":"images/alternative.jpg","to":"images/background.jpg","move":true}]}
+```
+
+有实际图片网址时，可以在一次 `write` 调用中用 `downloads` 将它写到项目路径，同时用 `edits` 更新 HTML 或 CSS 的相对引用。需要执行自定义处理时，可用 `run_command` 执行 `mkdir -p images && curl --fail --location --output images/background.jpg "图片网址"`。正式交付包含项目目录中符合路径和大小限制的普通文件。需要排除的候选图、临时下载页面和测试脚本由 Agent 从项目目录移除，或创建在 `TMPDIR`。工作区快照最多 256 个文件、12 MiB，单个文本文件最多 3 MiB。
+
+```json
+{"operation":"write","downloads":[{"url":"https://example.com/photo.jpg","path":"images/background.jpg"}],"edits":[{"path":"app.css","before":"url(images/old.jpg)","after":"url(images/background.jpg)"}]}
+```
+
+DeepSeek 严格模式将参数包在 `request` 中。写入模式的 `changes` 使用由 `path` 和 `content` 组成的数组，删除项的 `content` 填 `null`，不使用的可选字段也填 `null`。
+
+```json
+{"request":{"operation":"write","changes":[{"path":"images/unused.jpg","content":null}],"edits":null,"transfers":null,"downloads":null}}
+```
+
+严格模式也可以在一次调用里下载素材并更新引用。
+
+```json
+{"request":{"operation":"write","changes":null,"transfers":null,"downloads":[{"url":"https://example.com/photo.jpg","path":"images/background.jpg"}],"edits":[{"path":"app.css","before":"url(images/old.jpg)","after":"url(images/background.jpg)"}]}}
+```
+
+普通 Shell 每次从项目根目录启动。`timeoutMs` 只限制 Shell。后端检查使用 `verification: "backend"` 和 `regression.script`。正式浏览器验收传 `verification: "browser"` 和 `checks`，默认验收 `index.html`。
 
 正式验收包含至少一项页面断言。工作台把当前源码和工作区测试 SQLite 的一致性副本交给独立的 Playwright 验收容器，浏览器从新页面和空的浏览器存储开始。需要特定页面状态时，在验收步骤里重做准备操作。每次调用都有 `callId`，验收通过后才会登记可交付的浏览器证据。
 
@@ -139,18 +170,15 @@ NODE
 
 正式验证脚本为每次运行准备明确的初始状态，并断言本次操作产生的结果。例如验证新增记录时，先生成本次运行独有的名称，确认列表中没有该名称，再创建记录并断言列表显示它。复测可以沿用同一个标签页和测试库。脚本通过设置路由、准备数据或清理自身创建的记录，让结果可重复。
 
-`search_web` 和 `read_web_page` 复用工作台已有的联网能力，执行容器继续保持离线。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
+`search_web` 和 `read_web_page` 复用工作台的联网能力。任务容器可访问公网以下载文件，正式浏览器验收容器保持离线。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
 
 辅助工具保留各自职责。`update_plan` 和 `complete_plan_step` 管理计划，`ask_user` 收集必要决定，`search_project_history` 和 `read_attachment` 读取需求资料。多个 Agent 参与时，调查可以并行，主 Agent 负责工作区写入和交付。
 
-建站 Agent 通过 `run_command` 操作工作区。例如用 `sed -n '20,60p' server.js` 读行范围，用 `grep -Rn '关键词' .` 定位代码，用 `git apply` 应用补丁，或用脚本修改多个文件。目标工具链移除 `read_files`、独立的 `apply_patch`、`stage_changes`、`run_playwright` 和 `inspect_preview_data`。页面验收通过 CDP 完成，测试数据通过容器命令查看。
+## 图片输入
 
-## 图片输入与容器文件取回
-
-- **用户发图**。工作台将上传文件存为会话附件，并把本轮选中或上传的图片作为原生图像输入交给支持图片的模型。模型同时收到用户文字和图片引用，可用于理解参考界面、设计稿及截图标注。若当前模型只支持文本，明确提示需要支持图片的模型。仅在图片需要成为项目资源或供容器脚本处理时，按任务授权复制指定附件到工作区。
-- **Agent 取回容器图片或文件**。例如先用 `run_command` 让 Playwright 把截图保存到约定的产物目录，再调用 `get_workspace_artifacts` 取回。服务端把图片作为图像附加到工具消息，Agent 可以继续观察。文本和其他文件进入任务产物存储，长文本按需读取，二进制文件提供预览或下载。
-- **传输边界**。取回工具只接受当前任务允许导出的普通文件，校验相对路径、文件类型和大小，拒绝越界路径、符号链接、测试数据库和 Git 内部文件。容器通过受控接口返回文件内容，产物按任务授权访问。导出文件供 Agent 或用户查看，正式源码同步仍由 `deliver_changes` 执行。
-- **断点恢复**。Checkpoint 保存必要的附件和产物 ID。恢复时按引用重新加载相关图片，以便模型比较修改前后效果。
+- 项目图片通过 `workspace_files.view` 从工作区读取，在模型的图片输入中查看。普通文件查询和恢复任务的上下文只携带二进制文件元数据。
+- `browser_operate` 或正式验收执行截图时，平台调用读图能力并返回结果，Agent 再决定修改或交付。截图证据保留在任务记录里。
+- 发布读取项目目录中的真实字节。版本和浏览器预览之间按权限传输原始文件；已发布图片无需通过任务记录加载。
 
 ## Checkpoint 与继续
 
@@ -189,7 +217,7 @@ sequenceDiagram
 
 - 新建站点和修改已有站点均能直接在容器写源码，刷新同一标签页后看到最新代码。
 - shell 通过补丁、脚本或格式化产生的新增、修改、删除均能进入交付清单。测试数据库、浏览器文件和 Git 元数据留在任务卷。
-- 用户上传的图片和容器内生成的截图都能交给模型查看。普通产物可以按权限取回，恢复后可通过同一产物 ID 再次读取。
+- 按同一个项目路径读取、复制、移动和删除图像及其他二进制文件。图片经读图输入查看，重新打开草稿和发布版本后仍可显示。
 - 浏览器交互失败后可以在原工作区修复并复测。验收之后再改源码时，需要重新验证才能发布。
 - 仅打印成功或返回退出码 0 的脚本无法交付。正式执行器须返回与当前源码一致的实际断言结果。同一用例连续运行，上一轮留下的数据无法替代本轮操作结果。
 - Agent 已暂存或提交的改动仍计入交付清单。模拟后台写入以及正式版本并发更新，确认交付使用同一只读快照并正确返回冲突。

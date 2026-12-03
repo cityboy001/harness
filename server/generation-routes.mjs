@@ -85,7 +85,7 @@ export function registerGenerationRoutes({
     const resume =
       resumeId &&
       store.get(
-        `SELECT m.*, r.base_revision, r.draft_files, r.checkpoint FROM messages m JOIN generation_runs r ON r.message_id = m.id
+        `SELECT m.*, r.base_revision, r.draft_id, r.draft_files, r.checkpoint FROM messages m JOIN generation_runs r ON r.message_id = m.id
       WHERE m.id = ? AND m.project_id = ? AND m.chat_id IS ?`,
         resumeId,
         item.id,

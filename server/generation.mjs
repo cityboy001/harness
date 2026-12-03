@@ -10,7 +10,8 @@ import { createWebResearchTools, userWebPageInstructions, withWebPageContext } f
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 import { historyCallLimit, historyContextInstructions, historyTool } from './project-memory.mjs';
 import { attachmentToolLimit, createAttachmentContext } from './attachments.mjs';
-import { validateProjectImage, webSourcePath } from './workspace-source.mjs';
+import { isBinaryFile, projectFileMime, projectFileSize, sameProjectFile, textProjectFile } from './project-files.mjs';
+import { omitEncodedImages, webSourcePath } from './workspace-source.mjs';
 
 const maxStaticFileBytes = 48000;
 const maxProjectBytes = 240000;
@@ -131,7 +132,7 @@ const reasoningLanguage = `语言要求：从第一句开始，用简体中文�
 const instruction = `按用户需求开发可独立运行的网站。答复、摘要和说明使用简体中文。所有最终回复必须只含一个 JSON 对象。
  生成网站的用户可见文案默认使用简体中文，按用户明确指定的语言制作页面，保留已有网站约定的语言和需要原样引用的文字。
  JSON 字段名、工具名、代码标识符、文件路径、选择器和需精确匹配的文本保持原样。
- 项目必须有 index.html 和 server.js。其他文件可用 .html、.css、.js、.json、.svg、.png、.jpg、.jpeg、.webp、.gif。SVG 写标记文本，位图写不含 data: 前缀的 base64。页面在 HTML 或 CSS 中用相对路径引用图片。
+ 项目必须有 index.html 和 server.js。文本提交可用 HTML、CSS、JS、JSON 或 SVG 等。已有候选时，可用 run_command 把二进制直接写到项目目录，再用 stage_changes 的 workspacePaths 保存。页面在 HTML 或 CSS 中用相对路径引用图片。
  ${projectFileSizeInstructions}
  使用原生 HTML、CSS、JS，通过 src 引用脚本，用 JS 处理事件，链接使用相对路径。
  预览在沙箱 iframe 中运行。项目导航使用 detail.html?id=123 等相对链接，不得使用建站工作台的绝对地址。
@@ -194,12 +195,16 @@ function createReader(files) {
         if (!filePath.test(path) || !Object.hasOwn(files, path)) return { path, error: 'Path not found in this project version.' };
         if (read.has(path)) return { path, status: 'Already supplied in an earlier result.' };
         const content = files[path];
-        if (read.size >= maxReadFiles || sentBytes + bytes(content) > maxProjectBytes) {
+        const size = projectFileSize(content);
+        if (read.size >= maxReadFiles || (typeof content === 'string' && sentBytes + size > maxProjectBytes)) {
           return { path, error: 'File reading budget exceeded. Use the files already supplied or narrow the change.' };
         }
         read.add(path);
-        sentBytes += bytes(content);
-        return { path, content };
+        if (isBinaryFile(content)) {
+          return { path, mime: projectFileMime(path), size };
+        }
+        sentBytes += size;
+        return { path, content: omitEncodedImages(content) };
       });
       return JSON.stringify({ files: result, remaining_calls: Math.max(0, maxReadCalls - calls) });
     }
@@ -222,17 +227,16 @@ function applyChanges(changes, prior, read, role, exactPaths) {
     if (!filePath.test(path)) {
       throw new EditValidationError(`不支持的文件路径 ${JSON.stringify(path.slice(0, 96))}。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。`);
     }
-    if (value !== null && typeof value !== 'string') {
-      throw new EditValidationError(`文件 ${path} 的内容必须是字符串。删除现有文件时使用 null。`);
+    if (value !== null && !isBinaryFile(value) && (typeof value !== 'string' || !textProjectFile.test(path))) {
+      throw new EditValidationError(`文件 ${path} 的文本内容使用字符串，二进制用 workspacePaths 保存。删除时使用 null。`);
     }
-    if (typeof value === 'string') {
-      try { validateProjectImage(path, value); }
-      catch (error) { throw new EditValidationError(error.message); }
+    if (/\.svg$/i.test(path) && typeof value === 'string' && !/<svg[\s>]/i.test(value)) {
+      throw new EditValidationError(`文件 ${path} 必须是包含 svg 标签的 SVG 文本。`);
     }
     if (path !== 'server.js' && typeof value === 'string' && bytes(value) > maxStaticFileBytes) {
       throw new EditValidationError(`文件 ${path} 有 ${bytes(value)} 字节，超过 ${maxStaticFileBytes} 字节上限。仅保留本任务需要的代码。`);
     }
-    if (existing && value === result[path]) continue;
+    if (existing && sameProjectFile(value, result[path])) continue;
     if ((typeof role === 'object' && !role.write.includes(path)) ||
         (role === 'backend' && path !== 'server.js') || (role === 'frontend' && path.toLowerCase() === 'server.js')) {
       throw new PublicError(422, '子 Agent 尝试修改分工范围之外的文件。');
@@ -299,7 +303,7 @@ function applyOutput(output, prior, read, role, unlimited = false) {
 }
 
 export function validateProjectFiles(result) {
-  if (!result['index.html']?.trim() || !result['server.js']?.trim()) {
+  if (['index.html', 'server.js'].some(path => typeof result[path] !== 'string' || !result[path].trim())) {
     throw new PublicError(422, '生成结果缺少可用的首页或后端入口。');
   }
   const names = Object.keys(result);
@@ -680,7 +684,7 @@ async function runBuild(config, prompt, files, completion, { maxTokens, onReason
           if (!session?.readFiles) return JSON.stringify({ error: '当前候选没有可读取的容器。请先对该候选执行 run_command。' });
           const read = await session.readFiles(args.workspacePaths);
           if (read.status !== 'passed') return JSON.stringify(read);
-          patch = { ...args, changes: read.changes };
+          patch = { ...args, changes: read.files };
         }
         const draft = mergeOutput(patch, parent, undefined, false, true);
         let candidate = args.base;

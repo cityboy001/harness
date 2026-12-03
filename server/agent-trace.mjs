@@ -47,7 +47,7 @@ const labels = {
   search_web: '联网搜索', read_web_page: '读取网页', ask_user: '询问用户', capture_preview: '截取项目预览',
   inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令',
   browser_operate: '操作浏览器',
-  inspect_source: '搜索和读取源码', edit_source: '修改源码'
+  inspect_source: '搜索和读取源码', edit_source: '修改源码', workspace_files: '操作项目文件'
 };
 
 function commandLabel(raw) {

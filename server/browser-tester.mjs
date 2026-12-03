@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshotsPerCall, maxWorkspaceArtifactBytes, maxWorkspaceArtifactsPerCall } from './generation-browser.mjs';
+import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshotsPerCall } from './generation-browser.mjs';
 import { maxWorkspaceSourceBytes } from './workspace-source.mjs';
+import { readWorkspaceFrames, writeWorkspaceFrame } from './workspace-wire.mjs';
 
 const unavailable = { status: 'unavailable', error: 'The isolated browser was unavailable for this attempt.' };
 const sessionUnavailable = { status: 'unavailable', error: '隔离任务容器已退出或连接已断开。' };
@@ -10,8 +11,6 @@ export function openBrowserSession(child, input, signal) {
   let closed = false;
   let unavailableResult = sessionUnavailable;
   let pending;
-  let chunks = [];
-  let size = 0;
   function close() {
     if (closed) return;
     closed = true;
@@ -28,8 +27,6 @@ export function openBrowserSession(child, input, signal) {
     clearTimeout(pending.timer);
     const { resolve } = pending;
     pending = undefined;
-    chunks = [];
-    size = 0;
     resolve(result);
   }
   child.on('error', close);
@@ -40,25 +37,16 @@ export function openBrowserSession(child, input, signal) {
     close();
   });
   child.stdin.on('error', close);
-  child.stdout.on('data', (chunk) => {
-    if (closed) return;
-    const newline = chunk.indexOf(10);
-    if (!pending || size + chunk.length > pending.outputLimit ||
-        (newline !== -1 && newline !== chunk.length - 1)) return close();
-    chunks.push(chunk);
-    size += chunk.length;
-    if (newline === -1) return;
-    try {
-      const result = JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
-      if (!['passed', 'failed', 'unavailable'].includes(result?.status)) return close();
+  async function readResults() {
+    for await (const result of readWorkspaceFrames(child.stdout, () => pending?.outputLimit ?? 0)) {
+      if (closed || !pending || !['passed', 'failed', 'unavailable'].includes(result?.status)) return close();
       finish(result);
-    } catch {
-      close();
     }
-  });
+  }
+  void readResults().catch(close);
   signal.addEventListener('abort', close, { once: true });
   if (signal.aborted) close();
-  if (!closed) child.stdin.write(JSON.stringify({ ...input, mode: input.mode ?? 'session' }) + '\n');
+  if (!closed) void writeWorkspaceFrame(child.stdin, { ...input, mode: input.mode ?? 'session' }).catch(close);
   let chain = Promise.resolve();
   function request(message, timeoutMs, outputLimit = sessionOutputLimit) {
     const job = chain.then(() => new Promise((resolve) => {
@@ -68,7 +56,7 @@ export function openBrowserSession(child, input, signal) {
         close();
       }, timeoutMs);
       pending = { resolve, outputLimit, timer };
-      child.stdin.write(JSON.stringify(message) + '\n');
+      void writeWorkspaceFrame(child.stdin, message).catch(close);
     }));
     chain = job.then(() => {}, () => {});
     return job;
@@ -78,16 +66,13 @@ export function openBrowserSession(child, input, signal) {
     get closed() { return closed; },
     ready() { return request({ op: 'ready' }, 20000); },
     runCommand(command, timeoutMs = 20000) { return request({ command, timeoutMs }, timeoutMs + 10000); },
-    snapshot() { return request({ op: 'snapshot' }, 20000, maxWorkspaceSourceBytes + 4096); },
+    snapshot() { return request({ op: 'snapshot' }, 20000, maxWorkspaceSourceBytes + 1024 * 1024); },
     // Source replies add paths, hashes and ranges to a full workspace snapshot.
     inspectSource(input) { return request({ op: 'inspect_source', input }, 15000, maxWorkspaceSourceBytes + 1024 * 1024); },
-    applySource(input) { return request({ op: 'apply_source', input }, 20000); },
+    applySource(input) { return request({ op: 'apply_source', input }, input.downloads?.length ? 35000 : 20000); },
     checkBackend(source) { return request({ op: 'check_backend', source }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
-    artifacts(paths) {
-      const outputLimit = maxWorkspaceArtifactsPerCall * Math.ceil(maxWorkspaceArtifactBytes / 3) * 4 + 4096;
-      return request({ op: 'artifacts', paths }, 20000, outputLimit);
-    },
+    imageFiles(paths) { return request({ op: 'image_files', paths }, 20000, maxWorkspaceSourceBytes + 1024 * 1024); },
     readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },
     writeFiles(files) { return request({ op: 'write_files', files }, 20000); },
     check(payload) { return request({ op: 'check', ...payload }, 50000); },
@@ -172,7 +157,7 @@ export function makeBrowserTester(launcher) {
           finish(unavailable);
         }
       });
-      child.stdin.end(JSON.stringify({ files, actions, ...context }));
+      void writeWorkspaceFrame(child.stdin, { files, actions, ...context }).then(() => child.stdin.end(), abort);
     });
   }
 

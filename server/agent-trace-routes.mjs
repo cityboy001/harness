@@ -47,7 +47,7 @@ export function registerAgentTraceRoutes(app, {
         .header("X-Content-Type-Options", "nosniff")
         .header("Cache-Control", "private, no-store")
         .type(artifact.mime)
-        .send(Buffer.from(artifact.data, "base64"));
+        .send(typeof artifact.data === "string" ? Buffer.from(artifact.data, "base64") : Buffer.from(artifact.data));
     },
   );
   route("GET", "/agent-errors", async (request) => {

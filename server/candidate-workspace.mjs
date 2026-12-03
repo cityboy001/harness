@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { constants } from "node:fs";
 import {
@@ -7,6 +8,7 @@ import {
   mkdtemp,
   open,
   readdir,
+  rename,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -21,14 +23,9 @@ import {
   previewRoute,
   previewSandbox,
   previewStorageUpdate,
+  loadPreviewAssets,
 } from "../src/preview-document.js";
 import { stopChromium } from "./candidate-chromium.mjs";
-import {
-  maxScreenshotBytes,
-  maxWorkspaceArtifactBytes,
-  maxWorkspaceArtifactMiB,
-  maxWorkspaceArtifactsPerCall,
-} from "./generation-browser.mjs";
 import { Guest } from "./preview.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import {
@@ -36,14 +33,18 @@ import {
   inspectWorkspaceSource,
   maxFullSourceBytes,
   maxWorkspaceSourceBytes,
+  validateSourceEditShape,
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
+import { describeProjectFiles, isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
+  maxWorkspaceImagesPerCall, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // This runs in the local preview's parent page. The project uses the same opaque iframe as the workbench.
-function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
+function mountCandidate(files, binaryFiles, srcdoc, sandbox, validateRoute, updateStorage, loadImages) {
   const page = decodeURIComponent(location.pathname.slice(1)) || "index.html";
   const storage = Object.assign(
     Object.create(null),
@@ -55,7 +56,8 @@ function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
   frame.setAttribute("sandbox", sandbox);
   window.builderPending = 0;
   window.builderNavigating = false;
-  frame.onload = () => {
+  frame.onload = async () => {
+    const images = await loadImages(binaryFiles, path => fetch('/__project_file?' + new URLSearchParams({ path })));
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = async ({ data }) => {
       if (!data || typeof data !== "object") return;
@@ -102,6 +104,7 @@ function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
         search: location.search,
         storage,
         files,
+        images,
       },
       "*",
       [port2],
@@ -112,6 +115,7 @@ function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
 
 function renderDocument(files, allowExternalImages) {
   const json = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
+  const visible = describeProjectFiles(files);
   return (
     '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style><body><iframe id="preview"></iframe>' +
@@ -119,11 +123,13 @@ function renderDocument(files, allowExternalImages) {
     mountCandidate +
     ")(" +
     [
-      json(files),
+      json(visible.files),
+      json(visible.binaryFiles),
       json(createPreviewDocument({ allowExternalImages })),
       json(previewSandbox),
       previewRoute.toString(),
       previewStorageUpdate.toString(),
+      loadPreviewAssets.toString(),
     ].join(",") +
     ")</script></body></html>"
   );
@@ -171,13 +177,12 @@ async function readProjectFile(root, name) {
     }
     const path = join(root, name);
     if (!(await lstat(path)).isFile()) throw new Error("仅支持读取普通文件。");
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      await readBoundedFile(path, maxFullSourceBytes),
-    );
+    if (!textProjectFile.test(name)) return await readBoundedFile(path, maxWorkspaceSourceBytes);
+    return utf8.decode(await readBoundedFile(path, maxFullSourceBytes));
   } catch (error) {
     if (error.code === "ENOENT") return null;
     if (error.message === "文件超过大小限制。")
-      throw new Error("源码文件超过 3MB，不能整文件读取。");
+      throw new Error("项目文件超过单文件大小限制。");
     throw error;
   }
 }
@@ -208,8 +213,8 @@ async function publicFiles(root, { bounded = false } = {}) {
         if (source !== null) {
           if (
             bounded &&
-            (++count > 256 ||
-              (size += Buffer.byteLength(source)) > maxFullSourceBytes * 4)
+            (++count > maxWorkspaceFiles ||
+              (size += projectFileSize(source)) > maxWorkspaceSourceBytes)
           ) {
             throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
           }
@@ -220,6 +225,50 @@ async function publicFiles(root, { bounded = false } = {}) {
   }
   await walk("", 0);
   return files;
+}
+
+async function writeProjectFile(root, name, content) {
+  if (!projectPath.test(name)) throw new Error("项目文件路径不合法。");
+  if (!(await lstat(root)).isDirectory()) throw new Error("项目根目录必须是普通目录。");
+  let folder = root;
+  const parts = name.split('/');
+  for (const part of parts.slice(0, -1)) {
+    folder = join(folder, part);
+    await mkdir(folder).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    if (!(await lstat(folder)).isDirectory()) throw new Error("项目路径必须是普通目录。");
+  }
+  const path = join(folder, parts.at(-1));
+  const existing = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (existing && !existing.isFile()) throw new Error("仅支持修改普通文件。");
+  if (content === null) await rm(path);
+  else {
+    const temporary = join(folder, '.write-' + randomUUID());
+    try {
+      await writeFile(temporary, content, { flag: 'wx', mode: existing && (existing.mode & 0o777) });
+      await rename(temporary, path);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+}
+
+async function downloadProjectFile({ url, path }) {
+  const text = textProjectFile.test(path);
+  const limit = text ? maxFullSourceBytes : maxWorkspaceSourceBytes;
+  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  if (!response.ok || Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(path + (response.ok ? ' 超过单文件大小限制。' : ' 下载失败，HTTP ' + response.status + '。'));
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    if (size > limit) throw new Error(path + ' 超过单文件大小限制。');
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  return [path, text ? utf8.decode(bytes) : bytes];
 }
 
 async function startListening(server) {
@@ -348,9 +397,9 @@ export async function createCandidateWorkspace(
   const directory = await mkdtemp(join(tmpdir(), "builder-candidate-"));
   const volume = persistentDirectory ?? directory;
   const root = join(volume, "project");
-  const shots = join(volume, "shots");
   const databaseFile = join(volume, "data.sqlite");
   const initialized = join(volume, ".initialized");
+  const nativeFiles = join(volume, '.native-files');
   let setup = true;
   let setupBackend = true;
   let guest, server, env;
@@ -362,10 +411,7 @@ export async function createCandidateWorkspace(
     const files = await publicFiles(root, { bounded: true });
     const backend = await readProjectFile(root, "server.js");
     if (backend !== null) files["server.js"] = backend;
-    if (
-      Object.keys(files).length > 256 ||
-      Buffer.byteLength(JSON.stringify(files)) > maxWorkspaceSourceBytes
-    ) {
+    if (!workspaceSnapshotFits(files)) {
       throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
     }
     return files;
@@ -442,6 +488,19 @@ export async function createCandidateWorkspace(
     if (url.pathname === "/__request" && req.method === "POST") {
       return res.end(JSON.stringify(await dispatch(await inputBody(req))));
     }
+    if (url.pathname === '/__project_file' && req.method === 'GET') {
+      const name = url.searchParams.get('path');
+      if (name && projectPath.test(name) && !textProjectFile.test(name)) {
+        const bytes = await readProjectFile(root, name);
+        if (bytes) {
+          res.setHeader('Content-Type', projectFileMime(name));
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.end(bytes);
+        }
+      }
+      res.statusCode = 404;
+      return res.end();
+    }
     if (url.pathname.startsWith("/api/")) {
       const { status, body } = await dispatch({
         method: req.method,
@@ -458,7 +517,7 @@ export async function createCandidateWorkspace(
       name.endsWith(".html") &&
       projectPath.test(name)
     ) {
-      const visible = await publicFiles(root);
+      const visible = await publicFiles(root, { bounded: true });
       if (Object.hasOwn(visible, name)) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.end(renderDocument(visible, Boolean(persistentDirectory)));
@@ -478,18 +537,24 @@ export async function createCandidateWorkspace(
     if (setup) {
       if (persistentDirectory) {
         await rm(root, { recursive: true, force: true });
-        await rm(shots, { recursive: true, force: true });
         await rm(databaseFile, { force: true });
       }
       await mkdir(root);
-      await mkdir(shots);
     }
     for (const [name, content] of Object.entries(setup ? (files ?? {}) : {})) {
-      if (!projectPath.test(name) || typeof content !== "string")
+      if (!projectPath.test(name) || !(typeof content === "string" || isBinaryFile(content)))
         throw new Error("候选文件格式错误。");
-      const destination = join(root, name);
-      await mkdir(dirname(destination), { recursive: true });
-      await writeFile(destination, content);
+      await writeProjectFile(root, name, legacyBitmapBytes(name, content) ?? content);
+    }
+    if (persistentDirectory && (setup || !(await lstat(nativeFiles).catch(error => { if (error.code !== 'ENOENT') throw error; })))) {
+      if (!setup) {
+        for (const [name, bytes] of Object.entries(await publicFiles(root, { bounded: true }))) {
+          if (!legacyBitmapPath.test(name) || !isBinaryFile(bytes)) continue;
+          const decoded = legacyBitmapBytes(name, bytes.toString('latin1'));
+          if (decoded) await writeProjectFile(root, name, decoded);
+        }
+      }
+      await writeFile(nativeFiles, '');
     }
     if (setup && database !== undefined && database !== null) {
       if (typeof database !== "string" || database.length > 24 * 1024 * 1024)
@@ -567,7 +632,6 @@ export async function createCandidateWorkspace(
       NODE_PATH: fileURLToPath(new URL("../node_modules", import.meta.url)),
       PROJECT_URL: url + "/" + (page || "index.html"),
       DATABASE: databaseFile,
-      SHOTS: shots,
       CDP: cdp,
       CHROMIUM: executablePath || chromium.executablePath(),
       BROWSER_CTL: fileURLToPath(
@@ -587,19 +651,16 @@ export async function createCandidateWorkspace(
         cdp,
         chromium: env.CHROMIUM,
         browserControl: env.BROWSER_CTL,
-        screenshots: shots,
       }),
       async writeFiles(next) {
         if (!next || typeof next !== "object" || Array.isArray(next))
           throw new Error("候选文件格式错误。");
         const keep = new Set();
         for (const [name, content] of Object.entries(next)) {
-          if (!projectPath.test(name) || typeof content !== "string")
+          if (!projectPath.test(name) || !(typeof content === "string" || isBinaryFile(content)))
             throw new Error("候选文件格式错误。");
           keep.add(name);
-          const destination = join(root, name);
-          await mkdir(dirname(destination), { recursive: true });
-          await writeFile(destination, content);
+          await writeProjectFile(root, name, legacyBitmapBytes(name, content) ?? content);
         }
         async function prune(prefix, depth) {
           for (const entry of await readdir(join(root, prefix), {
@@ -626,18 +687,23 @@ export async function createCandidateWorkspace(
         if (next["server.js"] !== undefined) await loadBackend();
       },
       async applySource(input) {
-        const diff = applySourceEdits(await snapshotFiles(), input);
+        validateSourceEditShape(input);
+        const previous = await snapshotFiles();
+        const downloads = new Map(await Promise.all((input.downloads ?? []).map(downloadProjectFile)));
+        const diff = applySourceEdits(previous, input, downloads);
         const written = [];
-        for (const [name, value] of Object.entries(diff)) {
-          const destination = join(root, name);
-          if (value === null) await rm(destination);
-          else {
-            await mkdir(dirname(destination), { recursive: true });
-            await writeFile(destination, value);
+        try {
+          const entries = Object.entries(diff);
+          // Delete first so case-only moves work on both Windows and Linux.
+          for (const [name, value] of [...entries.filter(([, value]) => value === null), ...entries.filter(([, value]) => value !== null)]) {
+            await writeProjectFile(root, name, value);
+            written.push(name);
           }
-          written.push(name);
+          if (Object.hasOwn(diff, "server.js")) await loadBackend();
+        } catch (error) {
+          for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
+          throw error;
         }
-        if (Object.hasOwn(diff, "server.js")) await loadBackend();
         return { status: "passed", files: written };
       },
       async readFiles(paths) {
@@ -647,12 +713,12 @@ export async function createCandidateWorkspace(
         let size = 0;
         for (const name of new Set(paths)) {
           const source = await readProjectFile(root, name);
-          size += Buffer.byteLength(source ?? "");
+          size += projectFileSize(source ?? "");
           if (size > 1024 * 1024)
             throw new Error("读取超过 1 MB，请分批保存。");
           changes[name] = source;
         }
-        return { status: "passed", changes };
+        return { status: "passed", files: changes };
       },
       async snapshot() {
         return { status: "passed", files: await snapshotFiles() };
@@ -699,91 +765,27 @@ export async function createCandidateWorkspace(
           await rm(temporary, { recursive: true, force: true });
         }
       },
-      async artifacts(paths) {
-        if (
-          !Array.isArray(paths) ||
-          !paths.length ||
-          paths.length > maxWorkspaceArtifactsPerCall
-        )
-          throw new Error("每次可导出 1 至 3 个文件。");
-        const files = [];
-        for (const path of new Set(paths)) {
-          if (
-            typeof path !== "string" ||
-            !/^shots\/(?:[\w-]{1,64}\/)*[\w-]{1,64}\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(
-              path,
-            )
-          ) {
-            throw new Error(
-              "请指定 shots/ 下可导出的图片、文本、JSON、CSV 或 PDF。",
-            );
-          }
-          let directory = volume;
-          const parts = path.split("/");
-          for (const part of parts.slice(0, -1)) {
-            directory = join(directory, part);
-            if (!(await lstat(directory)).isDirectory())
-              throw new Error("导出路径必须是普通目录。");
-          }
-          const target = join(directory, parts.at(-1));
-          const stat = await lstat(target).catch((error) => {
-            if (error.code === "ENOENT")
-              throw new Error("找不到产物 " + path + "，请先写入 $SHOTS。");
-            throw error;
-          });
-          if (!stat.isFile()) throw new Error("只能导出普通文件。");
-          if (stat.size > maxWorkspaceArtifactBytes)
-            throw new Error(
-              path +
-                " 有 " +
-                stat.size +
-                ` 字节，超过单文件 ${maxWorkspaceArtifactMiB} MiB 上限。请只缩小这一个文件。`,
-            );
-          const bytes = await readBoundedFile(
-            target,
-            maxWorkspaceArtifactBytes,
-          );
-          if (bytes.toString("ascii", 0, 16) === "SQLite format 3\0")
-            throw new Error("测试数据库不能导出。");
-          files.push({ path, data: bytes.toString("base64") });
-        }
+      async imageFiles(paths) {
+        if (!Array.isArray(paths) || !paths.length || paths.length > maxWorkspaceImagesPerCall)
+          throw new Error("每次可查看 1 至 3 张项目图片。");
+        const files = Object.fromEntries(await Promise.all([...new Set(paths)].map(async path => {
+          if (typeof path !== 'string' || !projectFileMime(path).startsWith('image/'))
+            throw new Error('请指定项目内的图片路径。');
+          const bytes = await readProjectFile(root, path);
+          if (!bytes) throw new Error('找不到图片 ' + path + '。');
+          return [path, bytes];
+        })));
+        if (Object.values(files).reduce((total, value) => total + value.length, 0) > maxWorkspaceSourceBytes)
+          throw new Error('本批图片超过工作区大小限制。');
         return { status: "passed", files };
       },
       async runCommand(command, timeoutMs) {
         if (typeof command !== "string" || !command.trim())
           throw new Error("请提供非空 shell 字符串。");
-        if (persistentDirectory) {
-          const limit = Number.isInteger(timeoutMs)
-            ? Math.min(Math.max(timeoutMs, 100), 60000)
-            : 20000;
-          return executeShell(command, root, env, limit);
-        }
-        await rm(shots, { recursive: true, force: true });
-        await mkdir(shots);
-        const result = await executeShell(command, root, env);
-        const screenshots = [];
-        for (const entry of await readdir(shots, { withFileTypes: true }).catch(
-          () => [],
-        )) {
-          if (!entry.isFile() || !entry.name.endsWith(".png")) continue;
-          const image = await readBoundedFile(
-            join(shots, entry.name),
-            maxScreenshotBytes,
-          );
-          if (
-            image.length < 24 ||
-            !image.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
-          )
-            continue;
-          screenshots.push({
-            mimeType: "image/png",
-            data: image.toString("base64"),
-            width: image.readUInt32BE(16),
-            height: image.readUInt32BE(20),
-          });
-          if (screenshots.length === 4) break;
-        }
-        return { ...result, ...(screenshots.length && { screenshots }) };
+        const limit = persistentDirectory && Number.isInteger(timeoutMs)
+          ? Math.min(Math.max(timeoutMs, 100), 60000)
+          : 20000;
+        return executeShell(command, root, env, limit);
       },
     };
   } catch (error) {

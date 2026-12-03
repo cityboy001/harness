@@ -15,8 +15,12 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
   let projectVersion = 0;
   let previewRequestVersion = 0;
 
-  const fileNames = computed(() => Object.keys(source.value?.files ?? {}).sort());
+  const fileNames = computed(() => [...Object.keys(source.value?.files ?? {}), ...Object.keys(source.value?.binaryFiles ?? {})].sort());
   const sourceText = computed(() => source.value?.files[sourceFile.value] ?? '');
+  const binaryFile = computed(() => source.value?.binaryFiles?.[sourceFile.value]);
+  const binaryFileUrl = computed(() => binaryFile.value && source.value && project.value
+    ? './api/projects/' + project.value.id + '/preview/file?' + new URLSearchParams({ revision: source.value.revision, path: sourceFile.value })
+    : undefined);
   const sourceLineNumbers = computed(() => sourceText.value.split(/\r\n|\n|\r/).map((_, index) => index + 1).join('\n'));
 
   function clearPreview() {
@@ -58,7 +62,7 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
       const result = await api<Revision>('projects/' + id + '/source');
       if (token !== projectVersion) return;
       source.value = result;
-      if (!Object.hasOwn(result.files, sourceFile.value)) sourceFile.value = 'index.html';
+      if (!fileNames.value.includes(sourceFile.value)) sourceFile.value = 'index.html';
     } catch (error) {
       if (token === projectVersion) workspaceError.value = message(error);
     }
@@ -96,7 +100,7 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
   }
 
   return {
-    tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers,
+    tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
     preview, previewReload, previewError, starting,
     loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
   };

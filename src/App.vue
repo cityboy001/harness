@@ -99,7 +99,7 @@ const {
 });
 
 const {
-  tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers,
+  tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
   preview, previewReload, previewError, starting,
   loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
 } = useWebsitePreview(currentProject, workspaceError);
@@ -1037,7 +1037,11 @@ onUnmounted(() => {
           </nav>
           <section class="source-editor" aria-label="源码查看器">
             <header class="source-file-heading"><FileCode2 :size="15" aria-hidden="true" /><span>{{ sourceFile }}</span></header>
-            <div :key="sourceFile" class="source-scroll" tabindex="0" aria-label="只读源码">
+            <div v-if="binaryFile" class="source-file-heading">
+              <span>{{ binaryFile.mime }} · {{ binaryFile.bytes.toLocaleString() }} 字节</span>
+              <a :href="binaryFileUrl" download>下载文件</a>
+            </div>
+            <div v-else :key="sourceFile" class="source-scroll" tabindex="0" aria-label="只读源码">
               <span class="source-gutter" aria-hidden="true">{{ sourceLineNumbers }}</span>
               <pre><code>{{ sourceText }}</code></pre>
             </div>

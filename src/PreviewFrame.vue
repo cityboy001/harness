@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue';
 import { api, ApiError, type Revision, type WebsiteSelection } from './api';
-import { createPreviewDocument, previewRoute, previewSandbox, previewStorageUpdate } from './preview-document.js';
+import { createPreviewDocument, loadPreviewAssets, previewRoute, previewSandbox, previewStorageUpdate } from './preview-document.js';
 
 const props = defineProps<{ requestPath: string; value: Revision; anonymous?: boolean }>();
 const emit = defineEmits<{ expired: []; reference: [selection: WebsiteSelection] }>();
@@ -12,11 +12,12 @@ let channel: MessagePort | undefined;
 
 const srcdoc = createPreviewDocument({ allowExternalImages: true });
 
-function openFrame() {
+async function openFrame() {
   channel?.close();
   const { port1, port2 } = new MessageChannel();
   channel = port1;
   const attachedRoute = route.value;
+  const version = props.value;
   let active = 0;
   port1.onmessage = async ({ data }) => {
     if (channel !== port1 || !data || typeof data !== 'object') return;
@@ -54,11 +55,16 @@ function openFrame() {
       active--;
     }
   };
+  const assetsPath = props.requestPath.replace(/\/request$/, '/file');
+  const images = await loadPreviewAssets(version.binaryFiles, path => fetch(new URL('./api/' + assetsPath + '?' +
+    new URLSearchParams({ revision: version.revision, path }), location.href),
+  { credentials: props.anonymous ? 'omit' : 'same-origin' }));
+  if (channel !== port1) { port2.close(); return; }
   frame.value?.contentWindow?.postMessage({ type: 'builder-preview', ...attachedRoute, storage,
-    files: { ...props.value.files }, references: !props.anonymous }, '*', [port2]);
+    files: { ...version.files }, images, references: !props.anonymous }, '*', [port2]);
 }
 
-onBeforeUnmount(() => channel?.close());
+onBeforeUnmount(() => { channel?.close(); channel = undefined; });
 </script>
 
 <template>

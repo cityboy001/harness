@@ -208,7 +208,8 @@ export interface ChatAttachment {
   thumbnail?: string | null;
   image_mime?: string | null;
 }
-export interface Revision { revision: string; version: number; files: Record<string, string> }
+export interface ProjectBinaryFile { bytes: number; mime: string }
+export interface Revision { revision: string; version: number; files: Record<string, string>; binaryFiles?: Record<string, ProjectBinaryFile> }
 export interface SharedRevision extends Revision { name: string }
 export interface ShareLink { url: string; expires: number; version: number; current: boolean }
 

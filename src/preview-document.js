@@ -16,6 +16,20 @@ export function previewStorageUpdate(storage, data) {
       (Object.hasOwn(storage, data.key) || Object.keys(storage).length < 12)) storage[data.key] = data.value;
 }
 
+export async function loadPreviewAssets(binaryFiles, fetchFile) {
+  const assets = Object.create(null);
+  const paths = Object.keys(binaryFiles ?? {}).filter(path => /^(?:image|font)\//.test(binaryFiles[path].mime));
+  for (let start = 0; start < paths.length; start += 6) {
+    await Promise.all(paths.slice(start, start + 6).map(async path => {
+      try {
+        const response = await fetchFile(path);
+        if (response.ok) assets[path] = await response.blob();
+      } catch { /* Allow the page to open when a requested asset is unavailable. */ }
+    }));
+  }
+  return assets;
+}
+
 // The opaque frame receives only public project files. Platform requests stay in the parent.
 function frameHost(nonce) {
   window.addEventListener('message', function init(event) {
@@ -23,6 +37,8 @@ function frameHost(nonce) {
     window.removeEventListener('message', init);
     const port = event.ports[0];
     const files = event.data.files;
+    const assetFiles = event.data.images ?? {};
+    const objectUrls = new Map();
     const activePage = event.data.page;
     const pathBase = 'https://preview.invalid/' + activePage + event.data.search;
     let sequence = 0;
@@ -80,33 +96,28 @@ function frameHost(nonce) {
         port.postMessage({ type: 'request', id, method, path: url.pathname, query: Object.fromEntries(url.searchParams), body });
       });
     };
-    function asset(value) {
+    function asset(value, base = pathBase) {
       try {
-        const url = new URL(value, pathBase);
+        const url = new URL(value, base);
         return url.origin === 'https://preview.invalid' ? decodeURIComponent(url.pathname.slice(1)) : '';
       } catch {
         return '';
       }
     }
-    const rasterMime = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
-    function projectImage(value) {
-      const name = asset(value);
-      const file = files[name];
-      if (!name || typeof file !== 'string') return '';
-      const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
-      if (ext === 'svg') {
-        return /<svg[\s>]/i.test(file) ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(file) : '';
+    function projectImage(value, base = pathBase) {
+      const name = asset(value, base);
+      if (Object.hasOwn(assetFiles, name) && assetFiles[name] instanceof Blob) {
+        if (!objectUrls.has(name)) objectUrls.set(name, URL.createObjectURL(assetFiles[name]));
+        return objectUrls.get(name);
       }
-      const mime = rasterMime[ext];
-      if (!mime) return '';
-      const body = file.trim().replace(/\s/g, '');
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body) || body.length % 4 === 1) return '';
-      return 'data:' + mime + ';base64,' + body;
+      const file = files[name];
+      return /\.svg$/i.test(name) && typeof file === 'string' && /<svg[\s>]/i.test(file)
+        ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(file) : '';
     }
-    function rewriteCss(css) {
+    function rewriteCss(css, base = pathBase) {
       if (typeof css !== 'string') return css;
       return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, _quote, raw) => {
-        const data = projectImage(raw);
+        const data = projectImage(raw, base);
         return data ? 'url("' + data + '")' : match;
       });
     }
@@ -132,8 +143,8 @@ function frameHost(nonce) {
     const styles = Array.from(documentData.querySelectorAll('style')).map((style) => rewriteCss(style.textContent));
     for (const node of documentData.querySelectorAll('style, link')) {
       if (node.tagName === 'LINK' && node.getAttribute('rel') === 'stylesheet') {
-        const css = files[asset(node.getAttribute('href') || '')];
-        if (typeof css === 'string') styles.push(rewriteCss(css));
+        const name = asset(node.getAttribute('href') || '');
+        if (name && typeof files[name] === 'string') styles.push(rewriteCss(files[name], 'https://preview.invalid/' + name));
       }
       node.remove();
     }
@@ -241,10 +252,10 @@ function frameHost(nonce) {
 
 export function createPreviewDocument({ allowExternalImages = false } = {}) {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(18)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-  const imageSources = allowExternalImages ? 'data: https:' : 'data:';
+  const imageSources = allowExternalImages ? 'data: https: blob:' : 'data: blob:';
   return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<meta name="referrer" content="no-referrer">' +
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'nonce-' + nonce +
-    '\'; style-src \'unsafe-inline\'; img-src ' + imageSources + '; font-src data:; form-action \'none\'; base-uri \'none\'">' +
+    '\'; style-src \'unsafe-inline\'; img-src ' + imageSources + '; font-src data: blob:; form-action \'none\'; base-uri \'none\'">' +
     '<body><script nonce="' + nonce + '">(' + frameHost.toString() + ')(' + JSON.stringify(nonce) + ');<\/script></body></html>';
 }

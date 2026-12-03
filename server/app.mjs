@@ -17,7 +17,7 @@ import { registerModelRoutes } from "./model-routes.mjs";
 import { chatCompletion, PublicError, retryModelCompletion } from "./models.mjs";
 import { closePptBrowser } from "./ppt-browser.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
-import { readBrowserFiles } from "./preview-files.mjs";
+import { describeProjectFiles, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import { makePreviews } from "./preview.mjs";
 import { readTextField } from "./request-fields.mjs";
@@ -253,6 +253,15 @@ export async function createApp(config) {
       item.active_revision,
     );
   }
+  function sendProjectBinary(reply, path, version, messageId) {
+    const bytes = typeof path === 'string' && projectFilePath.test(path)
+      ? store.readProjectBinary(version.files, path, version.id, messageId) : null;
+    if (!bytes) throw new PublicError(404, '找不到该版本的文件。');
+    return reply.header('Cache-Control', 'private, no-store')
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Disposition', 'attachment; filename="' + path.split('/').at(-1) + '"')
+      .type(projectFileMime(path)).send(bytes);
+  }
   const shareProject = (row) => ({
     id: "share:" + row.id,
     user_id: row.id,
@@ -378,6 +387,7 @@ export async function createApp(config) {
       id: saved.id,
       key,
       files: saved.files,
+      messageId: saved.message_id,
       baseRevision: item.active_revision,
     };
     const current = { ...item, id: key, active_revision: draft.id };
@@ -666,7 +676,7 @@ export async function createApp(config) {
     return {
       revision: rev.id,
       version: rev.version,
-      files: JSON.parse(rev.files),
+      ...describeProjectFiles(JSON.parse(rev.files), { includeBackend: true }),
     };
   });
   route("GET", "/projects/:id/data", async (request) => {
@@ -730,7 +740,7 @@ export async function createApp(config) {
       return {
         revision: draft.id,
         version: 0,
-        files: readBrowserFiles(draft.files),
+        ...describeProjectFiles(JSON.parse(draft.files)),
       };
     }
     const rev = revision(item);
@@ -738,8 +748,17 @@ export async function createApp(config) {
     return {
       revision: rev.id,
       version: rev.version,
-      files: readBrowserFiles(rev.files),
+      ...describeProjectFiles(JSON.parse(rev.files)),
     };
+  });
+  route('GET', '/projects/:id/preview/file', async (request, reply) => {
+    const item = ownedProject(request);
+    const { revision: expected, path } = request.query;
+    const draft = activeDraft(item);
+    if (draft && expected === draft.id) return sendProjectBinary(reply, path, draft, draft.messageId);
+    const current = revision(item);
+    if (expected !== current.id) throw new PublicError(409, '项目版本已更新，请刷新。');
+    return sendProjectBinary(reply, path, current);
   });
   route("POST", "/projects/:id/preview/request", async (request) => {
     const item = ownedProject(request);
@@ -818,8 +837,14 @@ export async function createApp(config) {
       name: row.name,
       revision: row.id,
       version: row.version,
-      files: readBrowserFiles(row.files),
+      ...describeProjectFiles(JSON.parse(row.files)),
     };
+  });
+  route('GET', '/shares/:token/file', async (request, reply) => {
+    reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    const row = publicShare(request.params.token);
+    if (request.query.revision !== row.id) throw new PublicError(409, '分享版本已更新。');
+    return sendProjectBinary(reply, request.query.path, { id: row.revision_id, files: row.files });
   });
   route("POST", "/shares/:token/request", async (request) => {
     limit("share-guest:" + request.ip, 240, 60000);

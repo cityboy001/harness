@@ -1,0 +1,71 @@
+export const projectFilePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-][a-z0-9_.-]{0,78}\.[a-z0-9]{1,12}$/i;
+export const maxWorkspaceFiles = 256;
+export const maxTextFileBytes = 3 * 1024 * 1024;
+export const maxWorkspaceFileBytes = 12 * 1024 * 1024;
+export const maxWorkspaceImagesPerCall = 3;
+export const textProjectFile = /\.(?:html|css|js|mjs|json|svg|txt|md|csv)$/i;
+export const legacyBitmapPath = /\.(?:png|jpe?g|webp|gif)$/i;
+
+const assetTypes = new Map([
+  ['avif', 'image/avif'], ['bmp', 'image/bmp'], ['gif', 'image/gif'], ['ico', 'image/x-icon'], ['jpeg', 'image/jpeg'],
+  ['jpg', 'image/jpeg'], ['png', 'image/png'], ['webp', 'image/webp'],
+  ['woff', 'font/woff'], ['woff2', 'font/woff2'], ['pdf', 'application/pdf'],
+]);
+
+export const isBinaryFile = value => Buffer.isBuffer(value);
+export const projectFileSize = value => typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
+export const projectFileMime = path => assetTypes.get(path.slice(path.lastIndexOf('.') + 1).toLowerCase()) ?? 'application/octet-stream';
+export const sameProjectFile = (before, after) => before === after ||
+  isBinaryFile(before) && isBinaryFile(after) && before.equals(after);
+
+export function workspaceSnapshotFits(files) {
+  const entries = Object.entries(files);
+  if (entries.length > maxWorkspaceFiles) return false;
+  const text = Object.fromEntries(entries.filter(([, value]) => typeof value === 'string'));
+  const binaryBytes = entries.filter(([, value]) => isBinaryFile(value))
+    .reduce((total, [, value]) => total + value.length, 0);
+  return Buffer.byteLength(JSON.stringify(text)) + binaryBytes <= maxWorkspaceFileBytes;
+}
+
+// Older versions stored bitmap bytes in the text manifest and on disk as Base64.
+export function legacyBitmapBytes(path, content) {
+  if (!legacyBitmapPath.test(path) || typeof content !== 'string') return null;
+  const encoded = content.replace(/\s/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 === 1) return null;
+  return Buffer.from(encoded, 'base64');
+}
+
+export function encodeProjectFiles(files) {
+  const binaries = [];
+  const manifest = Object.fromEntries(Object.entries(files).map(([path, content]) => {
+    const bytes = isBinaryFile(content) ? content : legacyBitmapBytes(path, content);
+    if (!bytes) return [path, content];
+    binaries.push([path, bytes]);
+    return [path, { bytes: bytes.length }];
+  }));
+  return { manifest: JSON.stringify(manifest), binaries };
+}
+
+export function decodeProjectFiles(manifest, readBinaries) {
+  const files = JSON.parse(manifest);
+  const binaries = Object.values(files).some(value => typeof value !== 'string') ? readBinaries() : new Map();
+  return Object.fromEntries(Object.entries(files).map(([path, content]) => {
+    if (typeof content === 'string') return [path, legacyBitmapBytes(path, content) ?? content];
+    const bytes = binaries.get(path);
+    if (!bytes || bytes.byteLength !== content?.bytes) throw new Error('项目二进制文件缺失：' + path);
+    return [path, Buffer.from(bytes)];
+  }));
+}
+
+export function describeProjectFiles(files, { includeBackend = false } = {}) {
+  const text = [];
+  const binary = [];
+  for (const [path, content] of Object.entries(files)) {
+    if (path === 'server.js' && !includeBackend) continue;
+    const bytes = isBinaryFile(content) ? content.length
+      : typeof content === 'string' ? legacyBitmapBytes(path, content)?.length : content?.bytes;
+    if (Number.isSafeInteger(bytes)) binary.push([path, { bytes, mime: projectFileMime(path) }]);
+    else if (typeof content === 'string') text.push([path, content]);
+  }
+  return { files: Object.fromEntries(text), binaryFiles: Object.fromEntries(binary) };
+}

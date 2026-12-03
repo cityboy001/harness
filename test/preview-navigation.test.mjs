@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { createPreviewDocument, previewRoute } from '../src/preview-document.js';
 
 test('interactive previews opt into HTTPS images while offline browser acceptance keeps its policy', () => {
-  assert.match(createPreviewDocument(), /img-src data:;/);
+  assert.match(createPreviewDocument(), /img-src data: blob:;/);
   const preview = createPreviewDocument({ allowExternalImages: true });
-  assert.match(preview, /img-src data: https:;/);
+  assert.match(preview, /img-src data: https: blob:;/);
   assert.match(preview, /default-src 'none'/);
   assert.match(preview, /name="referrer" content="no-referrer"/);
 });

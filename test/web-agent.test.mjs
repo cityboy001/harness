@@ -5,9 +5,11 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { createCanvas } from '@napi-rs/canvas';
 import { createApp } from '../server/app.mjs';
 import { browserTest, createBrowserOperations } from '../server/browser-runner.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
@@ -15,7 +17,7 @@ import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { readCompletionStream } from '../server/models.mjs';
-import { applySourceEdits, parseSourceEditArguments, sourceSearchExample, validateSourceInspection } from '../server/workspace-source.mjs';
+import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -28,6 +30,8 @@ const checks = { page: 'index.html', actions: [
 const call = (name, input) => ({ message: { tool_calls: [
   { id: 'model-' + name, type: 'function', function: { name, arguments: JSON.stringify(input) } }
 ] } });
+const readFiles = input => call('workspace_files', { operation: 'read', ...input });
+const writeFiles = input => call('workspace_files', { operation: 'write', ...input });
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
 
@@ -50,7 +54,7 @@ test('plan completion batches contiguous steps atomically and reuses browser evi
         case 0: return call('update_plan', { steps });
         case 1:
           assert.match(messages[0].content, /当前计划节点 edit.*checked edit/);
-          return call('edit_source', { edits: [{ path: 'index.html', before: 'Save', after: 'Saved' }] });
+          return writeFiles({ edits: [{ path: 'index.html', before: 'Save', after: 'Saved' }] });
         case 2: return call('run_command', { checks });
         case 3: {
           evidence = lastTool(messages).evidenceCallIds;
@@ -127,8 +131,8 @@ test('the agent reuses source searches and runs the same backend regression befo
       publish(next) { assert.equal(next['server.js'], fixed); return 'fixed-revision'; },
       complete(messages) {
         switch (turn++) {
-          case 0: return call('inspect_source', {});
-          case 1: return call('inspect_source', { search: { terms: ['handle'], contextLines: 1 } });
+          case 0: return readFiles({});
+          case 1: return readFiles({ search: { terms: ['handle'], contextLines: 1 } });
           case 2:
             assert.equal(lastTool(messages).redundantSourceRead, true);
             assert.deepEqual(lastTool(messages).matches[0].locations, [{ path: 'server.js', line: 1 }]);
@@ -309,9 +313,9 @@ test('web agent batches source lookups and keeps older source out of model histo
       let response;
       switch (turn++) {
         case 0:
-          assert.ok(messages[0].content.includes(sourceSearchExample));
-          assert.ok(tools.find(tool => tool.function.name === 'inspect_source').function.description.includes(sourceSearchExample));
-          response = call('inspect_source', {
+          assert.match(messages[0].content, /workspace_files/);
+          assert.ok(tools.find(tool => tool.function.name === 'workspace_files').function.description.includes(sourceSearchExample));
+          response = readFiles({
             search: { terms: ['brand', '@media'] },
             contextLines: 1,
             reads: [{ path: 'css/app.css', startLine: 2, endLine: 4 }, { path: 'css/app.css', startLine: 3, endLine: 5 }]
@@ -326,14 +330,14 @@ test('web agent batches source lookups and keeps older source out of model histo
           assert.equal(css.snippets[0].startLine, 1);
           assert.equal(css.snippets[0].endLine, 7);
           assert.match(messages[0].content, /CURRENT_SOURCE_/);
-          response = call('inspect_source', { reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
+          response = readFiles({ reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
           break;
         }
         case 2:
           assert.equal(lastTool(messages).reusedSource, true);
           assert.match(text, /CURRENT_SOURCE_/);
           assert.match(text, /color: blue/);
-          response = call('inspect_source', { reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
+          response = readFiles({ reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
           break;
         case 3:
           assert.match(messages[0].content, /正在从重复读取循环恢复/);
@@ -363,7 +367,7 @@ test('web agent batches source lookups and keeps older source out of model histo
   assert.equal(totals.avoidedSourceLines, 14);
   assert.ok(totals.historyBytesOmitted > 4000);
   assert.ok(totals.toolOutputBytes > 2300);
-  assert.match(trace.find(event => event.name === 'inspect_source' && event.state === 'complete').result, /CURRENT_SOURCE_/);
+  assert.match(trace.find(event => event.name === 'workspace_files' && event.state === 'complete').result, /CURRENT_SOURCE_/);
   assert.match(trace.find(event => event.name === 'run_command').arguments, /COMMAND_BODY_MARKER/);
   const longFile = await workspace.inspectSource({ reads: [{ path: 'long.js' }] });
   assert.equal(longFile.files[0].snippets[0].content, files['long.js']);
@@ -392,11 +396,11 @@ test('full project reads stay available after browser operations and refresh aft
     openWorkspace: () => ({ ...workspace, browse: () => ({ status: 'passed' }), async stop() {}, async remove() {} }),
     verifyBrowser: (_files, steps) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })) }),
     publish: async next => { assert.equal(next['app.css'], 'h1{color:red}'); return 'test-revision'; },
-    onToolEvent(event) { if (event.name === 'inspect_source' && event.state === 'complete') pinnedRead = JSON.parse(event.result); },
+    onToolEvent(event) { if (event.name === 'workspace_files' && event.state === 'complete') pinnedRead = JSON.parse(event.result); },
     complete(messages) {
       const system = messages[0].content;
       switch (turn++) {
-        case 0: return call('inspect_source', {});
+        case 0: return readFiles({});
         case 1:
           assert.deepEqual(Object.fromEntries(pinnedRead.files.map(file => [file.path, file.snippets[0].content])), files);
           assert.match(system, /甲{12000}/);
@@ -408,12 +412,12 @@ test('full project reads stay available after browser operations and refresh aft
         case 3:
           assert.match(system, /h1\{color:red\}/);
           assert.deepEqual(lastTool(messages).updatedSources, ['app.css']);
-          return call('inspect_source', { reads: [{ path: 'app.css', endLine: 1 }] });
+          return readFiles({ reads: [{ path: 'app.css', endLine: 1 }] });
         case 4:
           assert.equal(lastTool(messages).reusedSource, true);
           assert.equal(lastTool(messages).reusedSourceLines, 1);
           assert.match(lastTool(messages).nextAction, /样式尚未验收/);
-          return call('run_command', { command: 'tail -n 10 app.css' });
+          return readFiles({ paths: ['app.css'] });
         case 5:
           assert.match(system, /正在从重复读取循环恢复/);
           assert.match(system, /h1\{color:red\}/);
@@ -426,7 +430,7 @@ test('full project reads stay available after browser operations and refresh aft
   assert.deepEqual(result, { revision: 'test-revision' });
 });
 
-test('known source shell reads are skipped and a prolonged reread loop preserves the candidate', async () => {
+test('a prolonged workspace_files reread loop preserves the candidate', async () => {
   const files = { 'index.html': '<h1>Notes</h1>', 'app.css': '.sidebar{}', 'server.js': backend };
   let turn = 0;
   let checkpoint;
@@ -440,21 +444,20 @@ test('known source shell reads are skipped and a prolonged reread loop preserves
       ready: () => ({ status: 'passed' }),
       inspectSource: async () => ({ status: 'passed', files: [{ path: 'app.css', complete: true,
         snippets: [{ startLine: 1, endLine: 1, content: files['app.css'] }] }] }),
-      runCommand: () => assert.fail('Redundant shell should not run'),
       async stop() {}, remove: () => assert.fail('Checkpoint workspace should be kept')
     }),
     complete(messages) {
       switch (turn++) {
-        case 0: return call('inspect_source', { paths: ['app.css'] });
-        case 1: return call('run_command', { command: 'tail -80 app.css' });
+        case 0: return readFiles({ paths: ['app.css'] });
+        case 1: return readFiles({ paths: ['app.css'] });
         case 2:
           assert.equal(lastTool(messages).redundantSourceRead, true);
           assert.match(messages[0].content, /上一轮只重复读取/);
-          return call('run_command', { command: "cat -n app.css | sed -n '1,40p'" });
+          return readFiles({ paths: ['app.css'] });
         case 3:
           assert.match(messages[0].content, /正在从重复读取循环恢复/);
           assert.ok(!messages.some(message => message.role === 'tool'));
-          return call('run_command', { command: 'wc -l app.css' });
+          return readFiles({ paths: ['app.css'] });
         default: assert.fail('Should stop after a corrective turn repeats the same read');
       }
     }
@@ -477,23 +480,17 @@ test('browser operations export screenshots in one call and exclude them from de
       async stop() {}, async remove() {} }),
     verifyBrowser: () => assert.fail('Browser operation must not call the acceptance runner'),
     saveArtifacts([artifact]) {
-      assert.match(artifact.path, /^shots\/browser-.+-2\.jpg$/);
+      assert.match(artifact.path, /^screenshots\/browser-.+-2\.jpg$/);
       return [{ ...artifact, id: 'shot', mime: 'image/jpeg' }];
     },
-    readArtifacts(ids) {
-      assert.deepEqual(ids, ['shot']);
-      return [{ id: 'shot', mime: 'image/jpeg' }];
+    reviewScreenshot(messages) {
+      assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,image');
+      return answer(JSON.stringify({ passed: true, reason: '截图中显示 Notes 标题。' }));
     },
     complete(messages) {
-      const step = turn++;
-      if (step === 0) return call('browser_operate', { operation: 'open', actions });
+      if (!turn++) return call('browser_operate', { operation: 'open', actions });
       const result = lastTool(messages);
-      if (step === 1) return call('get_workspace_artifacts', { paths: ['../tmp/m800.png'] });
-      if (step === 2) {
-        assert.match(result.error, /\$SHOTS\/文件名/);
-        const first = JSON.parse(messages.find(message => message.role === 'tool').content);
-        return call('get_workspace_artifacts', { paths: [first.artifacts[0].path] });
-      }
+      assert.equal(result.visualReview.reason, '截图中显示 Notes 标题。');
       assert.equal(result.artifacts[0].id, 'shot');
       assert.equal(result.artifacts[0].data, undefined);
       assert.equal(result.evidence, undefined);
@@ -503,7 +500,7 @@ test('browser operations export screenshots in one call and exclude them from de
   assert.equal(output.summary, '截图已完成');
 });
 
-test('asset edits batch the page reference, require observation before rewriting, and never replay path arrays', async t => {
+test('workspace text edits batch the page reference and can replace an asset before browser verification', async t => {
   const image = 'images/new-bg.svg';
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="40" height="30" fill="red"/></svg>';
   const oldTag = '<svg class="bg-art"></svg>';
@@ -529,34 +526,34 @@ test('asset edits batch the page reference, require observation before rewriting
       const modelState = messages[0].content;
       switch (turn++) {
         case 0:
-          assert.match(modelState, /第一次写入用同一个 edit_source/);
-          assert.match(tools.find(tool => tool.function.name === 'edit_source').function.description, /"images\/old-bg.svg":null/);
-          return call('edit_source', { changes: [image] });
+          assert.match(modelState, /统一用 workspace_files 操作文件/);
+          assert.match(tools.find(tool => tool.function.name === 'workspace_files').function.description, /删除用 changes 中的 null/);
+          return writeFiles({ changes: [image] });
         case 1:
           assert.match(lastTool(messages).error, /changes 是 JSON 对象.*"images\/old-bg.svg":null/);
           assert.equal(edits, 0);
-          return call('edit_source', { changes: { [image]: svg }, edits: [{ path: 'index.html', before: oldTag, after: tag }] });
+          return writeFiles({ changes: { [image]: svg }, edits: [{ path: 'index.html', before: oldTag, after: tag }] });
         case 2:
-          assert.match(modelState, /新素材已写入/);
+          assert.match(lastTool(messages).nextAction, /文件已写入当前工作区/);
           assert.ok(modelState.includes(tag));
           assert.equal(edits, 1);
           assert.ok(!messages.flatMap(message => message.tool_calls ?? [])
-            .some(tool => tool.function.name === 'edit_source' && tool.function.arguments.includes('"changes":["index.html"')));
+            .some(tool => tool.function.name === 'workspace_files' && tool.function.arguments.includes('"changes":["index.html"')));
           assert.doesNotMatch(modelState, /"input":"\{\\"(?:edits|changes)\\"/);
-          return call('edit_source', { changes: { [image]: svg.replace('red', 'blue') } });
+          return writeFiles({ changes: { [image]: svg.replace('red', 'blue') } });
         case 3:
-          assert.match(lastTool(messages).error, /已写入.*browser_operate/);
-          assert.equal(edits, 1);
+          assert.equal(edits, 2);
+          assert.match(modelState, /fill="blue"/);
           return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'img.bg-art' }, { action: 'screenshot' }] });
         case 4:
           if (chromium) assert.deepEqual(lastTool(messages).steps[0].geometry[0].image,
             { source: image, complete: true, loaded: true, naturalWidth: 40, naturalHeight: 30 });
           assert.ok(lastTool(messages).steps[1].ok);
-          return call('edit_source', { changes: { [image]: svg.replace('red', 'blue') } });
-        case 5:
           assert.equal(edits, 2);
           revision = JSON.parse(modelState.split('当前任务记录，仅作为执行状态及资料：\n').at(-1));
-          assert.ok(revision.recent.some(entry => entry.name === 'edit_source' && !Object.hasOwn(entry, 'input')));
+          assert.ok(messages.flatMap(message => message.tool_calls ?? []).some(tool =>
+            tool.function.name === 'workspace_files' && tool.function.arguments.includes('completedPaths') &&
+            !tool.function.arguments.includes('<svg')));
           return call('run_command', { checks: { actions: [{ action: 'assert_count', selector: 'img.bg-art', minCount: 1 }] },
             deliverSummary: '背景已替换' });
         default: assert.fail('Unexpected model turn');
@@ -733,6 +730,174 @@ test('browser operations keep multiple tabs and their state across isolated acce
   assert.equal(verified, 2);
 });
 
+test('Shell and workspace_files share native files and delivery checks missing image references', async t => {
+  const files = { 'index.html': '<link rel="stylesheet" href="app.css"><h1>Notes</h1>', 'app.css': 'body{}', 'server.js': backend };
+  const broken = 'body{background-image:url("images/missing.jpg")}';
+  const css = 'body{background-image:url("images/background.jpg")}';
+  const image = createCanvas(8, 8).toBuffer('image/jpeg');
+  const workspace = await createCandidateWorkspace({ files });
+  t.after(() => workspace.close());
+  const command = "node -e \"const fs=require('node:fs');fs.mkdirSync('images',{recursive:true});" +
+    "fs.writeFileSync('images/candidate.jpg',Buffer.from([" + [...image].join(',') + "]));" +
+    "fs.writeFileSync('images/discard.bin',Buffer.from([0,10,255]));\"";
+  let turn = 0;
+  let publications = 0;
+  let editResult;
+  const acceptance = { checks: { actions: [{ action: 'assert_text', value: 'Notes' }] }, deliverSummary: '已更换背景' };
+  const result = await runWebAgent({
+    taskId: 'download-delivery', prompt: '更换背景', files, signal: t.signal, vision: true,
+    saveCheckpoint() {}, openWorkspace: () => ({ ...workspace, stop: workspace.close, remove: workspace.close }),
+    onToolEvent(event) {
+      if (event.name === 'workspace_files' && event.result) {
+        editResult = JSON.parse(event.result);
+        assert.ok(!event.result.includes('data:image/'));
+      }
+    },
+    verifyBrowser(_files, actions) { return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) }; },
+    publish(next) {
+      publications++;
+      assert.deepEqual(next['images/background.jpg'], image);
+      assert.equal(next['app.css'], css);
+      assert.ok(!Object.hasOwn(next, 'images/candidate.jpg'));
+      assert.ok(!Object.hasOwn(next, 'images/discard.bin'));
+      return 'published';
+    },
+    complete(messages, _maxTokens, { tools }) {
+      assert.equal(publications, 0);
+      switch (turn++) {
+        case 0:
+          assert.ok(tools.find(tool => tool.function.name === 'workspace_files').function.parameters.properties.transfers);
+          return writeFiles({ changes: { 'app.css': broken } });
+        case 1: return call('run_command', acceptance);
+        case 2:
+          assert.match(lastTool(messages).nextAction, /未写入项目的图片 images\/missing\.jpg/);
+          return call('run_command', { command });
+        case 3:
+          assert.equal(lastTool(messages).status, 'passed');
+          return readFiles({ paths: ['images/candidate.jpg', 'images/discard.bin'] });
+        case 4:
+          assert.deepEqual(lastTool(messages).files.map(({ path, kind, size }) => ({ path, kind, size })), [
+            { path: 'images/candidate.jpg', kind: 'image', size: image.length }, { path: 'images/discard.bin', kind: 'binary', size: 3 },
+          ]);
+          return call('workspace_files', { operation: 'view', paths: ['images/candidate.jpg'] });
+        case 5:
+          assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
+          return writeFiles({ transfers: [{ from: 'images/candidate.jpg', to: 'images/background.jpg', move: true }],
+            changes: { 'images/discard.bin': null }, edits: [{ path: 'app.css', before: broken, after: css }] });
+        case 6:
+          assert.deepEqual(editResult.files.sort(), ['app.css', 'images/background.jpg', 'images/candidate.jpg', 'images/discard.bin']);
+          assert.match(messages[0].content, /<file path="images\/background\.jpg" mime="image\/jpeg" bytes="\d+" \/>/);
+          assert.ok(!messages[0].content.includes(image.toString('base64')));
+          return call('run_command', acceptance);
+        default: assert.fail('Unexpected Agent turn');
+      }
+    }
+  });
+  assert.equal(publications, 1);
+  assert.deepEqual(result, { revision: 'published' });
+});
+
+test('resuming a draft exposes bitmap metadata and sends screenshots only through image input', async t => {
+  const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend };
+  const path = 'images/background.jpg';
+  const bytes = createCanvas(8, 8).toBuffer('image/jpeg');
+  const bitmap = bytes.toString('base64');
+  const workspace = {
+    ready: async () => ({ status: 'passed' }),
+    snapshot: async () => ({ status: 'passed', files: { ...files, [path]: bytes } }),
+    inspectSource: input => inspectWorkspaceSource(input, { readFile: async name => name === path ? bytes : files[name] ?? null }),
+    browse: async () => ({ status: 'passed', steps: [{ action: 'screenshot', ok: true }], screenshots: [{ step: 1, data: bitmap }] }),
+    async stop() {}, async remove() {}
+  };
+  let turn = 0;
+  const result = await runWebAgent({
+    taskId: 'resume-bitmap', baseRevision: null, prompt: '继续验收背景', files, signal: t.signal,
+    checkpoint: { version: 1, taskId: 'resume-bitmap', baseRevision: null, mode: 'direct', plan: [], calls: {}, evidence: {},
+      workspaceOpened: true, sourcePaths: [path], recent: [{ name: 'inspect_source', result: bitmap }] },
+    saveCheckpoint() {},
+    openWorkspace(_signal, { reopen }) { assert.equal(reopen, true); return workspace; },
+    reviewScreenshot(messages) {
+      assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,' + bitmap);
+      return answer(JSON.stringify({ passed: true, reason: '已查看背景。' }));
+    },
+    complete(messages) {
+      assert.ok(!JSON.stringify(messages).includes(bitmap));
+      assert.ok(messages[0].content.includes(`<file path="${path}" mime="image/jpeg" bytes="${bytes.length}" />`));
+      switch (turn++) {
+        case 0: return readFiles({ paths: [path], refresh: true });
+        case 1:
+          assert.deepEqual(lastTool(messages).files, [{ path, kind: 'image', mime: 'image/jpeg', size: bytes.length, snippets: [] }], JSON.stringify(lastTool(messages)));
+          return call('browser_operate', { operation: 'open', actions: [{ action: 'screenshot' }] });
+        case 2:
+          assert.equal(lastTool(messages).visualReview.passed, true);
+          return answer('已查看背景。');
+        default: assert.fail('Unexpected Agent turn');
+      }
+    }
+  });
+  assert.equal(result.summary, '已查看背景。');
+});
+
+test('screenshots are read before the Agent decides to edit or deliver, without requiring screenshots for delivery', async t => {
+  const files = { 'index.html': '<button>Old</button>', 'server.js': backend };
+  const workspace = await createCandidateWorkspace({ files });
+  let turn = 0;
+  let reviews = 0;
+  let publications = 0;
+  const assertion = { action: 'assert_count', selector: 'button', minCount: 1 };
+  const browserRequest = { checks: { actions: [assertion, { action: 'screenshot' }] }, deliverSummary: '背景已更换' };
+
+  const result = await runWebAgent({
+    taskId: 'visual-review', prompt: '把背景换成动漫插画，用外部图片', files, signal: t.signal,
+    saveCheckpoint() {}, openWorkspace: () => ({ ...workspace, stop: workspace.close, remove: workspace.close }),
+    async verifyBrowser(_files, actions) {
+      const hasScreenshot = actions.at(-1).action === 'screenshot';
+      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })),
+        ...(hasScreenshot && { screenshots: [{ step: actions.length, data: 'dGVzdA==' }] }) };
+    },
+    async reviewScreenshot(messages) {
+      assert.match(messages[0].content, /passed 仅判断截图中可见的用户要求/);
+      assert.match(messages[0].content, /图片来源.*都不在截图验收范围内/);
+      assert.match(messages.at(-1).content[0].text, /动漫插画/);
+      assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,dGVzdA==');
+      reviews++;
+      return answer(JSON.stringify(reviews === 1
+        ? { passed: false, reason: '截图仍没有背景图。' }
+        : { passed: true, reason: '页面已显示动漫少女背景，原有列表仍可见。' }));
+    },
+    async publish(next) { assert.equal(next['index.html'], '<button>Second attempt</button>'); publications++; return 'published'; },
+    complete(messages) {
+      assert.equal(publications, 0);
+      switch (turn++) {
+        case 0: return writeFiles({ changes: { 'index.html': '<button>First attempt</button>' } });
+        case 1: {
+          const batch = call('run_command', browserRequest);
+          batch.message.tool_calls.push(...writeFiles({ changes: { 'index.html': '<button>Queued edit</button>' } }).message.tool_calls);
+          return batch;
+        }
+        case 2:
+          assert.equal(lastTool(messages).status, 'passed');
+          assert.equal(lastTool(messages).visualReview.passed, false);
+          assert.equal(messages.findLast(message => message.role === 'assistant').tool_calls.length, 1);
+          return writeFiles({ changes: { 'index.html': '<button>Second attempt</button>' } });
+        case 3: return call('run_command', { checks: { actions: [assertion] } });
+        case 4:
+          assert.equal(lastTool(messages).status, 'passed');
+          assert.equal(lastTool(messages).visualReview, undefined);
+          return call('run_command', browserRequest);
+        case 5:
+          assert.equal(lastTool(messages).visualReview.passed, true);
+          assert.match(lastTool(messages).nextAction, /画面符合需求且项目文件和引用齐全/);
+          return call('deliver_changes', { summary: '背景已更换', evidenceCallIds: lastTool(messages).evidenceCallIds });
+        default: assert.fail('Unexpected Agent turn');
+      }
+    },
+  });
+  assert.equal(reviews, 2);
+  assert.equal(publications, 1);
+  assert.deepEqual(result, { revision: 'published' });
+});
+
 test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
   const data = await mkdtemp(join(tmpdir(), 'web-agent-app-'));
   const volumes = await mkdtemp(join(tmpdir(), 'web-agent-volumes-'));
@@ -742,12 +907,23 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   let verified;
   let removed;
   let artifact;
+  let visualReviews = 0;
+  const screenshot = createCanvas(8, 8).toBuffer('image/jpeg').toString('base64');
+  const background = createCanvas(12, 13).toBuffer('image/png');
+  const screenshotChecks = { ...checks, actions: [
+    { action: 'assert_text', selector: '#wallpaper', value: 'Background loaded' }, ...checks.actions,
+    { action: 'inspect', selector: '#background' }, { action: 'screenshot' }
+  ] };
   const writeStarted = Promise.withResolvers();
-  const page = '<button>Save</button><script>const button=document.querySelector("button");' +
-    'button.addEventListener("click",()=>button.textContent="Saved");</script>';
+  const page = '<link rel="stylesheet" href="styles/site.css"><button>Save</button><img id="background" width="12" height="13" src="images/bg.png"><output id="wallpaper"></output>' +
+    '<script>const button=document.querySelector("button");button.addEventListener("click",()=>button.textContent="Saved");' +
+    'const wallpaper=new Image();wallpaper.src=getComputedStyle(document.body).backgroundImage.slice(5,-2);' +
+    'wallpaper.decode().then(()=>document.querySelector("#wallpaper").textContent="Background loaded");</script>';
   const prepare = 'node -e "const f=require(\'node:fs\'); f.writeFileSync(\'index.html\',Buffer.from(\'' +
     Buffer.from(page).toString('base64') + '\',\'base64\')); f.writeFileSync(\'server.js\',\'' + backend +
-    '\'); const db=new (require(\'node:sqlite\').DatabaseSync)(process.env.DATABASE);' +
+    '\'); f.mkdirSync(\'images\',{recursive:true}); f.writeFileSync(\'images/bg.png\', Buffer.from([' + [...background].join(',') + ']));' +
+    'f.mkdirSync(\'styles\',{recursive:true}); f.writeFileSync(\'styles/site.css\',\'body{background-image:url(../images/bg.png)}\');' +
+    'const db=new (require(\'node:sqlite\').DatabaseSync)(process.env.DATABASE);' +
     ' db.exec(\'CREATE TABLE scratch(value INTEGER); INSERT INTO scratch VALUES (42);\')"';
   const inspect = 'node -e "const db=new (require(\'node:sqlite\').DatabaseSync)(process.env.DATABASE);' +
     ' console.log(db.prepare(\'SELECT value FROM scratch\').get().value)"';
@@ -770,7 +946,8 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
           }
           return result;
         },
-        artifacts: workspace.artifacts,
+        inspectSource: workspace.inspectSource,
+        applySource: workspace.applySource,
         stop: workspace.close,
         async remove() {
           await rm(directory, { recursive: true, force: true, maxRetries: 3 });
@@ -780,13 +957,26 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
     },
     async testBrowser(files, actions, _signal, context) {
       verified = files;
-      if (chromium) return browserTest({ ...context, files, actions }, { executablePath: chromium });
+      if (chromium) {
+        const result = await browserTest({ ...context, files, actions }, { executablePath: chromium });
+        if (result.status === 'passed' && actions.at(-1).action === 'screenshot') {
+          const image = result.steps.find(step => step.action === 'inspect').geometry[0].image;
+          assert.deepEqual(image, { source: 'images/bg.png', loaded: true, complete: true, naturalWidth: 12, naturalHeight: 13 });
+        }
+        return result;
+      }
       if (actions[0].selector === '#missing') {
         return { status: 'failed', steps: [{ action: 'click', ok: false, error: '当前预览页找不到 #missing。' }] };
       }
-      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) };
+      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })),
+        screenshots: [{ step: actions.length, data: screenshot }] };
     },
     async completion(_model, messages, _maxTokens, { tools }) {
+      if (!tools) {
+        assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
+        visualReviews++;
+        return answer(JSON.stringify({ passed: true, reason: '截图中按钮显示 Saved。' }));
+      }
       assert.ok(tools.some(tool => tool.function.name === 'deliver_changes'));
       const command = tools.find(tool => tool.function.name === 'run_command').function.parameters;
       const actionSchema = command.properties.checks.properties.actions.items;
@@ -804,12 +994,12 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
           assert.equal(lastTool(messages).status, 'passed');
           assert.match(lastTool(messages).output, /42/);
           return respond('confirm_recovery', { result: '测试库写入已生效', evidenceCallId: lastTool(messages).callId });
-        case 4: return respond('run_command', { command: 'node -e "require(\'node:fs\').writeFileSync(process.env.SHOTS+\'/notes.txt\',\'verification notes\')"' });
-        case 5: return respond('get_workspace_artifacts', { paths: ['shots/notes.txt'] });
+        case 4: return respond('workspace_files', { operation: 'read', paths: ['images/bg.png'] });
+        case 5:
+          assert.equal(lastTool(messages).files[0].size, background.length);
+          assert.doesNotMatch(messages[0].content, /iVBORw0KGgo/);
+          return respond('workspace_files', { operation: 'write', changes: { 'notes.txt': 'verification notes' } });
         case 6:
-          [artifact] = lastTool(messages).artifacts;
-          assert.equal(artifact.path, 'shots/notes.txt');
-          assert.equal(artifact.data, undefined);
           return respond('run_command', { verification: 'browser', command: 'echo passed',
             checks: { actions: [{ type: 'assert_text', selector: '#count', text: '0' }] } });
         case 7:
@@ -821,16 +1011,19 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
         case 8:
           assert.equal(lastTool(messages).errorCode, 'BROWSER_CHECK_FAILED');
           assert.match(lastTool(messages).error, /第 1 步 click.*#missing/);
-          return respond('run_command', { verification: 'browser', checks });
+          return respond('run_command', { verification: 'browser', checks: screenshotChecks });
         case 9:
           assert.equal(lastTool(messages).status, 'passed', JSON.stringify(lastTool(messages)));
+          [artifact] = lastTool(messages).artifacts;
+          assert.match(artifact.path, /^screenshots\/browser-.+\.jpg$/);
+          assert.equal(artifact.data, undefined);
           originalEvidence = lastTool(messages).callId;
           return respond('complete_plan_step', { stepId: 'build', result: '保存操作通过', evidenceCallIds: [originalEvidence] });
         case 10: return respond('run_command', { command: update });
         case 11: return respond('deliver_changes', { summary: '保存功能已完成', evidenceCallIds: [originalEvidence] });
         case 12:
           assert.match(lastTool(messages).error, /当前源码一致/);
-          return respond('run_command', { verification: 'browser', checks });
+          return respond('run_command', { verification: 'browser', checks: screenshotChecks });
         case 13:
           assert.equal(lastTool(messages).status, 'passed', JSON.stringify(lastTool(messages)));
           return respond('deliver_changes', { summary: '保存功能已完成', evidenceCallIds: [lastTool(messages).callId] });
@@ -885,7 +1078,30 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.ok(view.project.revision);
   const source = await request('GET', project + '/source');
   assert.equal(source.statusCode, 200);
-  assert.deepEqual(source.json().files, { ...verified });
+  const { 'images/bg.png': verifiedImage, ...verifiedText } = verified;
+  assert.deepEqual(verifiedImage, background);
+  assert.deepEqual(source.json().files, verifiedText);
+  assert.deepEqual(source.json().binaryFiles, { 'images/bg.png': { bytes: background.length, mime: 'image/png' } });
+  const persisted = new DatabaseSync(join(data, 'platform.sqlite'), { readOnly: true });
+  try {
+    const row = persisted.prepare('SELECT typeof(data) AS kind, data FROM revision_binary_files WHERE revision_id = ? AND path = ?').get(view.project.revision, 'images/bg.png');
+    assert.equal(row.kind, 'blob');
+    assert.deepEqual(Buffer.from(row.data), background);
+    const { files } = persisted.prepare('SELECT files FROM revisions WHERE id = ?').get(view.project.revision);
+    assert.deepEqual(JSON.parse(files)['images/bg.png'], { bytes: background.length });
+  } finally {
+    persisted.close();
+  }
+  const query = new URLSearchParams({ revision: view.project.revision, path: 'images/bg.png' });
+  const binary = await request('GET', project + '/preview/file?' + query);
+  assert.equal(binary.statusCode, 200);
+  assert.deepEqual(binary.rawPayload, background);
+  const share = (await request('POST', project + '/share')).json().share;
+  const shareToken = new URL(share.url).searchParams.get('share');
+  const shared = (await request('GET', 'shares/' + shareToken)).json();
+  assert.deepEqual(shared.binaryFiles, source.json().binaryFiles);
+  const sharedImage = await request('GET', 'shares/' + shareToken + '/file?' + new URLSearchParams({ revision: shared.revision, path: 'images/bg.png' }));
+  assert.deepEqual(sharedImage.rawPayload, background);
   assert.match(verified['index.html'], /latest/);
   const run = (await request('GET', project + '/messages/' + id + '/trace')).json();
   assert.equal(run.context.webAgentUsage.modelTurns, 14);
@@ -895,14 +1111,16 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.equal(run.context.webAgentUsage.toolCalls, 14);
   assert.equal(run.context.webAgentUsage.browserChecks, 3);
   assert.equal(run.context.webAgentUsage.browserRetries, 1);
+  assert.equal(visualReviews, 2);
   assert.ok(run.tools.some(tool => tool.name === 'run_command' && tool.state === 'stopped'));
   assert.ok(run.tools.some(tool => tool.name === 'confirm_recovery' && tool.state === 'complete'));
   const download = await request('GET', project + '/messages/' + id + '/artifacts/' + artifact.id);
   assert.equal(download.statusCode, 200);
-  assert.equal(download.body, 'verification notes');
+  assert.match(download.headers['content-type'], /image\/jpeg/);
   const outsider = await request('POST', 'register', { name: 'web-agent-outsider', password: 'web-agent-outsider-password' });
   cookie = outsider.headers['set-cookie'].split(';')[0];
   assert.equal((await request('GET', project + '/messages/' + id + '/artifacts/' + artifact.id)).statusCode, 404);
+  assert.equal((await request('GET', project + '/preview/file?' + query)).statusCode, 404);
   await app.close();
   app = undefined;
   assert.ok(removed);
@@ -1225,7 +1443,8 @@ test('production launcher uses the web egress bridge and preserves the task volu
   const id = randomBytes(16).toString('hex');
   const launcher = ['-n', '-u', 'ai-site-builder', 'sudo', '-n', '/usr/local/sbin/ai-site-builder-browser-test'];
   const control = (operation) => promisify(execFile)('/usr/bin/sudo', [...launcher, operation, id], { timeout: 15000 });
-  const files = { 'index.html': '<h1>Before restart</h1>', 'server.js': backend };
+  const fixtureImage = createCanvas(8, 8).toBuffer('image/png');
+  const files = { 'index.html': '<h1>Before restart</h1>', 'server.js': backend, 'images/pixel.png': fixtureImage };
   let session;
   function open(reopen = false) {
     const child = spawn('/usr/bin/sudo', [...launcher, 'run', id], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -1258,6 +1477,8 @@ test('production launcher uses the web egress bridge and preserves the task volu
   await control('stop');
   session = open(true);
   assert.equal((await session.ready()).status, 'passed');
+  assert.deepEqual((await session.snapshot()).files['images/pixel.png'], fixtureImage);
+  assert.deepEqual((await session.imageFiles(['images/pixel.png'])).files['images/pixel.png'], fixtureImage);
   const stale = await session.browse({ operation: 'act', tabId, actions });
   assert.equal(stale.errorCode, 'BROWSER_TAB_NOT_FOUND', JSON.stringify(stale));
   const reopened = await session.browse({ operation: 'open', actions });
