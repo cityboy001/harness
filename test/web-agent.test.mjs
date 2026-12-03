@@ -15,7 +15,7 @@ import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { readCompletionStream } from '../server/models.mjs';
-import { applySourceEdits, parseSourceEditArguments } from '../server/workspace-source.mjs';
+import { applySourceEdits, parseSourceEditArguments, sourceSearchExample, validateSourceInspection } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -273,6 +273,18 @@ test('large shell scripts survive fragmented model output and execution', { time
   assert.equal(result.summary, '脚本执行成功。');
 });
 
+test('source inspection accepts misplaced context lines only with a valid search', () => {
+  const search = { terms: ['.grid{'], paths: ['app.css'] };
+  const paths = ['app.css'];
+  const canonical = validateSourceInspection({ paths, search: { ...search, contextLines: 1 } });
+  assert.deepEqual(validateSourceInspection({ paths, search, contextLines: 1 }), canonical);
+  assert.deepEqual(validateSourceInspection({ paths, search: { ...search, contextLines: 1 }, contextLines: 1 }), canonical);
+  assert.equal(validateSourceInspection({ search, contextLines: 0 }).search.contextLines, 0);
+  assert.throws(() => validateSourceInspection({ paths, contextLines: 1 }), /search\.terms/);
+  assert.throws(() => validateSourceInspection({ search, contextLines: 9 }), /search\.contextLines.*0 至 8/);
+  assert.throws(() => validateSourceInspection({ search: { ...search, contextLines: 2 }, contextLines: 1 }), /不一致.*search\.contextLines/);
+});
+
 test('web agent batches source lookups and keeps older source out of model history', async (t) => {
   const title = 'CURRENT_SOURCE_' + 'x'.repeat(2300);
   const command = 'node -e "/*' + 'x'.repeat(2200) + 'COMMAND_BODY_MARKER*/"';
@@ -297,9 +309,11 @@ test('web agent batches source lookups and keeps older source out of model histo
       let response;
       switch (turn++) {
         case 0:
-          assert.ok(tools.some(tool => tool.function.name === 'inspect_source'));
+          assert.ok(messages[0].content.includes(sourceSearchExample));
+          assert.ok(tools.find(tool => tool.function.name === 'inspect_source').function.description.includes(sourceSearchExample));
           response = call('inspect_source', {
-            search: { terms: ['brand', '@media'], contextLines: 1 },
+            search: { terms: ['brand', '@media'] },
+            contextLines: 1,
             reads: [{ path: 'css/app.css', startLine: 2, endLine: 4 }, { path: 'css/app.css', startLine: 3, endLine: 5 }]
           });
           break;
@@ -932,6 +946,38 @@ test('invalid commands explain the correction without opening the workspace or r
   });
   assert.equal(result.summary, '参数检查结束。');
   assert.equal(checkpoint.recovery, undefined);
+});
+
+test('shell instructions and syntax errors guide the web agent back to POSIX sh', async t => {
+  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': backend };
+  const command = "diff <(printf '%s' ok) <(printf '%s' ok)";
+  const diagnostic = '/bin/sh: 1: Syntax error: "(" unexpected\n';
+  const result = await runWebAgent({
+    taskId: 'shell-syntax', baseRevision: null, prompt: '检查两段输出', files,
+    signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({
+      ready: async () => ({ status: 'passed' }),
+      snapshot: async () => ({ status: 'passed', files }),
+      async runCommand(input) {
+        assert.equal(input, command);
+        return { status: 'failed', exitCode: 2, output: diagnostic };
+      },
+      async stop() {}, async remove() {}
+    }),
+    complete(messages, _maxTokens, { tools }) {
+      assert.match(messages[0].content, /POSIX sh.*<\(\.\.\.\)/);
+      const schema = tools.find(tool => tool.function.name === 'run_command').function.parameters;
+      assert.match(schema.properties.command.description, /POSIX sh.*<\(\.\.\.\)/);
+      if (!messages.some(message => message.role === 'tool')) return call('run_command', { command });
+      const failure = lastTool(messages);
+      assert.equal(failure.errorCode, 'SHELL_SYNTAX');
+      assert.equal(failure.exitCode, 2);
+      assert.equal(failure.output, diagnostic);
+      assert.match(failure.retryHint, /POSIX sh.*临时文件.*heredoc/);
+      return answer('已定位 Shell 语法错误。');
+    }
+  });
+  assert.equal(result.summary, '已定位 Shell 语法错误。');
 });
 
 test('command failures report the actual failed step and reuse matching delivery evidence', async () => {

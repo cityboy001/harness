@@ -15,17 +15,20 @@ const maxMatchesPerTerm = 10;
 const path = { type: 'string', description: '项目内相对路径。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。例如 css/app.css 或 images/bg-art.svg。' };
 const line = { type: 'integer', minimum: 1 };
 
+export const sourceSearchExample = JSON.stringify({ search: { terms: ['.grid{'], paths: ['app.css'], contextLines: 1 } });
+
 export const sourceTool = {
   type: 'function',
   function: {
     name: 'inspect_source',
-    description: '读取当前工作区源码。把准备修改的文件和需要参考的文件放进同一个 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}，一次读取全文。只有不知道项目有哪些文件时传 {}。搜索关键词用 search，例如 {"search":{"terms":["scrim"]}}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
+    description: '读取当前工作区源码。把准备修改的文件和需要参考的文件放进同一个 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}，一次读取全文。只有不知道项目有哪些文件时传 {}。搜索用 search，文件范围和上下文行数写在 search 内，例如 ' + sourceSearchExample + '。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3 MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
         paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '一次读取所列文件的全文，例如 ["index.html","app.css"]。' },
         search: {
           type: 'object', additionalProperties: false, required: ['terms'],
+          description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
           properties: {
             terms: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 120 },
               description: '区分大小写的字面字符串。返回每个关键词最多 10 个匹配位置。' },
@@ -164,15 +167,19 @@ const hasOnly = (value, keys) => value && typeof value === 'object' && !Array.is
 export function validateSourceInspection(input) {
   const bad = message => { throw new PublicError(422, message); };
   if (!input || typeof input !== 'object' || Array.isArray(input)) bad('inspect_source 参数必须是对象。');
-  const { search, paths, reads, readings, refresh } = input;
-  const unknown = Object.keys(input).find(key => !['search', 'paths', 'reads', 'readings', 'refresh'].includes(key));
+  const { search, paths, reads, readings, refresh, contextLines: topLevelContextLines } = input;
+  const unknown = Object.keys(input).find(key => !['search', 'paths', 'reads', 'readings', 'refresh', 'contextLines'].includes(key));
   if (unknown) bad('inspect_source 不支持字段 ' + JSON.stringify(unknown.slice(0, 60)) + '。全文用 paths，区间用 reads，关键词用 search。');
+  if (topLevelContextLines !== undefined && search === undefined) {
+    bad('contextLines 用于关键词搜索。请放进 search，并提供 search.terms，例如 ' + sourceSearchExample + '。');
+  }
   if (reads !== undefined && readings !== undefined) bad('readings 是 reads 的别名，只需保留 reads。');
   const sections = reads === undefined ? readings : reads;
   if (refresh !== undefined && typeof refresh !== 'boolean') bad('refresh 需要布尔值。');
   if (paths !== undefined && (!Array.isArray(paths) || !paths.length || paths.length > maxWorkspaceSourceFiles || !paths.every(validPath))) {
     bad('paths 需要项目内的源码路径，每次最多 ' + maxWorkspaceSourceFiles + ' 个。');
   }
+  let contextLines;
   if (search !== undefined) {
     if (!hasOnly(search, ['terms', 'paths', 'contextLines']) || !Array.isArray(search.terms) ||
         !search.terms.length || search.terms.length > 8 || search.terms.some(term =>
@@ -181,8 +188,13 @@ export function validateSourceInspection(input) {
     }
     if (search.paths !== undefined && (!Array.isArray(search.paths) || !search.paths.length ||
         search.paths.length > 12 || !search.paths.every(validPath))) bad('search.paths 需要 1 至 12 个项目内的源码路径。');
-    if (search.contextLines !== undefined && (!Number.isInteger(search.contextLines) ||
-        search.contextLines < 0 || search.contextLines > 8)) bad('search.contextLines 需要 0 至 8 的整数。');
+    if (topLevelContextLines !== undefined && search.contextLines !== undefined && topLevelContextLines !== search.contextLines) {
+      bad('两处 contextLines 的值不一致，请在 search.contextLines 保留所需行数。');
+    }
+    contextLines = search.contextLines === undefined ? topLevelContextLines : search.contextLines;
+    if (contextLines !== undefined && (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > 8)) {
+      bad('search.contextLines 需要 0 至 8 的整数。');
+    }
   }
   if (sections !== undefined && (!Array.isArray(sections) || !sections.length || sections.length > maxWorkspaceSourceFiles || sections.some(read =>
     !hasOnly(read, ['path', 'startLine', 'endLine']) || !validPath(read.path) ||
@@ -192,7 +204,7 @@ export function validateSourceInspection(input) {
   }
   return {
     all: search === undefined && paths === undefined && sections === undefined,
-    ...(search && { search: { terms: [...new Set(search.terms)], contextLines: search.contextLines ?? 2,
+    ...(search && { search: { terms: [...new Set(search.terms)], contextLines: contextLines ?? 2,
       ...(search.paths && { paths: [...new Set(search.paths)] }) } }),
     reads: [...(paths ?? []).map(path => ({ path })), ...(sections ?? [])]
   };

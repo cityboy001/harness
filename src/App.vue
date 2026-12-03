@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
   ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, FileCode2, FileText, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
-import { ApiError, api, imageOnlyPrompt, message, type ChatAttachment, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type Revision, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
+import { ApiError, api, imageOnlyPrompt, message, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
 import PreviewFrame from './PreviewFrame.vue';
 import ProjectDataPane from './ProjectDataPane.vue';
 import AgentRunDetails from './AgentRunDetails.vue';
@@ -17,6 +17,9 @@ import SaveGeneratedFile from './knowledge/SaveGeneratedFile.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
 import WordPane from './WordPane.vue';
+import { useChatAttachments } from './workspace/useChatAttachments';
+import { useConversationDivider } from './workspace/useConversationDivider';
+import { useWebsitePreview } from './workspace/useWebsitePreview';
 import KnowledgeViewStatus from './knowledge/KnowledgeViewStatus.vue';
 
 const KnowledgeWorkspace = defineAsyncComponent({
@@ -25,164 +28,87 @@ const KnowledgeWorkspace = defineAsyncComponent({
   errorComponent: KnowledgeViewStatus
 });
 
-const conversationPane = ref<HTMLElement | null>(null);
-const conversationWidth = ref<number>();
-const actualConversationWidth = ref(265);
-const workspaceWidth = ref(0);
-const draggingDivider = ref(false);
-let dividerPointer: number | undefined;
-let dividerOffset = 0;
-
-const minimumConversationWidth = 265;
-const minimumPreviewWidth = 280;
-const dividerWidth = 10;
-const maximumConversationWidth = computed(() =>
-  Math.max(minimumConversationWidth, Math.floor(workspaceWidth.value - minimumPreviewWidth - dividerWidth)));
-
-watch(conversationPane, (pane, _, onCleanup) => {
-  const workspace = pane?.parentElement;
-  if (!workspace || !pane) return;
-  const syncWidths = () => {
-    actualConversationWidth.value = Math.round(pane.getBoundingClientRect().width);
-    workspaceWidth.value = workspace.getBoundingClientRect().width;
-  };
-  const observer = new ResizeObserver(syncWidths);
-  observer.observe(workspace);
-  observer.observe(pane);
-  syncWidths();
-  onCleanup(() => {
-    observer.disconnect();
-    dividerPointer = undefined;
-    draggingDivider.value = false;
-  });
-});
-
-function resizeConversation(width: number) {
-  conversationWidth.value = Math.min(maximumConversationWidth.value, Math.max(minimumConversationWidth, Math.round(width)));
-}
-
-function startDividerDrag(event: PointerEvent) {
-  if (event.button !== 0 || dividerPointer !== undefined) return;
-  const divider = event.currentTarget as HTMLElement;
-  divider.setPointerCapture(event.pointerId);
-  divider.focus({ preventScroll: true });
-  dividerPointer = event.pointerId;
-  dividerOffset = event.clientX - divider.getBoundingClientRect().left;
-  draggingDivider.value = true;
-}
-
-function moveDivider(event: PointerEvent) {
-  if (dividerPointer !== event.pointerId) return;
-  const workspace = (event.currentTarget as HTMLElement).parentElement;
-  if (workspace) resizeConversation(event.clientX - workspace.getBoundingClientRect().left - dividerOffset);
-}
-
-function endDividerDrag(event: PointerEvent) {
-  if (dividerPointer !== event.pointerId) return;
-  dividerPointer = undefined;
-  draggingDivider.value = false;
-}
-
-function resizeDividerByKey(event: KeyboardEvent) {
-  const currentWidth = conversationPane.value?.getBoundingClientRect().width ?? actualConversationWidth.value;
-  const widths: Record<string, number> = {
-    ArrowLeft: currentWidth - 24,
-    ArrowRight: currentWidth + 24,
-    Home: minimumConversationWidth,
-    End: maximumConversationWidth.value
-  };
-  if (!Object.hasOwn(widths, event.key)) return;
-  event.preventDefault();
-  resizeConversation(widths[event.key]);
-}
+const {
+  conversationPane, conversationWidth, actualConversationWidth, draggingDivider,
+  minimumConversationWidth, maximumConversationWidth,
+  startDividerDrag, moveDivider, endDividerDrag, resizeDividerByKey
+} = useConversationDivider();
 
 const user = ref<User | null>(null);
 const initialized = ref(false);
 const authMode = ref<'login' | 'register'>('register');
 const username = ref('');
 const password = ref('');
+const pageError = ref('');
+
 const projects = ref<Project[]>([]);
 const projectCategory = ref<ProjectKind | 'all'>('all');
-const current = ref<Project | null>(null);
-const reportId = ref('');
-const artifactReference = ref<ArtifactSelection>();
-const composerText = ref<HTMLTextAreaElement>();
+const currentProject = ref<Project | null>(null);
+const workspaceError = ref('');
+const streamError = ref('');
 
-function addArtifactReference(reference: ArtifactSelection) {
-  artifactReference.value = reference;
-  void nextTick(() => composerText.value?.focus());
-}
-
-const researchSearchAvailable = ref(false);
 const chats = ref<ProjectChat[]>([]);
-const copyGeneratedMessage = ref('');
-const copyGeneratedNotice = ref('');
 const selectedChat = ref('');
 let knowledgeDocumentChat: string | null = null;
 let generalKnowledgeChat = '';
 const creatingChat = ref(false);
 const loadingChat = ref(false);
-const activeGeneration = ref<ProjectWorkspace['activeGeneration']>(null);
+const conversation = ref<Conversation[]>([]);
+const thread = ref<HTMLElement | null>(null);
+
+const prompt = ref('');
 const chatDrafts = new Map<string, string>();
-const history = ref<Conversation[]>([]);
+const composerText = ref<HTMLTextAreaElement>();
+const artifactReference = ref<ArtifactSelection>();
+const activeGeneration = ref<ProjectWorkspace['activeGeneration']>(null);
+const sending = ref(false);
+const stopping = ref(false);
+
+const selectedArtifactId = ref('');
+const copyGeneratedMessage = ref('');
+const copyGeneratedNotice = ref('');
+const researchSearchAvailable = ref(false);
+
 const models = ref<Model[]>([]);
 const platform = ref<Model | null>(null);
 const selectedModel = ref('platform');
-const prompt = ref('');
-const tab = ref<'preview' | 'source' | 'data'>('preview');
-const source = ref<Revision | null>(null);
-const sourceFile = ref('');
-const preview = ref<Revision | null>(null);
-const previewReload = ref(0);
-const previewError = ref('');
-const workspaceError = ref('');
-const streamError = ref('');
-const pageError = ref('');
-const busy = ref(false);
-const starting = ref(false);
-const sending = ref(false);
-const stopping = ref(false);
-const name = ref('');
-const modal = ref<'create' | 'rename' | 'delete' | 'models' | 'share' | 'attachment' | null>(null);
-const newProjectKind = ref<ProjectKind>('website');
-const modalError = ref('');
-const modelFeedback = ref('');
-const target = ref<Project | null>(null);
 const modelDraft = ref({ id: '', name: '', baseUrl: '', model: '', key: '', imageInput: 'auto' as ImageInputMode });
-const thread = ref<HTMLElement | null>(null);
+const modelFeedback = ref('');
+
+const modal = ref<'create' | 'rename' | 'delete' | 'models' | 'share' | 'attachment' | null>(null);
+const modalError = ref('');
+const busy = ref(false);
+const target = ref<Project | null>(null);
+const newProjectKind = ref<ProjectKind>('website');
+const name = ref('');
 const nameInput = ref<HTMLInputElement | null>(null);
 const shareInput = ref<HTMLInputElement | null>(null);
-const attachmentPicker = ref<HTMLInputElement | null>(null);
-const attachments = ref<ChatAttachment[]>([]);
-const attachmentMineru = ref(false);
-const attachmentUploading = ref(false);
-const attachmentError = ref('');
-const attachmentDragging = ref(false);
-const removingAttachment = ref('');
-const previewAttachment = ref<{ id: string; name: string; text: string | null; thumbnail?: string | null; image_mime?: string | null } | null>(null);
-let attachmentToken = 0;
-let attachmentVersion = 0;
-let attachmentRefreshing = false;
-let dragDepth = 0;
-const attachmentSizeLimit = 10 * 1024 * 1024;
-const localAttachmentAccept = '.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log';
-const mineruAttachmentAccept = '.xls,.xlsx,.doc,.docx,.ppt,.pptx,.pdf,.jp2,.bmp';
 
-const pasteMimeExt: Record<string, string> = {
-  'image/png': '.png',
-  'image/jpeg': '.jpg',
-  'image/webp': '.webp',
-  'image/gif': '.gif',
-  'image/bmp': '.bmp',
-  'text/plain': '.txt',
-  'text/markdown': '.md',
-  'text/csv': '.csv',
-  'application/pdf': '.pdf'
-};
+const {
+  attachments, attachmentPicker, attachmentAccept, attachmentMineru, attachmentUploading,
+  attachmentError, attachmentDragging, removingAttachment, previewAttachment,
+  supportsAttachments, hasPendingAttachments, hasReadyImage,
+  loadAttachments, switchAttachmentChat, resetAttachments, clearChatAttachments, consumeReadyAttachments,
+  onAttachmentInput, onComposerPaste, onComposerDragEnter, onComposerDragOver,
+  onComposerDragLeave, onComposerDrop, openAttachmentPreview, removeAttachment
+} = useChatAttachments({
+  project: currentProject, selectedChat, loadingChat,
+  isDocumentChat: (chatId) => chatId === knowledgeDocumentChat,
+  showPreviewDialog: () => { modal.value = 'attachment'; },
+  closePreviewDialog: () => { if (modal.value === 'attachment') modal.value = null; }
+});
+
+const {
+  tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers,
+  preview, previewReload, previewError, starting,
+  loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
+} = useWebsitePreview(currentProject, workspaceError);
+
 const shareToken = new URL(location.href).searchParams.get('share');
 const agentErrorsPage = ref(new URL(location.href).searchParams.get('view') === 'agent-errors');
 const sharedPath = 'shares/' + encodeURIComponent(shareToken ?? '');
 const sharedPage = ref<SharedRevision | null>(null);
+const sharedPreviewVersion = ref(0);
 const sharedError = ref('');
 const shareLink = ref<ShareLink | null>(null);
 const shareFeedback = ref('');
@@ -191,27 +117,15 @@ let workspaceReconnect: ReturnType<typeof setTimeout> | undefined;
 let streamRetries = 0;
 let workspaceRequest: symbol | undefined;
 let streamRevision = 0;
-let viewToken = 0;
-let renderToken = 0;
+let workspaceVersion = 0;
 
 const running = computed(() => Boolean(activeGeneration.value));
 const runningInAnotherChat = computed(() => activeGeneration.value !== null && (activeGeneration.value.chat_id ?? '') !== selectedChat.value);
 const customModels = computed(() => models.value.filter((model) => model.source === 'custom'));
-const research = computed(() => current.value?.kind === 'research');
-const ppt = computed(() => current.value?.kind === 'ppt');
-const word = computed(() => current.value?.kind === 'word');
-const knowledge = computed(() => current.value?.kind === 'knowledge');
-const supportsAttachments = computed(() => Boolean(current.value &&
-  (current.value.kind !== 'knowledge' || (selectedChat.value && selectedChat.value === knowledgeDocumentChat))));
-const attachmentAccept = computed(() => [localAttachmentAccept, '.png,.jpg,.jpeg,.webp,.gif', ...(attachmentMineru.value ? [mineruAttachmentAccept] : [])].join(','));
-const pendingAttachmentCount = computed(() => attachments.value.filter((item) => item.state === 'uploading' || item.state === 'parsing').length);
-const hasPendingAttachments = computed(() => attachmentUploading.value || pendingAttachmentCount.value > 0);
-const hasReadyImage = computed(() => attachments.value.some(file => file.state === 'ready' && file.image_mime));
-watch(() => supportsAttachments.value && pendingAttachmentCount.value > 0, (pending, _, onCleanup) => {
-  if (!pending) return;
-  const timer = setInterval(() => { void loadAttachments(); }, 1500);
-  onCleanup(() => clearInterval(timer));
-});
+const research = computed(() => currentProject.value?.kind === 'research');
+const ppt = computed(() => currentProject.value?.kind === 'ppt');
+const word = computed(() => currentProject.value?.kind === 'word');
+const knowledge = computed(() => currentProject.value?.kind === 'knowledge');
 const projectCategories = [
   { kind: 'website', title: '网站项目', icon: Globe2, createLabel: '新建项目', emptyLabel: '还没有网站项目' },
   { kind: 'research', title: '调研报告', icon: FileText, createLabel: '新建调研', emptyLabel: '还没有调研报告' },
@@ -224,12 +138,14 @@ const projectGroups = computed(() => projectCategories.map((category) => ({
 })));
 const visibleProjectGroups = computed(() => projectGroups.value.filter((group) =>
   projectCategory.value === 'all' || projectCategory.value === group.kind));
-const workspaceModels = computed(() => current.value && current.value.kind !== 'website' ? models.value.filter((model) => model.source !== 'demo') : models.value);
+const workspaceModels = computed(() => currentProject.value && currentProject.value.kind !== 'website' ? models.value.filter((model) => model.source !== 'demo') : models.value);
 const activeModel = computed(() => workspaceModels.value.find((model) => model.id === selectedModel.value) ?? platform.value);
-const fileNames = computed(() => Object.keys(source.value?.files ?? {}).sort());
-const sourceText = computed(() => source.value?.files[sourceFile.value] ?? '');
-const sourceLineNumbers = computed(() => sourceText.value.split(/\r\n|\n|\r/).map((_, index) => index + 1).join('\n'));
 const demoModel = computed(() => models.value.find((model) => model.source === 'demo'));
+
+function addArtifactReference(reference: ArtifactSelection) {
+  artifactReference.value = reference;
+  void nextTick(() => composerText.value?.focus());
+}
 
 function formatDate(value: number) {
   return new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(value);
@@ -249,39 +165,36 @@ function modelLabel(model: Model) {
 function scrollThread() {
   void nextTick(() => { if (thread.value) thread.value.scrollTop = thread.value.scrollHeight; });
 }
-function workspaceUrl(id?: string, chat = '', report = '') {
+function workspaceUrl(id?: string, chat = '', artifactId = '') {
   const url = new URL(location.href);
   if (id) url.searchParams.set('project', id);
   else url.searchParams.delete('project');
   if (id && chat) url.searchParams.set('chat', chat);
   else url.searchParams.delete('chat');
-  if (id && report) url.searchParams.set('report', report);
+  if (id && artifactId) url.searchParams.set('report', artifactId);
   else url.searchParams.delete('report');
   return url;
 }
-function setUrl(id?: string, replace = false, chat = '', report = '') {
-  const url = workspaceUrl(id, chat, report);
+function setUrl(id?: string, replace = false, chat = '', artifactId = '') {
+  const url = workspaceUrl(id, chat, artifactId);
   url.searchParams.delete('view');
   agentErrorsPage.value = false;
   if (url.href !== location.href) window.history[replace ? 'replaceState' : 'pushState'](null, '', url);
 }
-function openReport(id: string) {
-  if (!current.value) return;
-  reportId.value = id;
-  setUrl(current.value.id, false, selectedChat.value, id);
+function openArtifact(id: string) {
+  if (!currentProject.value) return;
+  selectedArtifactId.value = id;
+  setUrl(currentProject.value.id, false, selectedChat.value, id);
   void nextTick(() => document.getElementById(ppt.value ? 'ppt-pane-heading' : word.value ? 'word-pane-heading' : 'report-pane-heading')?.focus());
 }
 function resetWorkspace() {
   closeWorkspaceStream();
   artifactReference.value = undefined;
-  viewToken++;
-  renderToken++;
-  attachmentToken++;
-  attachmentVersion = 0;
-  attachmentRefreshing = false;
-  dragDepth = 0;
-  current.value = null;
-  reportId.value = '';
+  workspaceVersion++;
+  resetAttachments();
+  resetWebsitePreview();
+  currentProject.value = null;
+  selectedArtifactId.value = '';
   copyGeneratedMessage.value = '';
   copyGeneratedNotice.value = '';
   selectedChat.value = '';
@@ -292,223 +205,11 @@ function resetWorkspace() {
   creatingChat.value = false;
   loadingChat.value = false;
   chatDrafts.clear();
-  history.value = [];
-  attachments.value = [];
-  attachmentMineru.value = false;
-  attachmentUploading.value = false;
-  attachmentError.value = '';
-  attachmentDragging.value = false;
-  removingAttachment.value = '';
-  previewAttachment.value = null;
-  source.value = null;
-  sourceFile.value = '';
-  preview.value = null;
-  previewError.value = '';
+  conversation.value = [];
   workspaceError.value = '';
   prompt.value = '';
-  starting.value = false;
   sending.value = false;
   stopping.value = false;
-  tab.value = 'preview';
-}
-function attachmentApiPath(projectId: string, chatId: string, name?: string) {
-  const params = new URLSearchParams();
-  if (chatId) params.set('chat', chatId);
-  if (name) params.set('name', name);
-  const query = params.toString();
-  return 'projects/' + projectId + '/attachments' + (query ? '?' + query : '');
-}
-async function loadAttachments(force = false) {
-  const project = current.value;
-  if (!project || !supportsAttachments.value) return;
-  if (attachmentRefreshing && !force) return;
-  attachmentRefreshing = true;
-  const token = attachmentToken;
-  const projectId = project.id;
-  const chatId = selectedChat.value;
-  const version = attachmentVersion;
-  try {
-    const result = await api<{ files: ChatAttachment[]; mineru: boolean }>(attachmentApiPath(projectId, chatId));
-    if (token !== attachmentToken || current.value?.id !== projectId || selectedChat.value !== chatId) return;
-    attachmentMineru.value = result.mineru;
-    if (version === attachmentVersion) attachments.value = result.files;
-  } catch (error) {
-    if (token === attachmentToken && current.value?.id === projectId && selectedChat.value === chatId) {
-      attachmentError.value = message(error);
-    }
-  } finally {
-    if (token === attachmentToken) attachmentRefreshing = false;
-  }
-}
-function normalizeAttachmentName(file: File, index: number) {
-  const raw = (file.name || '').trim();
-  const mimeExt = pasteMimeExt[file.type.toLowerCase()] || '';
-  const isGenericImage = file.type.startsWith('image/') && (!raw || /^(?:image|blob|screenshot)\.[a-z0-9]+$/i.test(raw) || !raw.includes('.'));
-  if (isGenericImage) {
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const stamp = pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
-    const ext = mimeExt || (raw.includes('.') ? raw.slice(raw.lastIndexOf('.')).toLowerCase() : '.png');
-    return `粘贴图片-${stamp}${index > 0 ? '-' + (index + 1) : ''}${ext}`;
-  }
-  if (raw && !raw.includes('.') && mimeExt) return raw + mimeExt;
-  return raw || `附件-${Date.now()}${mimeExt}`;
-}
-function isImageAttachment(file: File, fileName: string) {
-  return file.type.startsWith('image/') || /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(fileName);
-}
-async function createImageThumbnail(file: File): Promise<string | null> {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('decode failed'));
-      el.src = url;
-    });
-    const width = img.naturalWidth || img.width;
-    const height = img.naturalHeight || img.height;
-    if (!width || !height) return null;
-    for (const [maxEdge, quality] of [[360, 0.82], [240, 0.72], [180, 0.65]] as const) {
-      const scale = Math.min(1, maxEdge / Math.max(width, height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(width * scale));
-      canvas.height = Math.max(1, Math.round(height * scale));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const webp = canvas.toDataURL('image/webp', quality);
-      const dataUrl = webp.startsWith('data:image/webp;') ? webp : canvas.toDataURL('image/jpeg', quality);
-      if (dataUrl.length <= 56000) return dataUrl;
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-async function uploadAttachmentFiles(fileList: File[]) {
-  const project = current.value;
-  if (!project || !supportsAttachments.value || !fileList.length || attachmentUploading.value || loadingChat.value) return;
-  const token = attachmentToken;
-  const projectId = project.id;
-  const chatId = selectedChat.value;
-  const errors: string[] = [];
-  attachmentError.value = '';
-  attachmentUploading.value = true;
-  try {
-    for (let i = 0; i < fileList.length; i++) {
-      if (token !== attachmentToken || current.value?.id !== projectId || selectedChat.value !== chatId) break;
-      const file = fileList[i];
-      const fileName = normalizeAttachmentName(file, i);
-      if (!file.size) {
-        errors.push(fileName + ' 为空文件。');
-        continue;
-      }
-      if (file.size > attachmentSizeLimit) {
-        errors.push(fileName + ' 超过 10 MB 限制。');
-        continue;
-      }
-      try {
-        const thumbnail = isImageAttachment(file, fileName) ? await createImageThumbnail(file) : null;
-        const saved = await api<ChatAttachment>(attachmentApiPath(projectId, chatId, fileName), 'POST', file);
-        if (token !== attachmentToken || current.value?.id !== projectId || selectedChat.value !== chatId) break;
-        if (thumbnail) {
-          saved.thumbnail = thumbnail;
-          void api('projects/' + projectId + '/attachments/' + saved.id + '/thumbnail', 'PATCH', { thumbnail }).catch(() => {});
-        }
-        attachmentVersion++;
-        attachments.value = [...attachments.value.filter((item) => item.id !== saved.id), saved];
-      } catch (error) {
-        errors.push(fileName + '：' + message(error));
-      }
-    }
-    if (token === attachmentToken && current.value?.id === projectId && selectedChat.value === chatId) {
-      attachmentError.value = errors.join('\n');
-    }
-  } finally {
-    if (token === attachmentToken) attachmentUploading.value = false;
-  }
-}
-function onAttachmentInput(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const picked = [...(input.files ?? [])];
-  input.value = '';
-  if (picked.length) void uploadAttachmentFiles(picked);
-}
-function onComposerPaste(event: ClipboardEvent) {
-  if (!supportsAttachments.value || !event.clipboardData) return;
-  let pasted: File[] = [];
-  if (event.clipboardData.files.length) {
-    pasted.push(...event.clipboardData.files);
-  } else {
-    for (const item of event.clipboardData.items) {
-      if (item.kind === 'file') {
-        const file = item.getAsFile();
-        if (file) pasted.push(file);
-      }
-    }
-  }
-  if (knowledge.value) pasted = pasted.filter(file => file.type.startsWith('image/'));
-  if (!pasted.length) return;
-  event.preventDefault();
-  void uploadAttachmentFiles(pasted);
-}
-function onComposerDragEnter(event: DragEvent) {
-  if (!supportsAttachments.value || !event.dataTransfer?.types.includes('Files')) return;
-  event.preventDefault();
-  dragDepth++;
-  attachmentDragging.value = true;
-}
-function onComposerDragOver(event: DragEvent) {
-  if (!supportsAttachments.value || !event.dataTransfer?.types.includes('Files')) return;
-  event.preventDefault();
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-}
-function onComposerDragLeave(event: DragEvent) {
-  if (!supportsAttachments.value) return;
-  event.preventDefault();
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) attachmentDragging.value = false;
-}
-function onComposerDrop(event: DragEvent) {
-  if (!supportsAttachments.value) return;
-  event.preventDefault();
-  dragDepth = 0;
-  attachmentDragging.value = false;
-  const dropped = [...(event.dataTransfer?.files ?? [])];
-  if (dropped.length) void uploadAttachmentFiles(dropped);
-}
-async function openAttachmentPreview(file: ChatAttachment) {
-  const project = current.value;
-  if (!project || file.state !== 'ready') return;
-  attachmentError.value = '';
-  try {
-    previewAttachment.value = await api<{ id: string; name: string; text: string | null; thumbnail?: string | null; image_mime?: string | null }>('projects/' + project.id + '/attachments/' + file.id);
-    modal.value = 'attachment';
-  } catch (error) {
-    attachmentError.value = message(error);
-  }
-}
-async function removeAttachment(file: ChatAttachment) {
-  const project = current.value;
-  if (!project || removingAttachment.value) return;
-  removingAttachment.value = file.id;
-  attachmentError.value = '';
-  try {
-    await api('projects/' + project.id + '/attachments/' + file.id, 'DELETE');
-    attachmentVersion++;
-    attachments.value = attachments.value.filter((item) => item.id !== file.id);
-    if (previewAttachment.value?.id === file.id) {
-      previewAttachment.value = null;
-      if (modal.value === 'attachment') modal.value = null;
-    }
-  } catch (error) {
-    attachmentError.value = message(error);
-  } finally {
-    removingAttachment.value = '';
-  }
 }
 async function initialize() {
   try {
@@ -527,7 +228,7 @@ async function openSharedPage() {
   try {
     sharedPage.value = await api<SharedRevision>(sharedPath, 'GET', undefined, true);
     document.title = sharedPage.value.name + ' · 分享预览';
-    previewReload.value++;
+    sharedPreviewVersion.value++;
   } catch (error) {
     sharedPage.value = null;
     sharedError.value = message(error);
@@ -536,8 +237,8 @@ async function openSharedPage() {
   }
 }
 async function manageShare(action: 'open' | 'create' | 'revoke') {
-  if (!current.value || busy.value) return;
-  const path = 'projects/' + current.value.id + '/share';
+  if (!currentProject.value || busy.value) return;
+  const path = 'projects/' + currentProject.value.id + '/share';
   if (action === 'open') {
     shareLink.value = null;
     modal.value = 'share';
@@ -611,7 +312,7 @@ async function signOut() {
     models.value = [];
     setUrl(undefined, true);
   } catch (error) {
-    (current.value ? workspaceError : pageError).value = message(error);
+    (currentProject.value ? workspaceError : pageError).value = message(error);
   }
 }
 async function restoreRoute() {
@@ -621,14 +322,14 @@ async function restoreRoute() {
   if (agentErrorsPage.value) return;
   const id = route.get('project');
   const chat = route.get('chat') ?? '';
-  const report = route.get('report') ?? '';
-  if (id && current.value?.id === id) {
+  const artifactId = route.get('report') ?? '';
+  if (id && currentProject.value?.id === id) {
     if (chat && !chats.value.some((item) => item.id === chat)) setUrl(id, true, selectedChat.value);
     else {
       await selectChat(chat, false);
-      showLinkedReport(report);
+      selectLinkedArtifact(artifactId);
     }
-  } else if (id) await openProject(id, false, chat, report);
+  } else if (id) await openProject(id, false, chat, artifactId);
   else {
     resetWorkspace();
     await loadProjects();
@@ -638,66 +339,62 @@ function workspaceData(id: string, chat: string) {
   return api<ProjectWorkspace>('projects/' + id + (chat ? '?chat=' + encodeURIComponent(chat) : ''));
 }
 function updateWorkspace(result: ProjectWorkspace) {
-  current.value = result.project;
+  currentProject.value = result.project;
   researchSearchAvailable.value = result.researchSearchAvailable;
   chats.value = result.chats;
   activeGeneration.value = result.activeGeneration;
-  history.value = result.messages;
+  conversation.value = result.messages;
 }
-function showLinkedReport(id: string) {
+function selectLinkedArtifact(id: string) {
   const targetType = research.value ? 'report' : ppt.value ? 'ppt' : word.value ? 'word' : null;
-  const items = targetType ? history.value.filter(item => item.result_type === targetType) : [];
-  reportId.value = items.find(item => item.id === id)?.id ?? items.at(-1)?.id ?? '';
+  const items = targetType ? conversation.value.filter(item => item.result_type === targetType) : [];
+  selectedArtifactId.value = items.find(item => item.id === id)?.id ?? items.at(-1)?.id ?? '';
 }
-async function openProject(id: string, updateUrl = true, chat = '', report = '') {
-  if (current.value?.id === id) return;
+async function openProject(id: string, updateUrl = true, chat = '', artifactId = '') {
+  if (currentProject.value?.id === id) return;
   resetWorkspace();
   pageError.value = '';
-  const token = viewToken;
+  const token = workspaceVersion;
   try {
     const result = await workspaceData(id, chat).catch((error) => {
       if (!chat || !(error instanceof ApiError) || error.status !== 404) throw error;
       chat = '';
       return workspaceData(id, chat);
     });
-    if (viewToken !== token || !user.value) return;
+    if (workspaceVersion !== token || !user.value) return;
     selectedChat.value = chat;
     updateWorkspace(result);
     if (result.project.kind !== 'website' && selectedModel.value === 'demo') selectedModel.value = 'platform';
-    showLinkedReport(report);
-    setUrl(id, !updateUrl, chat, reportId.value);
+    selectLinkedArtifact(artifactId);
+    setUrl(id, !updateUrl, chat, selectedArtifactId.value);
     connectWorkspaceStream();
     if (result.project.kind !== 'knowledge') void loadAttachments(true);
     if (result.project.preview === 'running' || result.project.draftRevision) await loadPreview();
     scrollThread();
   } catch (error) {
-    if (viewToken !== token) return;
+    if (workspaceVersion !== token) return;
     pageError.value = message(error);
     setUrl(undefined, true);
   }
 }
 async function selectChat(chat: string, updateUrl = true, force = false) {
-  const id = current.value?.id;
+  const id = currentProject.value?.id;
   if (!id || (!force && selectedChat.value === chat)) return;
   closeWorkspaceStream();
-  const token = viewToken;
+  const token = workspaceVersion;
   if (selectedChat.value !== chat || force) artifactReference.value = undefined;
   if (!force) chatDrafts.set(selectedChat.value, prompt.value);
   selectedChat.value = chat;
-  reportId.value = '';
+  selectedArtifactId.value = '';
   prompt.value = chatDrafts.get(chat) ?? '';
-  history.value = [];
+  conversation.value = [];
   workspaceError.value = '';
-  attachmentToken++;
-  attachmentVersion = 0;
-  attachmentRefreshing = false;
-  attachments.value = [];
-  attachmentError.value = '';
+  switchAttachmentChat();
   loadingChat.value = true;
   if (updateUrl) setUrl(id, false, chat);
   void loadAttachments(true);
   await refreshWorkspace();
-  if (token === viewToken && selectedChat.value === chat && !workspaceStream) connectWorkspaceStream();
+  if (token === workspaceVersion && selectedChat.value === chat && !workspaceStream) connectWorkspaceStream();
 }
 function selectDocumentChat(documentId: string | null) {
   if (!knowledge.value || knowledgeDocumentChat === documentId) return;
@@ -706,24 +403,24 @@ function selectDocumentChat(documentId: string | null) {
   void selectChat(documentId ?? generalKnowledgeChat, false);
 }
 async function createChat() {
-  const id = current.value?.id;
+  const id = currentProject.value?.id;
   if (!id || creatingChat.value) return;
-  const token = viewToken;
+  const token = workspaceVersion;
   creatingChat.value = true;
   workspaceError.value = '';
   try {
     const chat = await api<ProjectChat>('projects/' + id + '/chats', 'POST', {});
-    if (token !== viewToken) return;
+    if (token !== workspaceVersion) return;
     if (!chats.value.some((item) => item.id === chat.id)) chats.value = [chat, ...chats.value];
     await selectChat(chat.id);
   } catch (error) {
-    if (token === viewToken) workspaceError.value = message(error);
+    if (token === workspaceVersion) workspaceError.value = message(error);
   } finally {
-    if (token === viewToken) creatingChat.value = false;
+    if (token === workspaceVersion) creatingChat.value = false;
   }
 }
 async function onChatChanged(change: ChatChange) {
-  if (current.value?.id !== change.projectId) return;
+  if (currentProject.value?.id !== change.projectId) return;
   if (change.kind === 'rename') { await refreshWorkspace(); return; }
   chatDrafts.delete(change.chatId);
   if (selectedChat.value === change.chatId) {
@@ -746,7 +443,7 @@ function closeWorkspaceStream() {
 }
 
 function connectWorkspaceStream() {
-  const id = current.value?.id;
+  const id = currentProject.value?.id;
   if (!id) return;
   const chat = selectedChat.value;
   const path = './api/projects/' + id + '/events' + (chat ? '?chat=' + encodeURIComponent(chat) : '');
@@ -783,24 +480,24 @@ function connectWorkspaceStream() {
 }
 
 async function refreshWorkspace() {
-  const id = current.value?.id;
+  const id = currentProject.value?.id;
   if (!id) return;
-  const token = viewToken;
+  const token = workspaceVersion;
   const chat = selectedChat.value;
   const observedRevision = streamRevision;
   const request = Symbol();
   workspaceRequest = request;
   try {
     const result = await workspaceData(id, chat);
-    if (token === viewToken && workspaceRequest === request && streamRevision === observedRevision) {
+    if (token === workspaceVersion && workspaceRequest === request && streamRevision === observedRevision) {
       applyWorkspaceUpdate(result, id, chat, false);
     }
   } catch (error) {
-    if (token === viewToken && workspaceRequest === request && streamRevision === observedRevision) workspaceError.value = message(error);
+    if (token === workspaceVersion && workspaceRequest === request && streamRevision === observedRevision) workspaceError.value = message(error);
   } finally {
     if (workspaceRequest === request) {
       workspaceRequest = undefined;
-      if (token === viewToken) loadingChat.value = false;
+      if (token === workspaceVersion) loadingChat.value = false;
     }
   }
 }
@@ -812,18 +509,21 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     return;
   }
   if (result.clearedChat === chat) {
-    chatDrafts.delete(chat); prompt.value = ''; artifactReference.value = undefined; attachments.value = []; attachmentToken++;
-    reportId.value = '';
+    chatDrafts.delete(chat);
+    prompt.value = '';
+    artifactReference.value = undefined;
+    clearChatAttachments();
+    selectedArtifactId.value = '';
     if (chat !== knowledgeDocumentChat) setUrl(id, true, chat);
     void loadAttachments(true);
   }
-  const changed = result.project.revision !== current.value?.revision;
-  const changedDraft = result.project.draftRevision !== current.value?.draftRevision;
-  const differentStatus = result.project.preview !== current.value?.preview;
+  const changed = result.project.revision !== currentProject.value?.revision;
+  const changedDraft = result.project.draftRevision !== currentProject.value?.draftRevision;
+  const differentStatus = result.project.preview !== currentProject.value?.preview;
   if (partial) {
-    if (!result.messages.length && !changed) result.messages = history.value;
+    if (!result.messages.length && !changed) result.messages = conversation.value;
     else {
-      const messages = new Map<string, Conversation>(history.value.map(item => [
+      const messages = new Map<string, Conversation>(conversation.value.map(item => [
         item.id, changed && item.has_checkpoint ? { ...item, has_checkpoint: 0 } : item
       ]));
       for (const item of result.messages) messages.set(item.id, item);
@@ -831,86 +531,37 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     }
   }
   const latest = result.messages.at(-1);
-  const previous = history.value.at(-1);
-  const changedHistory = result.messages.length !== history.value.length || latest?.state !== previous?.state;
+  const previous = conversation.value.at(-1);
+  const changedHistory = result.messages.length !== conversation.value.length || latest?.state !== previous?.state;
   const changedAgentEvents = latest?.agent_events?.length !== previous?.agent_events?.length;
   const atBottom = thread.value && thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight < 36;
   const previousLastDoc = (ppt.value || word.value)
-    ? history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
+    ? conversation.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
     : '';
   updateWorkspace(result);
-  if (reportId.value && !history.value.some(item => item.id === reportId.value)) {
-    reportId.value = ''; setUrl(id, true, chat);
+  if (selectedArtifactId.value && !conversation.value.some(item => item.id === selectedArtifactId.value)) {
+    selectedArtifactId.value = ''; setUrl(id, true, chat);
   }
-  if (research.value && latest?.result_type === 'report' && latest.artifact_selection?.artifactId === reportId.value) {
-    reportId.value = latest.id;
+  if (research.value && latest?.result_type === 'report' && latest.artifact_selection?.artifactId === selectedArtifactId.value) {
+    selectedArtifactId.value = latest.id;
     setUrl(id, true, chat, latest.id);
   }
-  if (research.value && !reportId.value) {
-    showLinkedReport('');
-    if (reportId.value) setUrl(id, true, chat, reportId.value);
+  if (research.value && !selectedArtifactId.value) {
+    selectLinkedArtifact('');
+    if (selectedArtifactId.value) setUrl(id, true, chat, selectedArtifactId.value);
   }
   if (ppt.value || word.value) {
-    const latestDoc = history.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id ?? '';
-    if (latestDoc && (!reportId.value || latestDoc !== previousLastDoc)) {
-      reportId.value = latestDoc;
+    const latestDoc = conversation.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id ?? '';
+    if (latestDoc && (!selectedArtifactId.value || latestDoc !== previousLastDoc)) {
+      selectedArtifactId.value = latestDoc;
       setUrl(id, true, chat, latestDoc);
     }
   }
   if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
   if (changed || differentStatus || changedDraft) {
     if (result.project.preview === 'running' || result.project.draftRevision) void loadPreview();
-    else { renderToken++; preview.value = null; }
+    else clearPreview();
     if (changed && tab.value === 'source') void loadSource();
-  }
-}
-async function loadPreview() {
-  const id = current.value?.id;
-  const token = ++renderToken;
-  if (!id) return;
-  previewError.value = '';
-  try {
-    const result = await api<Revision>('projects/' + id + '/preview');
-    if (token !== renderToken) return;
-    preview.value = result;
-    previewReload.value++;
-  } catch (error) {
-    if (token !== renderToken) return;
-    previewError.value = message(error);
-  }
-}
-async function loadSource() {
-  const id = current.value?.id;
-  const token = viewToken;
-  if (!id || !current.value?.revision) return;
-  try {
-    const result = await api<Revision>('projects/' + id + '/source');
-    if (token !== viewToken) return;
-    source.value = result;
-    if (!Object.hasOwn(result.files, sourceFile.value)) sourceFile.value = 'index.html';
-  } catch (error) {
-    if (token === viewToken) workspaceError.value = message(error);
-  }
-}
-function setTab(next: typeof tab.value) {
-  tab.value = next;
-  if (next === 'source' && source.value?.revision !== current.value?.revision) void loadSource();
-}
-async function runPreview(start: boolean, draft = false) {
-  if (!current.value) return;
-  const token = viewToken;
-  starting.value = true;
-  previewError.value = '';
-  try {
-    const updated = await api<Project>('projects/' + current.value.id + '/preview/' + (start ? 'start' : 'stop'), 'POST', { draft });
-    if (token !== viewToken) return;
-    current.value = updated;
-    if (start || updated.preview === 'running' || updated.draftRevision) await loadPreview();
-    else { renderToken++; preview.value = null; }
-  } catch (error) {
-    if (token === viewToken) previewError.value = message(error);
-  } finally {
-    if (token === viewToken) starting.value = false;
   }
 }
 function sendOnEnter(event: KeyboardEvent) {
@@ -921,8 +572,8 @@ function sendOnEnter(event: KeyboardEvent) {
 
 async function generate(value = prompt.value, retryModel?: string, resumeMessageId?: string, folderId?: string | null, documentId?: string, selection?: KnowledgeDocumentSelection, retryReference?: ArtifactSelection) {
   const requestText = value.trim() || (hasReadyImage.value ? imageOnlyPrompt : '');
-  if (!current.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !requestText) return;
-  const token = viewToken;
+  if (!currentProject.value || running.value || sending.value || loadingChat.value || hasPendingAttachments.value || !requestText) return;
+  const token = workspaceVersion;
   const chatId = selectedChat.value;
   const reference = retryModel ? retryReference : artifactReference.value;
   if (knowledge.value && (documentId ?? null) !== knowledgeDocumentChat) return;
@@ -931,7 +582,7 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
   const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
   try {
     const supplement = resumeMessageId && prompt.value.trim() !== requestText ? prompt.value.trim() : '';
-    await api('projects/' + current.value.id + '/generate', 'POST', {
+    await api('projects/' + currentProject.value.id + '/generate', 'POST', {
       prompt: supplement || requestText,
       modelId,
       chatId: chatId || null,
@@ -940,7 +591,7 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
       ...(reference ? { artifactSelection: reference } : {}),
       ...(documentId ? { documentId, ...(selection ? { selection } : {}) } : {})
     });
-    if (token !== viewToken) return;
+    if (token !== workspaceVersion) return;
     if (supplement && chatId === selectedChat.value && prompt.value.trim() === supplement) {
       prompt.value = '';
       chatDrafts.delete(chatId);
@@ -950,38 +601,35 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
       chatDrafts.delete(chatId);
       if (chatId === selectedChat.value) {
         prompt.value = '';
-        if (supportsAttachments.value) {
-          attachmentVersion++;
-          attachments.value = attachments.value.filter((item) => item.state !== 'ready');
-        }
+        consumeReadyAttachments();
       }
     }
     await refreshWorkspace();
   } catch (error) {
-    if (token === viewToken) workspaceError.value = message(error);
+    if (token === workspaceVersion) workspaceError.value = message(error);
   } finally {
-    if (token === viewToken) sending.value = false;
+    if (token === workspaceVersion) sending.value = false;
   }
 }
 async function stopGeneration() {
   const item = activeGeneration.value;
-  if (!current.value || !item || stopping.value) return;
-  const token = viewToken;
+  if (!currentProject.value || !item || stopping.value) return;
+  const token = workspaceVersion;
   stopping.value = true;
   workspaceError.value = '';
   try {
-    await api('projects/' + current.value.id + '/messages/' + item.id + '/stop', 'POST', {});
-    if (token === viewToken) await refreshWorkspace();
+    await api('projects/' + currentProject.value.id + '/messages/' + item.id + '/stop', 'POST', {});
+    if (token === workspaceVersion) await refreshWorkspace();
   } catch (error) {
-    if (token === viewToken) workspaceError.value = message(error);
+    if (token === workspaceVersion) workspaceError.value = message(error);
   } finally {
-    if (token === viewToken) stopping.value = false;
+    if (token === workspaceVersion) stopping.value = false;
   }
 }
 function sample() {
   if (!demoModel.value) return;
   selectedModel.value = demoModel.value.id;
-  prompt.value = current.value?.revision ? '添加按完成状态筛选。' : '做一个待办网站，可以新增、编辑和完成任务，刷新后保留记录。';
+  prompt.value = currentProject.value?.revision ? '添加按完成状态筛选。' : '做一个待办网站，可以新增、编辑和完成任务，刷新后保留记录。';
 }
 
 function projectModal(kind: 'create' | 'rename' | 'delete', item?: Project, projectKind: ProjectKind = 'website') {
@@ -1005,11 +653,11 @@ async function saveProject() {
   try {
     if (modal.value === 'delete' && targetId) {
       await api('projects/' + targetId, 'DELETE');
-      if (current.value?.id === targetId) await back();
+      if (currentProject.value?.id === targetId) await back();
       else await loadProjects();
     } else if (modal.value === 'rename' && targetId) {
       const result = await api<Project>('projects/' + targetId, 'PATCH', { name: name.value });
-      if (current.value?.id === targetId) current.value = result;
+      if (currentProject.value?.id === targetId) currentProject.value = result;
       else await loadProjects();
     } else {
       const result = await api<Project>('projects', 'POST', { name: name.value, kind: newProjectKind.value });
@@ -1086,29 +734,29 @@ onUnmounted(() => {
     </header>
     <div v-if="!initialized" class="loading"><LoaderCircle class="spin" :size="22" /> 正在打开预览</div>
     <div v-else-if="sharedPage" class="result-stage">
-      <PreviewFrame :key="previewReload" :request-path="sharedPath + '/request'" :value="sharedPage" anonymous @expired="openSharedPage" />
+      <PreviewFrame :key="sharedPreviewVersion" :request-path="sharedPath + '/request'" :value="sharedPage" anonymous @expired="openSharedPage" />
     </div>
     <div v-else class="empty-preview">
       <span class="large-icon"><Link2 :size="25" /></span>
       <h1>无法打开分享预览</h1><p role="alert">{{ sharedError }}</p>
     </div>
   </main>
-  <div v-else class="app-shell" :class="{ 'has-workspace': current }">
+  <div v-else class="app-shell" :class="{ 'has-workspace': currentProject }">
     <header class="topbar">
-      <div v-if="current" class="breadcrumbs">
+      <div v-if="currentProject" class="breadcrumbs">
         <button class="quiet back" type="button" @click="back"><ArrowLeft :size="17" /> 我的项目</button>
-        <span class="slash">/</span><strong>{{ current.name }}</strong>
+        <span class="slash">/</span><strong>{{ currentProject.name }}</strong>
         <details class="menu project-menu">
           <summary class="icon" aria-label="项目操作"><Ellipsis :size="19" /></summary>
           <div class="menu-items">
-            <button @click="projectModal('rename', current); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Pencil :size="15" /> 重命名</button>
-            <button v-if="!current.defaultKnowledge" class="danger-text" @click="projectModal('delete', current); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
+            <button @click="projectModal('rename', currentProject); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Pencil :size="15" /> 重命名</button>
+            <button v-if="!currentProject.defaultKnowledge" class="danger-text" @click="projectModal('delete', currentProject); ($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')"><Trash2 :size="15" /> 删除项目</button>
           </div>
         </details>
       </div>
       <a v-else class="brand brand-home" href="./" aria-label="建站工作台首页"><span class="brand-icon"><Blocks :size="20" /></span> 建站工作台</a>
       <div v-if="user" class="top-actions">
-        <span v-if="current" class="private"><LockKeyhole :size="14" /> 工作区仅自己可见</span>
+        <span v-if="currentProject" class="private"><LockKeyhole :size="14" /> 工作区仅自己可见</span>
         <details class="menu user-menu">
           <summary class="account" aria-label="账号菜单"><span class="avatar">{{ user.name.slice(0, 1).toUpperCase() }}</span><ChevronDown :size="14" /></summary>
           <div class="menu-items">
@@ -1141,7 +789,7 @@ onUnmounted(() => {
     </main>
 
     <AgentErrors v-else-if="agentErrorsPage" />
-    <main v-else-if="!current" class="projects">
+    <main v-else-if="!currentProject" class="projects">
       <aside class="project-sidebar">
         <h2 id="project-categories">项目分类</h2>
         <nav aria-labelledby="project-categories">
@@ -1188,14 +836,14 @@ onUnmounted(() => {
 
     <KnowledgeWorkspace
       v-else-if="knowledge"
-      :key="current.id"
-      :project-id="current.id"
-      :project-name="current.name"
+      :key="currentProject.id"
+      :project-id="currentProject.id"
+      :project-name="currentProject.name"
       :models="workspaceModels"
       :selected-model="selectedModel"
       :chats="chats"
       :selected-chat="selectedChat"
-      :history="history"
+      :history="conversation"
       :loading-chat="loadingChat"
       :sending="sending"
       :stopping="stopping"
@@ -1227,19 +875,19 @@ onUnmounted(() => {
       <aside id="conversation-pane" ref="conversationPane" class="conversation">
         <header class="pane-head chat-head">
           <strong>{{ knowledge ? '知识库问答' : research ? '调研对话' : ppt ? 'PPT 对话' : word ? 'Word 对话' : '建站对话' }}</strong>
-          <ChatSwitcher :project-id="current.id" :chats="chats" :selected-chat="selectedChat"
-            :has-generated-files="history.some(item => item.result_type === 'report' || item.result_type === 'ppt' || item.result_type === 'word')"
+          <ChatSwitcher :project-id="currentProject.id" :chats="chats" :selected-chat="selectedChat"
+            :has-generated-files="conversation.some(item => item.result_type === 'report' || item.result_type === 'ppt' || item.result_type === 'word')"
             :creating-chat="creatingChat" :blocked="loadingChat || sending || hasPendingAttachments" :active-generation="activeGeneration"
             @select-chat="selectChat($event)" @create-chat="createChat" @changed="onChatChanged" />
         </header>
         <div ref="thread" class="thread" aria-live="polite">
           <p v-if="loadingChat" class="meta">正在加载对话…</p>
-          <div v-else-if="!history.length" class="empty-thread">
+          <div v-else-if="!conversation.length" class="empty-thread">
             <span class="large-icon"><Sparkles :size="22" /></span>
-            <h2>{{ knowledge ? '想从资料中了解什么？' : research ? '你想了解什么？' : ppt ? '想做什么主题的 PPT？' : word ? '想撰写什么 Word 文档？' : current.revision ? '这次想做什么？' : '你想做什么网站？' }}</h2>
-            <p>{{ knowledge ? '文件解析完成后，可以提问并查看答案引用的原文。' : research ? '可以直接提问，也可以让助手调研并生成带来源的报告。' : ppt ? '描述主题、受众、页数或风格要求，Agent 会先在浏览器完成排版检查再输出。' : word ? '描述文档主题、用途、章节或内容要求，Agent 会先完成 A4 排版检查再输出。' : current.revision ? '可以提问，也可以继续修改当前网站。' : '说说要实现的功能，生成后可以继续在这里修改。' }}</p>
+            <h2>{{ knowledge ? '想从资料中了解什么？' : research ? '你想了解什么？' : ppt ? '想做什么主题的 PPT？' : word ? '想撰写什么 Word 文档？' : currentProject.revision ? '这次想做什么？' : '你想做什么网站？' }}</h2>
+            <p>{{ knowledge ? '文件解析完成后，可以提问并查看答案引用的原文。' : research ? '可以直接提问，也可以让助手调研并生成带来源的报告。' : ppt ? '描述主题、受众、页数或风格要求，Agent 会先在浏览器完成排版检查再输出。' : word ? '描述文档主题、用途、章节或内容要求，Agent 会先完成 A4 排版检查再输出。' : currentProject.revision ? '可以提问，也可以继续修改当前网站。' : '说说要实现的功能，生成后可以继续在这里修改。' }}</p>
           </div>
-          <div v-for="item in history" :key="item.id" class="message-pair">
+          <div v-for="item in conversation" :key="item.id" class="message-pair">
             <div class="user-turn">
               <div v-if="item.attachments?.length" class="message-attachments" aria-label="本轮附带文件">
                 <button v-for="file in item.attachments" :key="file.id" type="button"
@@ -1263,17 +911,17 @@ onUnmounted(() => {
               <div>
                 <span class="meta">{{ item.model_name }} · {{ item.state === 'running' ? '处理中' : item.state === 'failed' ? '处理失败' : item.state === 'stopped' ? '已停止' : item.result_type === 'answer' ? '已回复' : '已生成' }}</span>
                 <a v-if="item.result_type === 'report'" class="report-link"
-                  :href="workspaceUrl(current.id, selectedChat, item.id).href"
-                  :aria-current="reportId === item.id ? 'true' : undefined"
-                  @click.left.exact.prevent="openReport(item.id)"><FileText :size="16" /> 查看调研报告</a>
+                  :href="workspaceUrl(currentProject.id, selectedChat, item.id).href"
+                  :aria-current="selectedArtifactId === item.id ? 'true' : undefined"
+                  @click.left.exact.prevent="openArtifact(item.id)"><FileText :size="16" /> 查看调研报告</a>
                 <a v-else-if="item.result_type === 'ppt'" class="report-link"
-                  :href="workspaceUrl(current.id, selectedChat, item.id).href"
-                  :aria-current="reportId === item.id ? 'true' : undefined"
-                  @click.left.exact.prevent="openReport(item.id)"><Presentation :size="16" /> 查看 PPT</a>
+                  :href="workspaceUrl(currentProject.id, selectedChat, item.id).href"
+                  :aria-current="selectedArtifactId === item.id ? 'true' : undefined"
+                  @click.left.exact.prevent="openArtifact(item.id)"><Presentation :size="16" /> 查看 PPT</a>
                 <a v-else-if="item.result_type === 'word'" class="report-link"
-                  :href="workspaceUrl(current.id, selectedChat, item.id).href"
-                  :aria-current="reportId === item.id ? 'true' : undefined"
-                  @click.left.exact.prevent="openReport(item.id)"><BookText :size="16" /> 查看 Word 文档</a>
+                  :href="workspaceUrl(currentProject.id, selectedChat, item.id).href"
+                  :aria-current="selectedArtifactId === item.id ? 'true' : undefined"
+                  @click.left.exact.prevent="openArtifact(item.id)"><BookText :size="16" /> 查看 Word 文档</a>
                 <button v-if="item.result_type === 'report' || item.result_type === 'ppt' || item.result_type === 'word'"
                   type="button" class="quiet" @click="copyGeneratedNotice = ''; copyGeneratedMessage = item.id"><BookOpen :size="15" /> 加入个人知识库</button>
                 <div v-if="item.state === 'failed'" class="generation-error">
@@ -1281,7 +929,7 @@ onUnmounted(() => {
                   <button class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
                 </div>
                 <AgentRunDetails v-if="item.state === 'running' || item.agent_elapsed_ms != null || item.agent_events?.length"
-                  :project-id="current.id" :item="item" />
+                  :project-id="currentProject.id" :item="item" />
                 <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
                 <button v-if="item.state === 'stopped' || (item.state === 'complete' && item.result_type === 'answer' && item.has_checkpoint)"
@@ -1292,10 +940,10 @@ onUnmounted(() => {
         </div>
         <div class="editor-area">
           <div v-if="activeModel?.source === 'platform' && !activeModel.available" class="model-note">
-            <CircleAlert :size="15" /><span>平台 DeepSeek 尚未配置。<button class="link" @click="showModels">添加自己的 Key</button><template v-if="demoModel && current.kind === 'website'">，或<button class="link" @click="sample">试用待办演示</button>。</template></span>
+            <CircleAlert :size="15" /><span>平台 DeepSeek 尚未配置。<button class="link" @click="showModels">添加自己的 Key</button><template v-if="demoModel && currentProject.kind === 'website'">，或<button class="link" @click="sample">试用待办演示</button>。</template></span>
           </div>
           <div v-else-if="activeModel?.source === 'demo'" class="model-note">
-            <CircleAlert :size="15" /><span>离线样例只生成待办网站。<button class="link" @click="sample">{{ current.revision ? '填入修改示例' : '填入需求示例' }}</button></span>
+            <CircleAlert :size="15" /><span>离线样例只生成待办网站。<button class="link" @click="sample">{{ currentProject.revision ? '填入修改示例' : '填入需求示例' }}</button></span>
           </div>
           <div v-else-if="research && !researchSearchAvailable" class="model-note">
             <CircleAlert :size="15" /><span>网页搜索尚未配置，可提供公开 HTTPS 链接或 API 地址。</span>
@@ -1318,7 +966,7 @@ onUnmounted(() => {
               @remove="artifactReference = undefined" />
             <textarea ref="composerText" v-model="prompt" @keydown.enter="sendOnEnter" @paste="onComposerPaste"
               :aria-label="knowledge ? '知识库问题' : research ? '调研主题' : ppt ? 'PPT 需求' : word ? 'Word 文档需求' : '建站需求'"
-              :placeholder="knowledge ? '根据上传的资料提问…' : research ? '提问、继续讨论，或粘贴/上传文件生成调研报告…' : ppt ? '描述 PPT 主题、页数、风格，或粘贴/上传参考文件…' : word ? '描述 Word 文档主题、章节、受众，或粘贴/上传参考文件…' : current.revision ? '提问、粘贴/上传文件，或描述你想修改的地方…' : '提问、粘贴/上传参考文件，或描述你想生成的网站…'" rows="3" maxlength="6000"></textarea>
+              :placeholder="knowledge ? '根据上传的资料提问…' : research ? '提问、继续讨论，或粘贴/上传文件生成调研报告…' : ppt ? '描述 PPT 主题、页数、风格，或粘贴/上传参考文件…' : word ? '描述 Word 文档主题、章节、受众，或粘贴/上传参考文件…' : currentProject.revision ? '提问、粘贴/上传文件，或描述你想修改的地方…' : '提问、粘贴/上传参考文件，或描述你想生成的网站…'" rows="3" maxlength="6000"></textarea>
             <div class="composer-actions">
               <div class="model-choice">
                 <select v-model="selectedModel" aria-label="调用模型">
@@ -1347,9 +995,9 @@ onUnmounted(() => {
         :aria-valuenow="actualConversationWidth" @pointerdown="startDividerDrag" @pointermove="moveDivider"
         @pointerup="endDividerDrag" @pointercancel="endDividerDrag" @lostpointercapture="endDividerDrag"
         @keydown="resizeDividerByKey"></div>
-      <ReportPane v-if="research" :project-id="current.id" :report-id="reportId" @reference="addArtifactReference" />
-      <PptPane v-else-if="ppt" :project-id="current.id" :deck-id="reportId" @reference="addArtifactReference" />
-      <WordPane v-else-if="word" :project-id="current.id" :doc-id="reportId" @reference="addArtifactReference" />
+      <ReportPane v-if="research" :project-id="currentProject.id" :report-id="selectedArtifactId" @reference="addArtifactReference" />
+      <PptPane v-else-if="ppt" :project-id="currentProject.id" :deck-id="selectedArtifactId" @reference="addArtifactReference" />
+      <WordPane v-else-if="word" :project-id="currentProject.id" :doc-id="selectedArtifactId" @reference="addArtifactReference" />
       <section v-else class="result">
         <header class="pane-head result-head">
           <div class="tabs" aria-label="结果视图">
@@ -1358,30 +1006,30 @@ onUnmounted(() => {
             <button :aria-pressed="tab === 'data'" @click="setTab('data')"><Database :size="16" /> 数据表</button>
           </div>
           <div v-if="tab === 'preview'" class="preview-actions">
-            <span class="status" :class="current.draftRevision ? 'starting' : current.preview"><i></i>{{ starting ? '处理中' : current.revision || current.draftRevision || current.hasSavedDraft ? stateLabel(current) : '未生成' }}</span>
-            <button v-if="current.revision" type="button" @click="manageShare('open')"><Link2 :size="16" /> 分享预览</button>
-            <button v-if="current.hasSavedDraft && !current.draftRevision" type="button" :disabled="starting" @click="runPreview(true, true)"><Play :size="15" /> 预览候选</button>
-            <template v-if="current.preview === 'running' || current.draftRevision">
+            <span class="status" :class="currentProject.draftRevision ? 'starting' : currentProject.preview"><i></i>{{ starting ? '处理中' : currentProject.revision || currentProject.draftRevision || currentProject.hasSavedDraft ? stateLabel(currentProject) : '未生成' }}</span>
+            <button v-if="currentProject.revision" type="button" @click="manageShare('open')"><Link2 :size="16" /> 分享预览</button>
+            <button v-if="currentProject.hasSavedDraft && !currentProject.draftRevision" type="button" :disabled="starting" @click="startPreview('draft')"><Play :size="15" /> 预览候选</button>
+            <template v-if="currentProject.preview === 'running' || currentProject.draftRevision">
               <button class="icon" type="button" title="刷新预览" aria-label="刷新预览" @click="loadPreview"><RotateCw :size="16" /></button>
-              <button class="quiet" type="button" :disabled="starting" @click="runPreview(false)"><Square :size="14" /> 停止</button>
+              <button class="quiet" type="button" :disabled="starting" @click="stopPreview()"><Square :size="14" /> 停止</button>
             </template>
-            <button v-else-if="current.revision" type="button" :disabled="starting" @click="runPreview(true)"><Play :size="15" /> 启动预览</button>
+            <button v-else-if="currentProject.revision" type="button" :disabled="starting" @click="startPreview()"><Play :size="15" /> 启动预览</button>
           </div>
           <span v-else-if="tab === 'source' && source" class="source-label"><LockKeyhole :size="14" /> 只读 · 版本 {{ source.version }}</span>
-          <span v-else-if="tab === 'data' && current.revision" class="source-label"><LockKeyhole :size="14" /> 正式数据 · 只读</span>
+          <span v-else-if="tab === 'data' && currentProject.revision" class="source-label"><LockKeyhole :size="14" /> 正式数据 · 只读</span>
         </header>
         <div v-if="tab === 'preview'" class="result-stage">
           <p v-if="previewError" class="error notice" role="alert">{{ previewError }}</p>
-          <PreviewFrame v-if="preview" :key="previewReload" :request-path="'projects/' + current.id + '/preview/request'" :value="preview"
+          <PreviewFrame v-if="preview" :key="previewReload" :request-path="'projects/' + currentProject.id + '/preview/request'" :value="preview"
             @expired="refreshWorkspace" @reference="addArtifactReference" />
           <div v-else class="empty-preview">
             <span class="large-icon"><Monitor :size="27" /></span>
-            <h2>{{ starting ? '正在准备预览' : current.revision ? '预览已停止' : current.hasSavedDraft ? '候选版本已保存' : running ? '正在生成首版' : '还没有预览' }}</h2>
-            <p>{{ current.revision ? '启动后可以在这里试用网站。' : current.hasSavedDraft ? '可打开已保存的候选版本查看进度。' : running ? '首个候选版本启动后会显示在这里。' : '生成首版后可以在这里试用网站。' }}</p>
-            <button v-if="current.revision && !starting" @click="runPreview(true)"><Play :size="16" /> 启动预览</button>
+            <h2>{{ starting ? '正在准备预览' : currentProject.revision ? '预览已停止' : currentProject.hasSavedDraft ? '候选版本已保存' : running ? '正在生成首版' : '还没有预览' }}</h2>
+            <p>{{ currentProject.revision ? '启动后可以在这里试用网站。' : currentProject.hasSavedDraft ? '可打开已保存的候选版本查看进度。' : running ? '首个候选版本启动后会显示在这里。' : '生成首版后可以在这里试用网站。' }}</p>
+            <button v-if="currentProject.revision && !starting" @click="startPreview()"><Play :size="16" /> 启动预览</button>
           </div>
         </div>
-        <ProjectDataPane v-else-if="tab === 'data'" :key="current.id" :project-id="current.id" :revision="current.revision" />
+        <ProjectDataPane v-else-if="tab === 'data'" :key="currentProject.id" :project-id="currentProject.id" :revision="currentProject.revision" />
         <div v-else-if="source" class="source-stage">
           <nav aria-label="项目文件">
             <span class="source-nav-label">文件</span>
@@ -1396,7 +1044,7 @@ onUnmounted(() => {
           </section>
         </div>
         <div v-else class="empty-preview">
-          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ current.revision ? '正在读取源码' : '还没有源码' }}</h2>
+          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ currentProject.revision ? '正在读取源码' : '还没有源码' }}</h2>
         </div>
       </section>
     </main>
@@ -1409,7 +1057,7 @@ onUnmounted(() => {
         <button class="icon" aria-label="关闭" @click="closeModal"><X :size="20" /></button>
       </header>
       <template v-if="modal === 'attachment' && previewAttachment">
-        <img v-if="previewAttachment.image_mime && current" :src="'./api/projects/' + current.id + '/attachments/' + previewAttachment.id + '/image'"
+        <img v-if="previewAttachment.image_mime && currentProject" :src="'./api/projects/' + currentProject.id + '/attachments/' + previewAttachment.id + '/image'"
           :alt="previewAttachment.name" class="attachment-preview-image">
         <img v-else-if="previewAttachment.thumbnail" :src="previewAttachment.thumbnail" :alt="previewAttachment.name" class="attachment-preview-image">
         <template v-if="previewAttachment.text">
@@ -1475,8 +1123,8 @@ onUnmounted(() => {
       </form>
     </section>
   </div>
-  <SaveGeneratedFile v-if="current && copyGeneratedMessage"
-    :project-id="current.id" :message-id="copyGeneratedMessage"
+  <SaveGeneratedFile v-if="currentProject && copyGeneratedMessage"
+    :project-id="currentProject.id" :message-id="copyGeneratedMessage"
     @close="copyGeneratedMessage = ''"
     @saved="copyGeneratedMessage = ''; copyGeneratedNotice = $event"
   />

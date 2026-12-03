@@ -92,8 +92,8 @@ flowchart TD
 
 ## 项目结构与本地运行
 
-- `src/` 包含 Vue 工作台、网站预览和三种成果的编辑面板。
-- `server/` 包含 Fastify API、共享 ReAct 执行循环、四项功能的生成逻辑、存储与导出服务。
+- `src/App.vue` 负责工作台导航与页面组装。`src/workspace/` 管理对话附件、面板宽度和网站预览，成果编辑面板各有独立组件。
+- `server/app.mjs` 组装 Fastify 服务。`server/*-routes.mjs` 按业务注册 API，生成请求由 `generation-routes.mjs` 调度到网站、文档和知识库的生成逻辑。
 - `deploy/` 包含 Linux 部署使用的 systemd 服务、容器镜像和沙箱启动器配置。
 - `test/` 包含生成流程、API、预览和调研报告测试。
 

@@ -3,6 +3,7 @@ import { request } from 'node:https';
 import { isIP } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
 import ipaddr from 'ipaddr.js';
+import { decodeDeepSeekStrictCalls, deepSeekStrictMessages, deepSeekStrictTools } from './deepseek-tools.mjs';
 
 export class PublicError extends Error {
   constructor(status, message) {
@@ -258,10 +259,16 @@ function deepSeekChineseMessages(messages) {
 
 export async function chatCompletion(config, messages, maxTokens, options = {}) {
   const endpoint = parseEndpoint(config.baseUrl);
-  if (!endpoint.pathname.endsWith('/chat/completions')) {
+  const host = endpoint.hostname.replace(/^\[|\]$/g, '');
+  const officialDeepSeek = host.toLowerCase().replace(/\.$/, '') === 'api.deepseek.com';
+  const strictTools = officialDeepSeek && options.strictTools && options.tools?.length
+    ? deepSeekStrictTools(options.tools) : undefined;
+  if (strictTools) {
+    endpoint.pathname = '/beta/chat/completions';
+    messages = deepSeekStrictMessages(messages, strictTools);
+  } else if (!endpoint.pathname.endsWith('/chat/completions')) {
     endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/chat/completions';
   }
-  const host = endpoint.hostname.replace(/^\[|\]$/g, '');
   let addresses;
   const timeout = AbortSignal.timeout(options.test ? 15000 : 120000);
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -280,7 +287,7 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     throw new PublicError(400, '模型接口必须解析到公开 IP 地址。');
   }
   const pinned = addresses.find(({ family }) => family === 4) ?? addresses[0];
-  const useChineseMetadata = options.thinking && host.toLowerCase().replace(/\.$/, '') === 'api.deepseek.com' &&
+  const useChineseMetadata = options.thinking && officialDeepSeek &&
     ['deepseek-flash', 'deepseek-v4-pro'].includes(config.model);
   const payload = JSON.stringify({
     model: config.model,
@@ -290,7 +297,7 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
       thinking: { type: options.thinking ? 'enabled' : 'disabled' },
       ...(options.thinking ? { reasoning_effort: 'low' } : {})
     } : {}),
-    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.tools ? { tools: strictTools ?? options.tools } : {}),
     ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
     ...(options.stream ? { stream: true, stream_options: { include_usage: true } } : {})
   });
@@ -329,6 +336,9 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
   if (result.finishReason === 'content_filter') throw new PublicError(422, '模型服务未完成这次请求，请检查需求后重试。');
   if (typeof result.message?.content !== 'string' && !result.message?.tool_calls?.length) {
     throw new PublicError(502, '模型没有返回文本内容。');
+  }
+  if (strictTools && Array.isArray(result.message?.tool_calls)) {
+    result.message.tool_calls = decodeDeepSeekStrictCalls(result.message.tool_calls, options.tools);
   }
   return result;
 }

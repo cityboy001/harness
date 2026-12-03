@@ -7,7 +7,7 @@ import { PublicError, toolArgumentLimit } from './models.mjs';
 import { maxWorkspaceArtifactMiB, maxWorkspaceArtifactsPerCall } from './generation-browser.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
-import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, sourceEditTool, sourceTool, validateSourceEditShape, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
+import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, sourceEditTool, sourceSearchExample, sourceTool, validateSourceEditShape, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
 import { cachedShellSourcePaths, shellReadsProjectSource } from './source-read-command.mjs';
 
 const version = 1;
@@ -17,7 +17,7 @@ const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮
 const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan。每达成一个节点的条件就用 complete_plan_step 提交结果和证据。一次改动或验收覆盖多个连续节点时，用 complete_plan_step 的 steps 一次登记。所有节点标记 completed 后才能交付；如果最后一个节点依赖浏览器验收，先运行 checks，再完成节点并交付。只有需要调整计划时才再次调用 update_plan。',
-  '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 或 node 的 readFileSync 分段读取、正则扫描源码。搜索关键词用 inspect_source 的 search.terms，例如 {"search":{"terms":["scrim"]}}。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。不要用 run_command 写 HTML、CSS、JS、JSON 或图片。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON、SVG、PNG、JPG、WEBP、GIF，仅用相对 /api/ 路径发出 JSON 请求。',
+  '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 或 node 的 readFileSync 分段读取、正则扫描源码。搜索时把关键词、文件范围和上下文行数放在 search 内，例如 ' + sourceSearchExample + '。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。不要用 run_command 写 HTML、CSS、JS、JSON 或图片。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON、SVG、PNG、JPG、WEBP、GIF，仅用相对 /api/ 路径发出 JSON 请求。',
   '动手前列出要修改的文件和需要参考的文件，尚未拿到全文的全部放进一次 inspect_source 的 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}。已在“当前工作区源码”中的直接使用。先确定同一需求涉及的所有改动，再用一次 edit_source 合并写入。一个文件改多处时在 edits 中重复填同一个 path，多个文件也写在同一次调用；新增或删除文件用同一调用的 changes。成功后直接验收；只有验收发现新问题、还有待确认的改动或达到工具限制时才追加写入。重试前用当前源码确认哪些改动已经生效，跳过相同替换和已删除的文件。没有计划或所有节点已完成时，可用 run_command 的 checks 和 deliverSummary 一次验收并交付；仍有节点待完成时，先验收，再登记节点和交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本浏览器验收结果的 evidenceCallIds 时，交付只提交这个数组。',
   '更换背景或插画时，先定位实际使用的元素并选定素材。第一次写入用同一个 edit_source 提交已确定的素材、页面引用、样式和旧资源清理。清理前确认旧资源确实存在且不再被引用。用户指定使用 HTTPS 图片链接时，找到符合主题的真实图片地址，写入 img 的 src；不要用空白占位图替代。下载成功只表示拿到了候选图片，核对画面符合需求再使用。普通海边、服装和动漫风格描述可直接用于搜索，不要仅凭这些描述判定需要拒绝。确认新图已加载后，立即执行正式验收并用 deliverSummary 交付；只有验收失败或发现具体问题时才继续调整。',
   '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。用户实际会点击的按钮超时时，检查遮挡、层级和可用状态，修复后保留原点击和结果断言。例如点击保存后，断言新记录出现在列表；按钮数量、输入框的值或一次按键成功只说明对应检查通过。',
@@ -313,7 +313,7 @@ export async function runWebAgent({
   handlers.set('run_command', async (args, callId) => {
     const { command: shell, timeoutMs, verification, launch, steps: actions, deliverSummary, regression } = validateCommand(args);
     if (shell && !verification && shellReadsProjectSource(shell)) {
-      throw new CommandArgumentError('读取或搜索项目源码请用 inspect_source。全文用 paths，例如 {"paths":["app.css","app.js"]}。关键词用 search，例如 {"search":{"terms":["scrim"]}}。不要用 node 的 readFileSync 或正则扫描源码。');
+      throw new CommandArgumentError('读取或搜索项目源码请用 inspect_source。全文用 paths，例如 {"paths":["app.css","app.js"]}。关键词用 search，例如 ' + sourceSearchExample + '。不要用 node 的 readFileSync 或正则扫描源码。');
     }
     const cached = shell && !verification && !state.recovery ? cachedShellSourcePaths(shell, knownSources) : [];
     if (cached.length) return { status: 'passed', redundantSourceRead: true, reusedPaths: cached,
@@ -793,7 +793,7 @@ export async function runWebAgent({
         (index === history.length - 1 ? 0 : exchange.resultBytesOmitted), 0);
       onUsage?.({ modelTurns: 1, historyBytesOmitted });
       const completion = await complete(messages, maxTokens, {
-        ...(checkCurrentDraft ? {} : { tools: recoveringReadLoop ? recoveryDefinitions : definitions }),
+        ...(checkCurrentDraft ? {} : { tools: recoveringReadLoop ? recoveryDefinitions : definitions, strictTools: true }),
         signal: deadline, stream: true, onReasoning
       });
       const { usage } = completion;

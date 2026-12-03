@@ -25,12 +25,14 @@ const layoutExample = {
   ] }
 };
 
+const shellCompatibility = '命令由 Linux 容器的 /bin/sh 按 POSIX sh 语法执行。请避免 Bash 扩展，例如 <(...)、>(...)、[[ ... ]] 和数组。';
+
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
   'run_command 支持 shell、后端检查和带断言的浏览器验收。需要打开页面、逐步操作或观察时使用 browser_operate。普通 shell 只传 command，用来运行测试、查询数据和临时脚本。源码修改用 edit_source。后端检查传 verification:"backend"，平台先用真实 QuickJS 检查 server.js，再运行可选的 API 断言命令。断言失败应非零退出。验收命令不要修改项目文件，测试脚本可写到临时目录。工具已返回 exitCode；不要追加 echo $?, true 或成功命令来掩盖失败。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  '任务容器使用 /bin/sh，每次从项目根目录开始。可用 curl、Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，关键词用 search.terms。不要用 cat、sed、grep、head、tail，也不要用 node 的 readFileSync 或正则扫描 HTML、CSS、JS、JSON。',
+  shellCompatibility + '每次调用从项目根目录开始。比较两段命令输出时，可在带引号的 heredoc 中用 Node.js 断言，或将输出写到临时文件再比较。可用 curl、Git、Node.js、playwright-core 和 node:sqlite；不用猜 Python、rg、sqlite3。不超过 3MB 的源码用 inspect_source 一次取全文，关键词用 search.terms。不要用 cat、sed、grep、head、tail，也不要用 node 的 readFileSync 或正则扫描 HTML、CSS、JS、JSON。',
   '下载公开素材时用 run_command，把同批候选下载到 $SHOTS 的明确文件名，再用 get_workspace_artifacts 的一个 paths 数组查看，例如 {"paths":["a.jpg","b.jpg","c.jpg"]}。每个文件最多 ' + maxWorkspaceArtifactMiB + ' MiB。下载示例：curl --fail --location --silent --show-error --max-time 20 --output "$SHOTS/a.jpg" "https://example.com/asset.jpg"。用户指定 HTTPS 图片链接时保留该链接，按 browser_operate 指引验证实际加载；其他情况可用 edit_source 将素材保存到项目并用相对路径引用。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
@@ -60,7 +62,7 @@ export const runCommandTool = {
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
-        command: { type: 'string', description: 'Linux /bin/sh 命令或多行脚本。当前目录是项目根目录，每次调用独立执行。多行源码可用带引号的 heredoc。' },
+        command: { type: 'string', description: shellCompatibility + '当前目录是项目根目录，每次调用独立执行。多行脚本可用带引号的 heredoc。' },
         timeoutMs: { type: 'integer', minimum: 100, maximum: 60000, description: '仅限制 shell 命令，单位毫秒，默认 20000。' },
         verification: { type: 'string', enum: ['browser', 'backend'] },
         regression: { type: 'object', additionalProperties: false, description: '仅用于后端检查。首次传 script，保存并运行；修改后传 {}，复用同一脚本。此时省略 command。',
@@ -227,6 +229,12 @@ export function shellFailure(result) {
   if (result.status === 'failed' && /syntax error: redirection unexpected/i.test(result.error ?? result.output ?? '')) {
     return { ...result, errorCode: 'SHELL_REDIRECTION_SYNTAX',
       retryHint: '先检查命令中前面的文件写入是否已生效。多行 JavaScript 或包含 HTML 引号的脚本用 node <<\'NODE\' heredoc，避免把它们嵌入 node -e 的 shell 单引号。' };
+  }
+  const shellSyntaxError = /^(?:\/bin\/sh|sh|\/[^:\r\n]+\/command\.sh): (?:line )?\d+: Syntax error:/im;
+  if (result.status === 'failed' && result.exitCode === 2 &&
+      [result.error, result.output].some(text => shellSyntaxError.test(text ?? ''))) {
+    return { ...result, errorCode: 'SHELL_SYNTAX',
+      retryHint: shellCompatibility + '如有前置写入，先核对是否已生效。将失败的语法改写成 POSIX sh 后再运行。比较输出可用临时文件，或通过带引号的 heredoc 运行 Node.js 断言。' };
   }
   return result;
 }

@@ -4,6 +4,8 @@
 
 ## 1. run_command
 
+命令由 Linux 容器的 `/bin/sh` 按 POSIX sh 语法执行。比较输出可写入临时文件后用 `diff`，或使用带引号的 heredoc 运行 Node.js 断言。请避免 Bash 扩展，例如 `<(…)`、`>(…)`、`[[ … ]]` 和数组。
+
 一条命令一个调用。命令最长 16 KB。Chromium 不会因为一条命令超时或失败而退出；只有 `browser-close` 或本轮任务结束才会关掉它。
 
 | 命令 | 作用 |
