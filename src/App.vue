@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
-  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, FileCode2, FileText, LayoutGrid,
+  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, FileCode2, FileText, Image as ImageIcon, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
@@ -20,6 +20,9 @@ import WordPane from './WordPane.vue';
 import { useChatAttachments } from './workspace/useChatAttachments';
 import { useConversationDivider } from './workspace/useConversationDivider';
 import { useWebsitePreview } from './workspace/useWebsitePreview';
+import { formatFileSize } from './workspace/sourceFiles';
+import SourceFileTree from './workspace/SourceFileTree.vue';
+import KnowledgeImagePreview from './knowledge/KnowledgeImagePreview.vue';
 import KnowledgeViewStatus from './knowledge/KnowledgeViewStatus.vue';
 
 const KnowledgeWorkspace = defineAsyncComponent({
@@ -103,6 +106,8 @@ const {
   preview, previewReload, previewError, starting,
   loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
 } = useWebsitePreview(currentProject, workspaceError);
+const previewImage = computed(() => binaryFile.value?.mime.startsWith('image/') === true);
+const sourceDownloadName = computed(() => sourceFile.value.split('/').at(-1) || sourceFile.value);
 
 const shareToken = new URL(location.href).searchParams.get('share');
 const agentErrorsPage = ref(new URL(location.href).searchParams.get('view') === 'agent-errors');
@@ -1033,13 +1038,24 @@ onUnmounted(() => {
         <div v-else-if="source" class="source-stage">
           <nav aria-label="项目文件">
             <span class="source-nav-label">文件</span>
-            <button v-for="file in fileNames" :key="file" :aria-pressed="sourceFile === file" @click="sourceFile = file"><FileCode2 :size="15" /> {{ file }}</button>
+            <SourceFileTree :key="currentProject.id" :files="fileNames" :selected="sourceFile" @select="sourceFile = $event" />
           </nav>
           <section class="source-editor" aria-label="源码查看器">
-            <header class="source-file-heading"><FileCode2 :size="15" aria-hidden="true" /><span>{{ sourceFile }}</span></header>
-            <div v-if="binaryFile" class="source-file-heading">
-              <span>{{ binaryFile.mime }} · {{ binaryFile.bytes.toLocaleString() }} 字节</span>
-              <a :href="binaryFileUrl" download>下载文件</a>
+            <header class="source-file-heading">
+              <ImageIcon v-if="previewImage" :size="15" aria-hidden="true" />
+              <FileCode2 v-else :size="15" aria-hidden="true" />
+              <span>{{ sourceFile }}</span>
+            </header>
+            <div v-if="previewImage && binaryFileUrl" class="source-image-pane">
+              <div class="source-file-meta">
+                <span>{{ binaryFile?.mime }} · {{ formatFileSize(binaryFile?.bytes ?? 0) }}</span>
+                <a :href="binaryFileUrl" :download="sourceDownloadName">下载文件</a>
+              </div>
+              <KnowledgeImagePreview :key="binaryFileUrl" :src="binaryFileUrl" :name="sourceFile" />
+            </div>
+            <div v-else-if="binaryFile" class="source-file-meta">
+              <span>{{ binaryFile.mime }} · {{ formatFileSize(binaryFile.bytes) }}</span>
+              <a :href="binaryFileUrl" :download="sourceDownloadName">下载文件</a>
             </div>
             <div v-else :key="sourceFile" class="source-scroll" tabindex="0" aria-label="只读源码">
               <span class="source-gutter" aria-hidden="true">{{ sourceLineNumbers }}</span>

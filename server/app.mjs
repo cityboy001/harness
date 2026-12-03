@@ -257,10 +257,13 @@ export async function createApp(config) {
     const bytes = typeof path === 'string' && projectFilePath.test(path)
       ? store.readProjectBinary(version.files, path, version.id, messageId) : null;
     if (!bytes) throw new PublicError(404, '找不到该版本的文件。');
+    const mime = projectFileMime(path);
+    // 图片要能在源码面板里直接显示，下载链接仍用 a[download] 保存。
+    const disposition = mime.startsWith('image/') ? 'inline' : 'attachment';
     return reply.header('Cache-Control', 'private, no-store')
       .header('X-Content-Type-Options', 'nosniff')
-      .header('Content-Disposition', 'attachment; filename="' + path.split('/').at(-1) + '"')
-      .type(projectFileMime(path)).send(bytes);
+      .header('Content-Disposition', disposition + '; filename="' + path.split('/').at(-1) + '"')
+      .type(mime).send(bytes);
   }
   const shareProject = (row) => ({
     id: "share:" + row.id,

@@ -8,15 +8,18 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 import paramiko
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_TEMP = ROOT / ".tmp-build"
 
 
 def credentials(path):
@@ -27,15 +30,59 @@ def credentials(path):
     return tuple(entry[1].strip() for entry in entries)
 
 
+def build_env(args):
+    # Vite 和 esbuild 的临时文件集中放在仓库内，发布结束后整目录删除。
+    BUILD_TEMP.mkdir(parents=True, exist_ok=True)
+    return {
+        **os.environ,
+        "BUILDER_TEST_CHROMIUM": str(args.chromium.resolve()),
+        "TEMP": str(BUILD_TEMP),
+        "TMP": str(BUILD_TEMP),
+    }
+
+
+def release_process_temp():
+    # 当前进程的临时目录如果就在 .tmp-build 里，先挪走，否则目录被占用删不掉。
+    current = Path(tempfile.gettempdir()).resolve()
+    build = BUILD_TEMP.resolve()
+    if current != build and build not in current.parents:
+        return
+    fallback = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp"
+    if not fallback.is_dir():
+        fallback = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Temp"
+    os.environ["TEMP"] = os.environ["TMP"] = str(fallback)
+    tempfile.tempdir = None
+
+
+def remove_build_temp():
+    def unlock(function, path, _exc_info):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    if not BUILD_TEMP.exists():
+        return
+    release_process_temp()
+    for attempt in range(5):
+        try:
+            shutil.rmtree(BUILD_TEMP, onerror=unlock)
+            print(f"Removed {BUILD_TEMP}", flush=True)
+            return
+        except OSError as error:
+            sharing_violation = getattr(error, "winerror", None) in {5, 32}
+            if attempt == 4 or not sharing_violation:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
 def build_and_test(args):
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if not npm:
         raise ValueError("npm is required.")
-    env = {**os.environ, "BUILDER_TEST_CHROMIUM": str(args.chromium.resolve())}
+    env = build_env(args)
     subprocess.run(["git", "status", "--short"], cwd=ROOT, check=True)
     if not args.reuse_dependencies:
-        subprocess.run([npm, "ci"], cwd=ROOT, check=True)
-    subprocess.run([npm, "run", "build"], cwd=ROOT, check=True)
+        subprocess.run([npm, "ci"], cwd=ROOT, env=env, check=True)
+    subprocess.run([npm, "run", "build"], cwd=ROOT, env=env, check=True)
     if args.skip_tests:
         return
     # Browser fixtures have short action deadlines, so avoid contention between test files.
@@ -103,10 +150,12 @@ def main():
     args = parser.parse_args()
     if not args.skip_tests and not args.chromium.is_file():
         parser.error("Set --chromium to the path of an installed Chromium browser.")
+    code = 0
     try:
         login = credentials(args.credentials)
         build_and_test(args)
         release = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        release_process_temp()
         with tempfile.TemporaryDirectory(prefix="builder-deploy-") as directory:
             archive = Path(directory) / f"builder-{release}.tar.gz"
             digest = package(archive)
@@ -114,11 +163,17 @@ def main():
             publish(login, args.bind_address, archive, release, digest)
     except subprocess.CalledProcessError:
         print("A local deployment command failed. No release was uploaded.", file=sys.stderr)
-        return 1
+        code = 1
     except (OSError, ValueError, RuntimeError, paramiko.SSHException) as error:
         print(f"Deployment failed: {error}", file=sys.stderr)
-        return 1
-    return 0
+        code = 1
+    finally:
+        try:
+            remove_build_temp()
+        except OSError as error:
+            print(f"Failed to remove {BUILD_TEMP}: {error}", file=sys.stderr)
+            code = 1
+    return code
 
 
 if __name__ == "__main__":

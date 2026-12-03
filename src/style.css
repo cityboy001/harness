@@ -779,16 +779,40 @@ button.kb-pptx-thumb[aria-current="page"] {
 .empty-preview p { max-width: 36ch; }
 .source-stage {
   background: var(--canvas); flex: 1; min-width: 0; min-height: 0; display: grid;
-  grid-template-columns: minmax(110px, 22%) minmax(0, 1fr); gap: 11px; padding: clamp(9px, 1.5vw, 18px);
+  grid-template-columns: minmax(220px, 260px) minmax(0, 1fr); gap: 11px; padding: clamp(9px, 1.5vw, 18px);
 }
-.source-stage nav { display: flex; min-width: 0; min-height: 0; flex-direction: column; align-items: stretch; gap: 3px; overflow-y: auto; padding: 4px; }
-.source-nav-label { padding: 3px 7px 5px; color: var(--muted); font-size: .75rem; font-weight: 650; }
-.source-stage button { justify-content: flex-start; width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; border-color: transparent; background: transparent; }
-.source-stage button[aria-pressed="true"] { background: var(--tint); }
+.source-stage nav { display: flex; min-width: 0; min-height: 0; flex-direction: column; align-items: stretch; overflow: hidden; padding: 4px; background: var(--sidebar); border: 1px solid var(--line); border-radius: 9px; }
+.source-nav-label { padding: 3px 7px 6px; color: var(--muted); font-size: .75rem; font-weight: 650; }
+.source-tree { flex: 1; min-height: 0; overflow: auto; padding: 0 2px 8px; }
+.source-tree-row {
+  display: flex; align-items: center; gap: 5px; width: 100%; min-height: 32px;
+  padding: 4px 6px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--ink); font-size: .84rem; font-weight: 480; text-align: left;
+  white-space: nowrap; cursor: pointer; user-select: none;
+}
+.source-tree-row:hover { background: var(--hover); }
+.source-stage button.source-tree-row[aria-pressed="true"] { background: var(--tint); border-color: transparent; color: var(--accent); font-weight: 560; }
+.source-tree-chevron {
+  width: 20px; height: 20px; min-height: 20px; padding: 0; border: 0;
+  background: transparent; color: var(--muted); border-radius: 4px; flex-shrink: 0;
+}
+.source-tree-chevron:hover { background: #dfe3ea; }
+.source-tree-spacer { width: 20px; flex-shrink: 0; }
+.source-tree-icon { flex-shrink: 0; color: var(--muted); }
+.source-tree-icon.type-folder { color: #d9931c; }
+.source-tree-icon.type-image { color: #216473; }
+.source-tree-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .source-file-heading { display: flex; align-items: center; gap: 7px; padding: 8px 11px; border-bottom: 1px solid var(--line); color: var(--muted); font: .75rem/1.5 var(--mono); }
 .source-file-heading svg { flex-shrink: 0; }
 .source-file-heading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-file-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 11px; border-bottom: 1px solid var(--line); color: var(--muted); font: .75rem/1.5 var(--mono);
+}
+.source-file-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-file-meta a { flex-shrink: 0; color: var(--accent); }
+.source-image-pane { flex: 1; min-height: 320px; display: flex; flex-direction: column; }
 .source-scroll { display: grid; grid-template-columns: max-content minmax(max-content, 1fr); flex: 1; min-height: 0; max-height: 65dvh; overflow: auto; font: .8125rem/1.375rem var(--mono); tab-size: 2; overscroll-behavior: contain; }
 .source-scroll:focus-visible { outline-offset: -2px; }
 .source-gutter {
@@ -991,6 +1015,7 @@ button.kb-pptx-thumb[aria-current="page"] {
   .has-workspace .workspace { min-height: 0; grid-template-rows: minmax(0, 1fr); }
   .has-workspace :is(.conversation, .result, .thread, .empty-preview, .result-stage iframe) { min-height: 0; }
   .has-workspace :is(.thread, .source-scroll) { max-height: none; }
+  .has-workspace .source-image-pane { min-height: 0; }
   .has-workspace :is(.pane-head, .editor-area) { flex-shrink: 0; }
 }
 @media (max-width: 620px) {
@@ -1002,9 +1027,7 @@ button.kb-pptx-thumb[aria-current="page"] {
   .empty-thread { min-height: 115px; }
   .model-choice select { max-width: min(124px, 38vw); }
   .source-stage { grid-template-columns: minmax(0, 1fr); }
-  .source-stage nav { flex-direction: row; align-items: center; overflow-x: auto; }
-  .source-stage nav > * { flex: none; }
-  .source-stage button { width: auto; white-space: nowrap; }
+  .source-stage nav { max-height: 240px; }
   .source-scroll { min-height: max(225px, 40dvh); }
   .word-workspace-body { flex-direction: column; }
   .word-outline { width: 100%; max-height: 128px; border-right: 0; border-bottom: 1px solid var(--line); }
