@@ -14,7 +14,12 @@ const actionNames = [
   "assert_layout",
   "screenshot",
 ];
-export const insetMetrics = ["leftInset", "rightInset", "topInset", "bottomInset"];
+export const insetMetrics = [
+  "leftInset",
+  "rightInset",
+  "topInset",
+  "bottomInset",
+];
 export const alignmentMetrics = new Set([
   "leftAlignment",
   "rightAlignment",
@@ -76,6 +81,9 @@ export const maxActions = 20;
 export const maxAcceptanceActions = 36;
 export const maxScreenshotsPerCall = 2;
 export const maxScreenshotBytes = 1_000_000;
+export const maxWorkspaceArtifactMiB = 4;
+export const maxWorkspaceArtifactBytes = maxWorkspaceArtifactMiB * 1024 * 1024;
+export const maxWorkspaceArtifactsPerCall = 3;
 export const maxPlaywrightScreenshotPayloadBytes = 8_000_000;
 
 export function previewTestActions(actions) {
@@ -142,7 +150,9 @@ export function describeBrowserCheck(result, actions, launch) {
   for (const [index, step] of actions.entries()) {
     const outcome = result.steps?.[index];
     const target = step.selector ? ` ${step.selector}` : "";
-    const expected = ["assert_text", "assert_value"].includes(step.action) ? `「${step.value}」` : "";
+    const expected = ["assert_text", "assert_value"].includes(step.action)
+      ? `「${step.value}」`
+      : "";
     const status = outcome ? (outcome.ok ? "通过" : "未通过") : "未执行";
     lines.push(
       `${index + 1}. ${names[step.action]}${target}${expected} · ${status}${outcome?.error ? `。${outcome.error}` : ""}`,
@@ -490,7 +500,10 @@ export function previewActionError(
         limit: threshold,
         tolerance,
       } = step;
-      if ((!referenceMetrics.has(metric) || scope !== undefined) && !validSelector(scope))
+      if (
+        (!referenceMetrics.has(metric) || scope !== undefined) &&
+        !validSelector(scope)
+      )
         return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。Inset 用 selector 指定被测元素、scope 指定容器，例如 selector:"#editor", scope:"#workspace"。`;
       if (!layoutMetrics.includes(metric))
         return `${label}的 metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join("、")}。`;
@@ -646,9 +659,15 @@ export function compareLayout(step, actual, baseline) {
   const context =
     `${actual.page}（${actual.width} × ${actual.height}）中 ${step.selector} 的 ${step.metric}，` +
     `参照 ${step.reference ?? step.scope}，实测 ${value} px`;
-  const reversed = step.metric === "horizontalGap" && actual.target?.right <= actual.reference?.left ||
-    step.metric === "verticalGap" && actual.target?.bottom <= actual.reference?.top;
-  const hint = !ok && reversed ? " 目标和参照的方向相反；若只要求间隔，请用对应的 Spacing。" : "";
+  const reversed =
+    (step.metric === "horizontalGap" &&
+      actual.target?.right <= actual.reference?.left) ||
+    (step.metric === "verticalGap" &&
+      actual.target?.bottom <= actual.reference?.top);
+  const hint =
+    !ok && reversed
+      ? " 目标和参照的方向相反；若只要求间隔，请用对应的 Spacing。"
+      : "";
   return {
     status: ok ? "passed" : "failed",
     detail: `${context}${relativeLayout(step) ? `，基线 ${from} px` : ""}，${expectation}。${hint}`,
@@ -691,7 +710,8 @@ export function createBrowserTools(
     onCandidate,
     requireBrowser,
     comparisonFiles = prior,
-    savedCoverage, onCoverage,
+    savedCoverage,
+    onCoverage,
     allowScreenshots = true,
     requireAcceptance = false,
   } = {},
@@ -803,7 +823,8 @@ export function createBrowserTools(
       if (attempts + pending.size > browserTestLimit)
         return { status: "exhausted", error: "本轮剩余浏览器验收次数不足。" };
       if (candidate !== undefined) {
-        for (const [context, required] of coverage) requiredCoverage.set(context, required);
+        for (const [context, required] of coverage)
+          requiredCoverage.set(context, required);
         onCoverage?.([...requiredCoverage], checks);
       }
       accepted.delete(candidate);

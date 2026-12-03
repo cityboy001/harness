@@ -1284,7 +1284,8 @@ onUnmounted(() => {
                   :project-id="current.id" :item="item" />
                 <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
-                <button v-if="item.state === 'stopped'" class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
+                <button v-if="item.state === 'stopped' || (item.state === 'complete' && item.result_type === 'answer' && item.has_checkpoint)"
+                  class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
               </div>
             </div>
           </div>

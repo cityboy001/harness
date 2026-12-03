@@ -20,8 +20,8 @@ const operations = {
   close: ['tabId']
 };
 const properties = {
-  operation: { type: 'string', enum: Object.keys(operations), description: 'open 新开页面，list 查看标签页，act 在已有页执行步骤，navigate 在原标签页切换项目 HTML，close 关闭指定标签页。' },
-  tabId: { type: 'string', description: 'act、navigate、close 必填。复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。跨页面跳转保持不变。' },
+  operation: { type: 'string', enum: Object.keys(operations), description: 'open 启动 Chromium 或新开页面，list 查看标签页，act 在已有页执行步骤，navigate 切换项目 HTML，close 关闭指定标签页或整个 Chromium。' },
+  tabId: { type: 'string', description: 'act 和 navigate 必填。close 省略时关闭任务的 Chromium，下一次 open 可重新启动。复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。' },
   documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
   page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
@@ -50,7 +50,8 @@ export function validateBrowserOperation(input) {
     throw new CommandArgumentError(operation + ' 不支持 ' + unexpected.join('、') +
       '。可用字段：' + ['operation', ...allowed].join('、') + '。');
   }
-  if (allowed.includes('tabId') && (typeof tabId !== 'string' || !tabId.trim())) {
+  if ((operation === 'act' || operation === 'navigate' || tabId !== undefined) &&
+      (typeof tabId !== 'string' || !tabId.trim())) {
     throw new CommandArgumentError(operation + ' 需要 tabId。请复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。');
   }
   if (documentId !== undefined && (typeof documentId !== 'string' || !documentId.trim())) {

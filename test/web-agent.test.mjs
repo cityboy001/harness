@@ -15,6 +15,7 @@ import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { readCompletionStream } from '../server/models.mjs';
+import { applySourceEdits, parseSourceEditArguments } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -29,6 +30,69 @@ const call = (name, input) => ({ message: { tool_calls: [
 ] } });
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
+
+test('plan completion batches contiguous steps atomically and reuses browser evidence for delivery', async t => {
+  const files = { 'index.html': '<button>Save</button>', 'server.js': backend };
+  const workspace = await createCandidateWorkspace({ files });
+  t.after(() => workspace.close());
+  let turn = 0;
+  let evidence;
+  const steps = ['edit', 'verify'].map(id => ({ id, task: id, condition: 'checked ' + id }));
+  const completed = () => steps.map(({ id }) => ({ stepId: id, result: id + ' complete', evidenceCallIds: evidence }));
+  const result = await runWebAgent({
+    taskId: 'batch-plan', baseRevision: null, prompt: 'Update the save button', files,
+    signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {} }),
+    verifyBrowser: (_files, actions) => ({ status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) }),
+    publish: () => 'updated',
+    complete(messages) {
+      switch (turn++) {
+        case 0: return call('update_plan', { steps });
+        case 1:
+          assert.match(messages[0].content, /当前计划节点 edit.*checked edit/);
+          return call('edit_source', { edits: [{ path: 'index.html', before: 'Save', after: 'Saved' }] });
+        case 2: return call('run_command', { checks });
+        case 3: {
+          evidence = lastTool(messages).evidenceCallIds;
+          assert.equal(evidence.length, 1);
+          assert.match(lastTool(messages).nextAction, /complete_plan_step/);
+          const proposed = completed();
+          proposed[1].evidenceCallIds = ['missing'];
+          return call('complete_plan_step', { steps: proposed });
+        }
+        case 4:
+          assert.match(lastTool(messages).error, /verify/);
+          assert.match(messages[0].content, /当前计划节点 edit/);
+          return call('complete_plan_step', { steps: completed() });
+        case 5:
+          assert.deepEqual(lastTool(messages).plan.map(({ status }) => status), ['completed', 'completed']);
+          return call('deliver_changes', { summary: 'Updated', evidenceCallIds: evidence });
+        default: assert.fail('Unexpected model turn');
+      }
+    }
+  });
+  assert.deepEqual(result, { revision: 'updated' });
+});
+
+test('source edit errors identify malformed values and text copied from the wrong file', () => {
+  assert.throws(() => parseSourceEditArguments('{"edits":[{"path":"app.js","before":`text` - 1}],"changes":{}}}'), /减法表达式/);
+  assert.throws(() => parseSourceEditArguments('{"edits":[{"path":"app.js","before":`text`","after":`new`"}]}'), /反引号结束后多了一个双引号/);
+  const files = { 'app.js': 'const theme = "dark";', 'app.css': 'body::before {}' };
+  assert.throws(() => applySourceEdits(files, { edits: [
+    { path: 'app.js', before: 'dark', after: 'light' },
+    { path: 'app.js', before: 'body::before', after: 'body::after' }
+  ] }), /第 2 条.*出现在 app.css.*尚未写入/);
+  assert.equal(files['app.js'], 'const theme = "dark";');
+});
+
+test('browser acceptance identifies what intercepts a visible button click', { skip: !chromium, timeout: 15000 }, async () => {
+  const result = await browserTest({
+    files: { 'index.html': '<button id="save">Save</button><div id="scrim" style="position:fixed;inset:0"></div>', 'server.js': backend },
+    actions: [{ action: 'click', selector: '#save' }]
+  }, { executablePath: chromium });
+  assert.equal(result.status, 'failed');
+  assert.match(result.steps[0].error, /#save 点击超时.*scrim.*intercepts pointer events/);
+});
 
 test('the agent reuses source searches and runs the same backend regression before and after a fix', async () => {
   const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend };

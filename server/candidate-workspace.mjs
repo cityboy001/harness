@@ -1,107 +1,183 @@
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
-import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
-import { createPreviewDocument, previewRoute, previewSandbox, previewStorageUpdate } from '../src/preview-document.js';
-import { stopChromium } from './candidate-chromium.mjs';
-import { maxScreenshotBytes } from './generation-browser.mjs';
-import { Guest } from './preview.mjs';
-import { previewInput } from './preview-requests.mjs';
-import { applySourceEdits, inspectWorkspaceSource, maxFullSourceBytes, webSourcePath as projectPath } from './workspace-source.mjs';
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { constants } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import {
+  createPreviewDocument,
+  previewRoute,
+  previewSandbox,
+  previewStorageUpdate,
+} from "../src/preview-document.js";
+import { stopChromium } from "./candidate-chromium.mjs";
+import {
+  maxScreenshotBytes,
+  maxWorkspaceArtifactBytes,
+  maxWorkspaceArtifactMiB,
+  maxWorkspaceArtifactsPerCall,
+} from "./generation-browser.mjs";
+import { Guest } from "./preview.mjs";
+import { previewInput } from "./preview-requests.mjs";
+import {
+  applySourceEdits,
+  inspectWorkspaceSource,
+  maxFullSourceBytes,
+  maxWorkspaceSourceBytes,
+  webSourcePath as projectPath,
+} from "./workspace-source.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
 
 // This runs in the local preview's parent page. The project uses the same opaque iframe as the workbench.
 function mountCandidate(files, srcdoc, sandbox, validateRoute, updateStorage) {
-  const page = decodeURIComponent(location.pathname.slice(1)) || 'index.html';
-  const storage = Object.assign(Object.create(null), JSON.parse(sessionStorage.getItem('preview') || '{}'));
-  const frame = document.querySelector('#preview');
+  const page = decodeURIComponent(location.pathname.slice(1)) || "index.html";
+  const storage = Object.assign(
+    Object.create(null),
+    JSON.parse(sessionStorage.getItem("preview") || "{}"),
+  );
+  const frame = document.querySelector("#preview");
   frame.dataset.page = page;
   frame.dataset.search = location.search;
-  frame.setAttribute('sandbox', sandbox);
+  frame.setAttribute("sandbox", sandbox);
   window.builderPending = 0;
   window.builderNavigating = false;
   frame.onload = () => {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = async ({ data }) => {
-      if (!data || typeof data !== 'object') return;
-      if (data.type === 'storage') {
+      if (!data || typeof data !== "object") return;
+      if (data.type === "storage") {
         updateStorage(storage, data);
-        sessionStorage.setItem('preview', JSON.stringify(storage));
-      } else if (data.type === 'navigate') {
+        sessionStorage.setItem("preview", JSON.stringify(storage));
+      } else if (data.type === "navigate") {
         const next = validateRoute(data, files);
         if (next && (next.page !== page || next.search !== location.search)) {
           window.builderNavigating = true;
-          location.assign('/' + next.page + next.search);
+          location.assign("/" + next.page + next.search);
         }
-      } else if (data.type === 'request' && Number.isSafeInteger(data.id)) {
+      } else if (data.type === "request" && Number.isSafeInteger(data.id)) {
         if (window.builderPending >= 8) {
-          port1.postMessage({ id: data.id, status: 429, body: { error: 'Too many preview calls' } });
+          port1.postMessage({
+            id: data.id,
+            status: 429,
+            body: { error: "Too many preview calls" },
+          });
           return;
         }
         window.builderPending++;
         try {
-          const response = await fetch('/__request', { method: 'POST', body: JSON.stringify(data) });
-          port1.postMessage({ id: data.id, ...await response.json() });
+          const response = await fetch("/__request", {
+            method: "POST",
+            body: JSON.stringify(data),
+          });
+          port1.postMessage({ id: data.id, ...(await response.json()) });
         } catch {
-          port1.postMessage({ id: data.id, status: 503, body: { error: 'Preview request failed' } });
-        } finally { window.builderPending--; }
+          port1.postMessage({
+            id: data.id,
+            status: 503,
+            body: { error: "Preview request failed" },
+          });
+        } finally {
+          window.builderPending--;
+        }
       }
     };
-    frame.contentWindow.postMessage({ type: 'builder-preview', page, search: location.search, storage, files }, '*', [port2]);
+    frame.contentWindow.postMessage(
+      {
+        type: "builder-preview",
+        page,
+        search: location.search,
+        storage,
+        files,
+      },
+      "*",
+      [port2],
+    );
   };
   frame.srcdoc = srcdoc;
 }
 
-function renderDocument(files) {
-  const json = value => JSON.stringify(value).replaceAll('<', '\\u003c');
-  return '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+function renderDocument(files, allowExternalImages) {
+  const json = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
+  return (
+    '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style><body><iframe id="preview"></iframe>' +
-    '<script>(' + mountCandidate + ')(' + [json(files), json(createPreviewDocument()), json(previewSandbox),
-      previewRoute.toString(), previewStorageUpdate.toString()].join(',') + ')</script></body></html>';
+    "<script>(" +
+    mountCandidate +
+    ")(" +
+    [
+      json(files),
+      json(createPreviewDocument({ allowExternalImages })),
+      json(previewSandbox),
+      previewRoute.toString(),
+      previewStorageUpdate.toString(),
+    ].join(",") +
+    ")</script></body></html>"
+  );
 }
 
 async function readBoundedFile(path, limit) {
   // O_NONBLOCK also keeps a file swapped for a FIFO from hanging the runner.
-  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+  const handle = await open(
+    path,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW || 0) |
+      (constants.O_NONBLOCK || 0),
+  );
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error('文件不是普通文件。');
-    if (stat.size > limit) throw new Error('文件超过大小限制。');
+    if (!stat.isFile()) throw new Error("文件不是普通文件。");
+    if (stat.size > limit) throw new Error("文件超过大小限制。");
     const buffer = Buffer.alloc(stat.size + 1);
     let used = 0;
     while (used < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, used, buffer.length - used);
+      const { bytesRead } = await handle.read(
+        buffer,
+        used,
+        buffer.length - used,
+      );
       if (!bytesRead) break;
       used += bytesRead;
     }
-    if (used > stat.size) throw new Error('读取时文件发生变化，请重试。');
+    if (used > stat.size) throw new Error("读取时文件发生变化，请重试。");
     return buffer.subarray(0, used);
-  } finally { await handle.close(); }
+  } finally {
+    await handle.close();
+  }
 }
 
 async function readProjectFile(root, name) {
-  if (typeof name !== 'string' || !projectPath.test(name)) throw new Error('项目文件路径不合法。');
+  if (typeof name !== "string" || !projectPath.test(name))
+    throw new Error("项目文件路径不合法。");
   try {
     let folder = root;
-    for (const part of ['', ...name.split('/').slice(0, -1)]) {
+    for (const part of ["", ...name.split("/").slice(0, -1)]) {
       folder = join(folder, part);
-      if (!(await lstat(folder)).isDirectory()) throw new Error('项目路径必须是普通目录。');
+      if (!(await lstat(folder)).isDirectory())
+        throw new Error("项目路径必须是普通目录。");
     }
     const path = join(root, name);
-    if (!(await lstat(path)).isFile()) throw new Error('仅支持读取普通文件。');
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-      .decode(await readBoundedFile(path, maxFullSourceBytes));
+    if (!(await lstat(path)).isFile()) throw new Error("仅支持读取普通文件。");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      await readBoundedFile(path, maxFullSourceBytes),
+    );
   } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    if (error.message === '文件超过大小限制。') throw new Error('源码文件超过 3MB，不能整文件读取。');
+    if (error.code === "ENOENT") return null;
+    if (error.message === "文件超过大小限制。")
+      throw new Error("源码文件超过 3MB，不能整文件读取。");
     throw error;
   }
 }
@@ -111,31 +187,47 @@ async function publicFiles(root, { bounded = false } = {}) {
   let size = 0;
   let count = 0;
   async function walk(prefix, depth) {
-    for (const entry of await readdir(join(root, prefix), { withFileTypes: true })) {
+    for (const entry of await readdir(join(root, prefix), {
+      withFileTypes: true,
+    })) {
       const name = prefix + entry.name;
-      if (bounded && entry.isSymbolicLink() && projectPath.test(name)) throw new Error('源码路径不能是符号链接。');
-      if (entry.isDirectory() && depth < 3 && /^[a-z0-9_-]{1,32}$/i.test(entry.name)) await walk(name + '/', depth + 1);
-      else if (entry.isFile() && name !== 'server.js' && projectPath.test(name)) {
+      if (bounded && entry.isSymbolicLink() && projectPath.test(name))
+        throw new Error("源码路径不能是符号链接。");
+      if (
+        entry.isDirectory() &&
+        depth < 3 &&
+        /^[a-z0-9_-]{1,32}$/i.test(entry.name)
+      )
+        await walk(name + "/", depth + 1);
+      else if (
+        entry.isFile() &&
+        name !== "server.js" &&
+        projectPath.test(name)
+      ) {
         const source = await readProjectFile(root, name);
         if (source !== null) {
-          if (bounded && (++count > 256 || (size += Buffer.byteLength(source)) > maxFullSourceBytes * 4)) {
-            throw new Error('项目源码快照超出 256 个文件或 12 MB 的限制。');
+          if (
+            bounded &&
+            (++count > 256 ||
+              (size += Buffer.byteLength(source)) > maxFullSourceBytes * 4)
+          ) {
+            throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
           }
           files[name] = source;
         }
       }
     }
   }
-  await walk('', 0);
+  await walk("", 0);
   return files;
 }
 
 async function startListening(server) {
   await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
   });
-  return 'http://127.0.0.1:' + server.address().port;
+  return "http://127.0.0.1:" + server.address().port;
 }
 
 async function inputBody(request) {
@@ -143,34 +235,57 @@ async function inputBody(request) {
   let bytes = 0;
   for await (const chunk of request) {
     bytes += chunk.length;
-    if (bytes > maxBody) throw Object.assign(new Error('请求过大。'), { statusCode: 413 });
+    if (bytes > maxBody)
+      throw Object.assign(new Error("请求过大。"), { statusCode: 413 });
     chunks.push(chunk);
   }
   if (!bytes) return null;
-  try { return JSON.parse(Buffer.concat(chunks).toString()); }
-  catch { throw Object.assign(new Error('请求体必须为 JSON。'), { statusCode: 400 }); }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString());
+  } catch {
+    throw Object.assign(new Error("请求体必须为 JSON。"), { statusCode: 400 });
+  }
 }
 
 async function executeShell(command, cwd, env, timeoutMs = 20000) {
-  const windows = process.platform === 'win32';
-  const options = { cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+  const windows = process.platform === "win32";
+  const options = {
+    cwd,
+    env,
+    detached: !windows,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  };
   if (Buffer.byteLength(command) <= (windows ? 7000 : 64 * 1024)) {
-    return shellResult(spawn(command, { ...options, shell: true }), windows, timeoutMs);
+    return shellResult(
+      spawn(command, { ...options, shell: true }),
+      windows,
+      timeoutMs,
+    );
   }
   // Large scripts must not be passed as a single process argument.
-  const directory = await mkdtemp(join(env.TMPDIR ?? env.TEMP ?? tmpdir(), 'builder-command-'));
+  const directory = await mkdtemp(
+    join(env.TMPDIR ?? env.TEMP ?? tmpdir(), "builder-command-"),
+  );
   try {
-    const script = join(directory, windows ? 'command.cmd' : 'command.sh');
+    const script = join(directory, windows ? "command.cmd" : "command.sh");
     await writeFile(script, command, { mode: 0o600 });
-    const child = windows ? spawn('"' + script + '"', { ...options, shell: true }) : spawn('/bin/sh', [script], options);
+    const child = windows
+      ? spawn('"' + script + '"', { ...options, shell: true })
+      : spawn("/bin/sh", [script], options);
     return await shellResult(child, windows, timeoutMs);
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 100,
+    });
   }
 }
 
 function shellResult(child, windows, timeoutMs) {
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
     let truncated = false;
@@ -180,12 +295,20 @@ function shellResult(child, windows, timeoutMs) {
       size += part.length;
       if (part.length < chunk.length) truncated = true;
     }
-    child.stdout.on('data', take);
-    child.stderr.on('data', take);
+    child.stdout.on("data", take);
+    child.stderr.on("data", take);
     const timeout = setTimeout(() => {
-      if (windows) spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill());
-      else { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
-      finish(null, '命令执行超时。', true);
+      if (windows)
+        spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        }).on("error", () => child.kill());
+      else {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {}
+      }
+      finish(null, "命令执行超时。", true);
     }, timeoutMs);
     let settled = false;
     let drain;
@@ -197,26 +320,37 @@ function shellResult(child, windows, timeoutMs) {
       child.stdout.destroy();
       child.stderr.destroy();
       const output = Buffer.concat(chunks).toString();
-      resolve({ status: exitCode === 0 ? 'passed' : 'failed', exitCode, output, timedOut, ...(truncated && { truncated }),
-        ...(exitCode !== 0 && { error: error || output.slice(0, 1200) || '命令退出码 ' + exitCode }) });
+      resolve({
+        status: exitCode === 0 ? "passed" : "failed",
+        exitCode,
+        output,
+        timedOut,
+        ...(truncated && { truncated }),
+        ...(exitCode !== 0 && {
+          error: error || output.slice(0, 1200) || "命令退出码 " + exitCode,
+        }),
+      });
     }
-    child.once('error', error => finish(null, error.message));
-    child.once('close', code => finish(code));
+    child.once("error", (error) => finish(null, error.message));
+    child.once("close", (code) => finish(code));
     // A background process may still own the pipes after its launching shell has exited.
-    child.once('exit', code => {
+    child.once("exit", (code) => {
       clearTimeout(timeout);
       drain = setTimeout(() => finish(code), 150);
     });
   });
 }
 
-export async function createCandidateWorkspace({ files = {}, database, page, reopen }, { executablePath, persistentDirectory } = {}) {
-  const directory = await mkdtemp(join(tmpdir(), 'builder-candidate-'));
+export async function createCandidateWorkspace(
+  { files = {}, database, page, reopen },
+  { executablePath, persistentDirectory } = {},
+) {
+  const directory = await mkdtemp(join(tmpdir(), "builder-candidate-"));
   const volume = persistentDirectory ?? directory;
-  const root = join(volume, 'project');
-  const shots = join(volume, 'shots');
-  const databaseFile = join(volume, 'data.sqlite');
-  const initialized = join(volume, '.initialized');
+  const root = join(volume, "project");
+  const shots = join(volume, "shots");
+  const databaseFile = join(volume, "data.sqlite");
+  const initialized = join(volume, ".initialized");
   let setup = true;
   let setupBackend = true;
   let guest, server, env;
@@ -226,10 +360,13 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
   let queue = Promise.resolve();
   async function snapshotFiles() {
     const files = await publicFiles(root, { bounded: true });
-    const backend = await readProjectFile(root, 'server.js');
-    if (backend !== null) files['server.js'] = backend;
-    if (Object.keys(files).length > 256 || Buffer.byteLength(JSON.stringify(files)) > maxFullSourceBytes * 4) {
-      throw new Error('项目源码快照超出 256 个文件或 12 MB 的限制。');
+    const backend = await readProjectFile(root, "server.js");
+    if (backend !== null) files["server.js"] = backend;
+    if (
+      Object.keys(files).length > 256 ||
+      Buffer.byteLength(JSON.stringify(files)) > maxWorkspaceSourceBytes
+    ) {
+      throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
     }
     return files;
   }
@@ -237,23 +374,29 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
     if (env) await stopChromium(env.CDP).catch(() => {});
     if (server) {
       server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
+      await new Promise((resolve) => server.close(resolve));
     }
     await queue.catch(() => {});
     await guest?.stop();
-    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    await rm(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 150,
+    });
   }
   async function loadBackend() {
-    const source = await readProjectFile(root, 'server.js');
-    if (source === null) throw new Error('缺少 server.js。');
+    const source = await readProjectFile(root, "server.js");
+    if (source === null) throw new Error("缺少 server.js。");
     if (loaded === source) return;
     try {
-      await guest.send({ type: 'load', source, setup: setupBackend }, 7000);
+      await guest.send({ type: "load", source, setup: setupBackend }, 7000);
     } catch (error) {
-      error.code = 'BACKEND_START_FAILED';
+      error.code = "BACKEND_START_FAILED";
       throw error;
     }
-    if (persistentDirectory && setupBackend) await writeFile(join(volume, '.backend-ready'), '');
+    if (persistentDirectory && setupBackend)
+      await writeFile(join(volume, ".backend-ready"), "");
     loaded = source;
     setupBackend = false;
   }
@@ -261,52 +404,77 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
     const input = previewInput(value);
     const job = queue.then(async () => {
       await loadBackend();
-      return guest.send({ type: 'request', input });
+      return guest.send({ type: "request", input });
     });
     queue = job.catch(() => {});
-    const result = await job.catch(error => {
-      if (errors.length < 5) errors.push('Backend request failed: ' + error.message.slice(0, 260));
-      return { status: error.statusCode || 500, body: { error: error.message } };
+    const result = await job.catch((error) => {
+      if (errors.length < 5)
+        errors.push("Backend request failed: " + error.message.slice(0, 260));
+      return {
+        status: error.statusCode || 500,
+        body: { error: error.message },
+      };
     });
     const { status, body } = result;
-    const response = Array.isArray(body) ? { type: 'array', length: body.length }
-      : body && typeof body === 'object' ? { type: 'object', keys: Object.keys(body).slice(0, 12).map(key => key.slice(0, 64)) }
-        : { type: body === null ? 'null' : typeof body };
+    const response = Array.isArray(body)
+      ? { type: "array", length: body.length }
+      : body && typeof body === "object"
+        ? {
+            type: "object",
+            keys: Object.keys(body)
+              .slice(0, 12)
+              .map((key) => key.slice(0, 64)),
+          }
+        : { type: body === null ? "null" : typeof body };
     if (api.length >= 12) api.shift();
-    api.push({ method: input.method, path: input.path.slice(0, 240), status, response });
+    api.push({
+      method: input.method,
+      path: input.path.slice(0, 240),
+      status,
+      response,
+    });
     return result;
   }
   async function serve(req, res) {
-    const url = new URL(req.url, 'http://127.0.0.1');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    if (url.pathname === '/__request' && req.method === 'POST') {
+    const url = new URL(req.url, "http://127.0.0.1");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    if (url.pathname === "/__request" && req.method === "POST") {
       return res.end(JSON.stringify(await dispatch(await inputBody(req))));
     }
-    if (url.pathname.startsWith('/api/')) {
-      const { status, body } = await dispatch({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), body: await inputBody(req) });
+    if (url.pathname.startsWith("/api/")) {
+      const { status, body } = await dispatch({
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        body: await inputBody(req),
+      });
       res.statusCode = status;
       return res.end(JSON.stringify(body));
     }
-    const name = decodeURIComponent(url.pathname.slice(1)) || 'index.html';
-    if (req.method === 'GET' && name.endsWith('.html') && projectPath.test(name)) {
+    const name = decodeURIComponent(url.pathname.slice(1)) || "index.html";
+    if (
+      req.method === "GET" &&
+      name.endsWith(".html") &&
+      projectPath.test(name)
+    ) {
       const visible = await publicFiles(root);
       if (Object.hasOwn(visible, name)) {
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        return res.end(renderDocument(visible));
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.end(renderDocument(visible, Boolean(persistentDirectory)));
       }
     }
     res.statusCode = 404;
-    res.end(JSON.stringify({ error: '候选中没有此页面。' }));
+    res.end(JSON.stringify({ error: "候选中没有此页面。" }));
   }
   try {
     if (persistentDirectory) {
-      setup = !(await lstat(initialized).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
+      setup = !(await lstat(initialized).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
         return null;
       }));
     }
-    if (reopen && setup) throw new Error('找不到该任务原有的持久工作区。');
+    if (reopen && setup) throw new Error("找不到该任务原有的持久工作区。");
     if (setup) {
       if (persistentDirectory) {
         await rm(root, { recursive: true, force: true });
@@ -316,75 +484,146 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
       await mkdir(root);
       await mkdir(shots);
     }
-    for (const [name, content] of Object.entries(setup ? files ?? {} : {})) {
-      if (!projectPath.test(name) || typeof content !== 'string') throw new Error('候选文件格式错误。');
+    for (const [name, content] of Object.entries(setup ? (files ?? {}) : {})) {
+      if (!projectPath.test(name) || typeof content !== "string")
+        throw new Error("候选文件格式错误。");
       const destination = join(root, name);
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, content);
     }
     if (setup && database !== undefined && database !== null) {
-      if (typeof database !== 'string' || database.length > 24 * 1024 * 1024) throw new Error('数据库快照格式或大小错误。');
-      const bytes = Buffer.from(database, 'base64');
-      if (bytes.toString('ascii', 0, 16) !== 'SQLite format 3\0') throw new Error('无效的 SQLite 快照。');
+      if (typeof database !== "string" || database.length > 24 * 1024 * 1024)
+        throw new Error("数据库快照格式或大小错误。");
+      const bytes = Buffer.from(database, "base64");
+      if (bytes.toString("ascii", 0, 16) !== "SQLite format 3\0")
+        throw new Error("无效的 SQLite 快照。");
       await writeFile(databaseFile, bytes);
     }
     if (persistentDirectory && setup) {
-      const options = { cwd: root, env: { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: '1' } };
-      await exec('git', ['init', '-q'], options);
-      await exec('git', ['add', '--all'], options);
-      await exec('git', ['-c', 'user.name=Web Agent', '-c', 'user.email=agent@localhost',
-        'commit', '-qm', 'Starting source', '--allow-empty'], options);
-      await writeFile(initialized, '');
+      const options = {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          HOME: directory,
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      };
+      await exec("git", ["init", "-q"], options);
+      await exec("git", ["add", "--all"], options);
+      await exec(
+        "git",
+        [
+          "-c",
+          "user.name=Web Agent",
+          "-c",
+          "user.email=agent@localhost",
+          "commit",
+          "-qm",
+          "Starting source",
+          "--allow-empty",
+        ],
+        options,
+      );
+      await writeFile(initialized, "");
     }
     if (persistentDirectory) {
-      setupBackend = !(await lstat(join(volume, '.backend-ready')).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return null;
-      }));
+      setupBackend = !(await lstat(join(volume, ".backend-ready")).catch(
+        (error) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        },
+      ));
     }
     guest = new Guest(volume);
-    if (persistentDirectory) await guest.send({ type: 'ready' }, 7000);
-    else if (files?.['server.js'] !== undefined) await loadBackend();
-    server = createServer((req, res) => serve(req, res).catch(error => {
-      res.statusCode = error.statusCode || 500;
-      res.end(JSON.stringify({ status: res.statusCode, body: { error: error.message } }));
-    }));
+    if (persistentDirectory) await guest.send({ type: "ready" }, 7000);
+    else if (files?.["server.js"] !== undefined) await loadBackend();
+    server = createServer((req, res) =>
+      serve(req, res).catch((error) => {
+        res.statusCode = error.statusCode || 500;
+        res.end(
+          JSON.stringify({
+            status: res.statusCode,
+            body: { error: error.message },
+          }),
+        );
+      }),
+    );
     const url = await startListening(server);
     const portProbe = createServer();
     const cdp = await startListening(portProbe);
-    await new Promise(resolve => portProbe.close(resolve));
+    await new Promise((resolve) => portProbe.close(resolve));
     env = {
-      PATH: process.env.PATH ?? '', HOME: directory, TMPDIR: directory,
-      ...(process.platform === 'win32' && { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec,
-        PATHEXT: process.env.PATHEXT, USERPROFILE: directory, TEMP: directory, TMP: directory }),
-      NODE_PATH: fileURLToPath(new URL('../node_modules', import.meta.url)),
-      PROJECT_URL: url + '/' + (page || 'index.html'), DATABASE: databaseFile, SHOTS: shots, CDP: cdp,
-      CHROMIUM: executablePath || chromium.executablePath(), BROWSER_CTL: fileURLToPath(new URL('./candidate-chromium.mjs', import.meta.url))
+      PATH: process.env.PATH ?? "",
+      HOME: directory,
+      TMPDIR: directory,
+      ...(process.platform === "win32" && {
+        SystemRoot: process.env.SystemRoot,
+        ComSpec: process.env.ComSpec,
+        PATHEXT: process.env.PATHEXT,
+        USERPROFILE: directory,
+        TEMP: directory,
+        TMP: directory,
+      }),
+      NODE_PATH: fileURLToPath(new URL("../node_modules", import.meta.url)),
+      PROJECT_URL: url + "/" + (page || "index.html"),
+      DATABASE: databaseFile,
+      SHOTS: shots,
+      CDP: cdp,
+      CHROMIUM: executablePath || chromium.executablePath(),
+      BROWSER_CTL: fileURLToPath(
+        new URL("./candidate-chromium.mjs", import.meta.url),
+      ),
     };
     return {
-      url, api, errors, close,
-      ready: () => ({ status: 'passed', url: env.PROJECT_URL, cwd: root, database: databaseFile, cdp,
-        chromium: env.CHROMIUM, browserControl: env.BROWSER_CTL, screenshots: shots }),
+      url,
+      api,
+      errors,
+      close,
+      ready: () => ({
+        status: "passed",
+        url: env.PROJECT_URL,
+        cwd: root,
+        database: databaseFile,
+        cdp,
+        chromium: env.CHROMIUM,
+        browserControl: env.BROWSER_CTL,
+        screenshots: shots,
+      }),
       async writeFiles(next) {
-        if (!next || typeof next !== 'object' || Array.isArray(next)) throw new Error('候选文件格式错误。');
+        if (!next || typeof next !== "object" || Array.isArray(next))
+          throw new Error("候选文件格式错误。");
         const keep = new Set();
         for (const [name, content] of Object.entries(next)) {
-          if (!projectPath.test(name) || typeof content !== 'string') throw new Error('候选文件格式错误。');
+          if (!projectPath.test(name) || typeof content !== "string")
+            throw new Error("候选文件格式错误。");
           keep.add(name);
           const destination = join(root, name);
           await mkdir(dirname(destination), { recursive: true });
           await writeFile(destination, content);
         }
         async function prune(prefix, depth) {
-          for (const entry of await readdir(join(root, prefix), { withFileTypes: true })) {
+          for (const entry of await readdir(join(root, prefix), {
+            withFileTypes: true,
+          })) {
             const name = prefix + entry.name;
-            if (entry.isSymbolicLink() && projectPath.test(name)) throw new Error('源码路径不能是符号链接。');
-            if (entry.isDirectory() && depth < 3 && /^[a-z0-9_-]{1,32}$/i.test(entry.name)) await prune(name + '/', depth + 1);
-            else if (entry.isFile() && projectPath.test(name) && !keep.has(name)) await rm(join(root, name));
+            if (entry.isSymbolicLink() && projectPath.test(name))
+              throw new Error("源码路径不能是符号链接。");
+            if (
+              entry.isDirectory() &&
+              depth < 3 &&
+              /^[a-z0-9_-]{1,32}$/i.test(entry.name)
+            )
+              await prune(name + "/", depth + 1);
+            else if (
+              entry.isFile() &&
+              projectPath.test(name) &&
+              !keep.has(name)
+            )
+              await rm(join(root, name));
           }
         }
-        await prune('', 0);
-        if (next['server.js'] !== undefined) await loadBackend();
+        await prune("", 0);
+        if (next["server.js"] !== undefined) await loadBackend();
       },
       async applySource(input) {
         const diff = applySourceEdits(await snapshotFiles(), input);
@@ -398,102 +637,154 @@ export async function createCandidateWorkspace({ files = {}, database, page, reo
           }
           written.push(name);
         }
-        if (Object.hasOwn(diff, 'server.js')) await loadBackend();
-        return { status: 'passed', files: written };
+        if (Object.hasOwn(diff, "server.js")) await loadBackend();
+        return { status: "passed", files: written };
       },
       async readFiles(paths) {
-        if (!Array.isArray(paths) || !paths.length || paths.length > 256) throw new Error('请指定 1 至 256 个项目文件。');
+        if (!Array.isArray(paths) || !paths.length || paths.length > 256)
+          throw new Error("请指定 1 至 256 个项目文件。");
         const changes = Object.create(null);
         let size = 0;
         for (const name of new Set(paths)) {
           const source = await readProjectFile(root, name);
-          size += Buffer.byteLength(source ?? '');
-          if (size > 1024 * 1024) throw new Error('读取超过 1 MB，请分批保存。');
+          size += Buffer.byteLength(source ?? "");
+          if (size > 1024 * 1024)
+            throw new Error("读取超过 1 MB，请分批保存。");
           changes[name] = source;
         }
-        return { status: 'passed', changes };
+        return { status: "passed", changes };
       },
       async snapshot() {
-        return { status: 'passed', files: await snapshotFiles() };
+        return { status: "passed", files: await snapshotFiles() };
       },
       inspectSource(input) {
         return inspectWorkspaceSource(input, {
-          readFile: path => readProjectFile(root, path),
-          allFiles: snapshotFiles
+          readFile: (path) => readProjectFile(root, path),
+          allFiles: snapshotFiles,
         });
       },
       async checkBackend(source) {
-        const job = queue.then(() => guest.send({ type: 'check', source }, 7000));
+        const job = queue.then(() =>
+          guest.send({ type: "check", source }, 7000),
+        );
         queue = job.catch(() => {});
         try {
           await job;
-          return { status: 'passed' };
+          return { status: "passed" };
         } catch (error) {
-          return { status: 'failed', error: error.message };
+          return { status: "failed", error: error.message };
         }
       },
       async databaseSnapshot() {
-        const stat = await lstat(databaseFile).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
+        const stat = await lstat(databaseFile).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
           return null;
         });
-        if (!stat || !stat.size) return { status: 'passed', database: null };
-        if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error('测试数据库不是有效的工作区数据库。');
-        const temporary = await mkdtemp(join(directory, 'sqlite-'));
-        const target = join(temporary, 'data.sqlite');
+        if (!stat || !stat.size) return { status: "passed", database: null };
+        if (!stat.isFile() || stat.size > 16 * 1024 * 1024)
+          throw new Error("测试数据库不是有效的工作区数据库。");
+        const temporary = await mkdtemp(join(directory, "sqlite-"));
+        const target = join(temporary, "data.sqlite");
         let copy;
         try {
-          copy = new DatabaseSync(databaseFile, { readOnly: true, timeout: 1000 });
-          copy.prepare('VACUUM main INTO ?').run(target);
+          copy = new DatabaseSync(databaseFile, {
+            readOnly: true,
+            timeout: 1000,
+          });
+          copy.prepare("VACUUM main INTO ?").run(target);
           const bytes = await readBoundedFile(target, 16 * 1024 * 1024);
-          return { status: 'passed', database: bytes.toString('base64') };
+          return { status: "passed", database: bytes.toString("base64") };
         } finally {
           copy?.close();
           await rm(temporary, { recursive: true, force: true });
         }
       },
       async artifacts(paths) {
-        if (!Array.isArray(paths) || !paths.length || paths.length > 3) throw new Error('每次可导出 1 至 3 个文件。');
+        if (
+          !Array.isArray(paths) ||
+          !paths.length ||
+          paths.length > maxWorkspaceArtifactsPerCall
+        )
+          throw new Error("每次可导出 1 至 3 个文件。");
         const files = [];
-        let total = 0;
         for (const path of new Set(paths)) {
-          if (typeof path !== 'string' || !/^shots\/(?:[\w-]{1,64}\/)*[\w-]{1,64}\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(path)) {
-            throw new Error('请指定 shots/ 下可导出的图片、文本、JSON、CSV 或 PDF。');
+          if (
+            typeof path !== "string" ||
+            !/^shots\/(?:[\w-]{1,64}\/)*[\w-]{1,64}\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(
+              path,
+            )
+          ) {
+            throw new Error(
+              "请指定 shots/ 下可导出的图片、文本、JSON、CSV 或 PDF。",
+            );
           }
           let directory = volume;
-          const parts = path.split('/');
+          const parts = path.split("/");
           for (const part of parts.slice(0, -1)) {
             directory = join(directory, part);
-            if (!(await lstat(directory)).isDirectory()) throw new Error('导出路径必须是普通目录。');
+            if (!(await lstat(directory)).isDirectory())
+              throw new Error("导出路径必须是普通目录。");
           }
           const target = join(directory, parts.at(-1));
-          if (!(await lstat(target)).isFile()) throw new Error('只能导出普通文件。');
-          const bytes = await readBoundedFile(target, 1024 * 1024 - total);
-          total += bytes.length;
-          if (bytes.toString('ascii', 0, 16) === 'SQLite format 3\0') throw new Error('测试数据库不能导出。');
-          files.push({ path, data: bytes.toString('base64') });
+          const stat = await lstat(target).catch((error) => {
+            if (error.code === "ENOENT")
+              throw new Error("找不到产物 " + path + "，请先写入 $SHOTS。");
+            throw error;
+          });
+          if (!stat.isFile()) throw new Error("只能导出普通文件。");
+          if (stat.size > maxWorkspaceArtifactBytes)
+            throw new Error(
+              path +
+                " 有 " +
+                stat.size +
+                ` 字节，超过单文件 ${maxWorkspaceArtifactMiB} MiB 上限。请只缩小这一个文件。`,
+            );
+          const bytes = await readBoundedFile(
+            target,
+            maxWorkspaceArtifactBytes,
+          );
+          if (bytes.toString("ascii", 0, 16) === "SQLite format 3\0")
+            throw new Error("测试数据库不能导出。");
+          files.push({ path, data: bytes.toString("base64") });
         }
-        return { status: 'passed', files };
+        return { status: "passed", files };
       },
       async runCommand(command, timeoutMs) {
-        if (typeof command !== 'string' || !command.trim()) throw new Error('请提供非空 shell 字符串。');
+        if (typeof command !== "string" || !command.trim())
+          throw new Error("请提供非空 shell 字符串。");
         if (persistentDirectory) {
-          const limit = Number.isInteger(timeoutMs) ? Math.min(Math.max(timeoutMs, 100), 60000) : 20000;
+          const limit = Number.isInteger(timeoutMs)
+            ? Math.min(Math.max(timeoutMs, 100), 60000)
+            : 20000;
           return executeShell(command, root, env, limit);
         }
         await rm(shots, { recursive: true, force: true });
         await mkdir(shots);
         const result = await executeShell(command, root, env);
         const screenshots = [];
-        for (const entry of await readdir(shots, { withFileTypes: true }).catch(() => [])) {
-          if (!entry.isFile() || !entry.name.endsWith('.png')) continue;
-          const image = await readBoundedFile(join(shots, entry.name), maxScreenshotBytes);
-          if (image.length < 24 || !image.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) continue;
-          screenshots.push({ mimeType: 'image/png', data: image.toString('base64'), width: image.readUInt32BE(16), height: image.readUInt32BE(20) });
+        for (const entry of await readdir(shots, { withFileTypes: true }).catch(
+          () => [],
+        )) {
+          if (!entry.isFile() || !entry.name.endsWith(".png")) continue;
+          const image = await readBoundedFile(
+            join(shots, entry.name),
+            maxScreenshotBytes,
+          );
+          if (
+            image.length < 24 ||
+            !image.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+          )
+            continue;
+          screenshots.push({
+            mimeType: "image/png",
+            data: image.toString("base64"),
+            width: image.readUInt32BE(16),
+            height: image.readUInt32BE(20),
+          });
           if (screenshots.length === 4) break;
         }
         return { ...result, ...(screenshots.length && { screenshots }) };
-      }
+      },
     };
   } catch (error) {
     await close();

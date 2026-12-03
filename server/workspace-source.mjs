@@ -5,6 +5,7 @@ export const webSourcePath = /^(?:[a-z0-9_-]{1,32}\/){0,3}[a-z0-9_-]{1,45}\.(?:h
 export const maxWorkspaceSourceFiles = 256;
 // 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
 export const maxFullSourceBytes = 3 * 1024 * 1024;
+export const maxWorkspaceSourceBytes = maxFullSourceBytes * 4;
 export function workspaceSourceDigest(files) {
   const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
@@ -18,7 +19,7 @@ export const sourceTool = {
   type: 'function',
   function: {
     name: 'inspect_source',
-    description: '读取当前工作区源码。不知道有哪些文件时传 {}。全文用 paths，例如 {"paths":["app.css","app.js"]}。搜索关键词用 search，例如 {"search":{"terms":["scrim"]}}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
+    description: '读取当前工作区源码。把准备修改的文件和需要参考的文件放进同一个 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}，一次读取全文。只有不知道项目有哪些文件时传 {}。搜索关键词用 search，例如 {"search":{"terms":["scrim"]}}。不超过 3MB 的文件直接返回全文，行号不会截断正文。超过 3MB 才用 reads 指定区间。不要用 shell 或 node 读取源码。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -47,16 +48,40 @@ export const sourceTool = {
 const editPath = { ...path, description: path.description + ' PNG、JPG、WEBP、GIF 写入不含 data: 前缀的 base64。' };
 export const imageSourcePath = /\.(?:svg|png|jpe?g|webp|gif)$/i;
 const replaceImageExample = '{"changes":{"images/new-bg.svg":`<svg xmlns="http://www.w3.org/2000/svg">\n<rect width="32" height="32"/>\n</svg>`},"edits":[{"path":"index.html","before":`src="images/old-bg.svg"`,"after":`src="images/new-bg.svg"`}]}';
+const quotedEditExample = JSON.stringify({ edits: [{
+  path: 'index.html', before: '<button id="save">保存</button>', after: '<button id="save">保存备忘录</button>'
+}] });
+const multilineEditExample = '{"edits":[{"path":"index.html","before":`<h1>旧标题</h1>\n<p>旧说明</p>`,"after":`<h1>新标题</h1>\n<p>新说明</p>`}]}';
+const batchEditFormat = '同一需求中已经确定的修改合在一次调用。edits 没有固定条数上限。一个文件有多个替换点时，每处写一条并重复同一个 path；可以交错写多个文件的替换。数组按顺序应用，before 必须在该步的文件内容中唯一匹配。互相影响的修改优先合成一条，或让后续 before 匹配前一条替换后的正文。';
 const removeFileExample = JSON.stringify({ changes: { 'images/old-bg.svg': null } });
-const changesFormat = 'changes 的键是项目相对路径，值是完整文件内容。删除文件用 null，例如 ' + removeFileExample + '。';
-export const sourceEditExampleText = '在 edit_source 参数中，直接用反引号包住 changes 中的文件内容以及 edits 的 before、after。反引号外不加双引号。正文中的引号、反斜杠和换行照原文写。正文含反引号时，两端使用比正文中任意连续反引号更长的反引号。空正文或以反引号开头、结尾的正文使用标准 JSON 字符串。路径和键用双引号。'
-  + '写入素材并更新引用示例：' + replaceImageExample + '。before 必须唯一匹配当前源码。'
+const changesFormat = 'changes 是 JSON 对象，键是项目相对路径，值是完整文件内容。删除文件用 null，例如 ' + removeFileExample + '。';
+const jsonSourceText = '标准 JSON 字符串内，源码双引号写成 ' + JSON.stringify('"').slice(1, -1)
+  + '，源码反斜杠写成 ' + JSON.stringify('\\').slice(1, -1)
+  + '，真实换行写成 ' + JSON.stringify('\n').slice(1, -1) + '。每个值只转义一次。';
+export const sourceEditRetryHint = '短片段用标准 JSON。' + jsonSourceText + '示例 ' + quotedEditExample + '。';
+export const sourceEditExampleText = sourceEditRetryHint
+  + '长段正文可用成对反引号包住 before、after 或 changes 的文件内容。反引号外不加双引号，正文里的引号、反斜杠、真实换行都照原文写。示例 ' + multilineEditExample
+  + '。正文含反引号时，两端使用比正文中任意连续反引号更长的反引号。空正文或以反引号开头、结尾的正文使用标准 JSON 字符串。路径和键用双引号。'
+  + batchEditFormat
+  + '写入素材并更新引用示例：' + replaceImageExample + '。'
   + changesFormat + '位图写入不含 data: 前缀的 base64，在 HTML 或 CSS 中用相对路径引用。';
 
 export function parseSourceEditArguments(raw) {
-  try { return JSON.parse(raw); } catch (error) {
-    if (!raw.includes('`')) throw error;
+  function parse(text) {
+    try { return JSON.parse(text); } catch (error) {
+      const trailing = /^Unexpected non-whitespace character after JSON at position (\d+)/.exec(error.message);
+      if (trailing && /^[}\]]+\s*$/.test(text.slice(Number(trailing[1])))) {
+        throw new PublicError(422, '外层对象已经结束，末尾还有多余的 } 或 ]。请删除多余的结束括号后重试。');
+      }
+      const position = /at position (\d+)/.exec(error.message)?.[1];
+      if (position && /^\s*-\s*\d/.test(text.slice(Number(position)))) {
+        throw new PublicError(422, '字符串值后出现减法表达式。before 和 after 必须分别是纯文本字符串，写完值后用逗号或结束括号。');
+      }
+      throw new PublicError(422, '请检查外层对象的括号、逗号以及字段名的双引号。');
+    }
   }
+  if (!raw.includes('`')) return parse(raw);
+  try { return JSON.parse(raw); } catch { /* The arguments may contain raw backtick values. */ }
   // Skip JSON strings and copy each backtick-delimited body without interpreting it.
   const tokens = /"(?:\\[\s\S]|[^"\\])*"|`+/g;
   const backticks = /`+/g;
@@ -66,17 +91,20 @@ export function parseSourceEditArguments(raw) {
     if (token[0][0] !== '`') continue;
     let previous = token.index - 1;
     while (previous >= 0 && /\s/.test(raw[previous])) previous--;
-    if (raw[previous] !== ':') throw new SyntaxError('Expected a source value');
+    if (raw[previous] !== ':') throw new PublicError(422, '反引号正文只能出现在冒号后的值位置。');
     const start = tokens.lastIndex;
     backticks.lastIndex = start;
     let closing;
     while ((closing = backticks.exec(raw)) && closing[0].length < token[0].length) {}
-    if (!closing || closing[0] !== token[0]) throw new SyntaxError('Unclosed source value');
+    if (!closing || closing[0] !== token[0]) throw new PublicError(422, '正文两端的反引号未成对。');
+    if (/^\s*"/.test(raw.slice(backticks.lastIndex))) {
+      throw new PublicError(422, '反引号结束后多了一个双引号。请删掉双引号，或改用完整的标准 JSON 字符串。');
+    }
     parts.push(raw.slice(offset, token.index), JSON.stringify(raw.slice(start, closing.index)));
     offset = tokens.lastIndex = backticks.lastIndex;
   }
   parts.push(raw.slice(offset));
-  return JSON.parse(parts.join(''));
+  return parse(parts.join(''));
 }
 
 export const sourceEditTool = {
@@ -88,14 +116,14 @@ export const sourceEditTool = {
       type: 'object', additionalProperties: false,
       properties: {
         edits: {
-          type: 'array', minItems: 1, maxItems: 24,
-          description: '按顺序精确替换。before 必须是该文件当前内容里唯一的一段原文。示例：' + JSON.stringify([{ path: 'app.css', before: 'color:red', after: 'color:#4a6ef0' }]),
+          type: 'array', minItems: 1,
+          description: batchEditFormat,
           items: {
             type: 'object', additionalProperties: false, required: ['path', 'before', 'after'],
             properties: {
               path: editPath,
-              before: { type: 'string', description: '要替换的原文，不能为空，且在该文件中只能出现一次。' },
-              after: { type: 'string', description: '替换后的文本，可以是空字符串。' }
+              before: { type: 'string', minLength: 1, description: '从 path 对应的最新源码复制唯一原文。' + jsonSourceText },
+              after: { type: 'string', description: '替换后的正文。用空字符串删除这段原文。' + jsonSourceText }
             }
           }
         },
@@ -190,7 +218,7 @@ export function validateSourceEditShape(input) {
   if (replacements !== undefined && (replacements === null || typeof replacements !== 'object' || Array.isArray(replacements))) {
     bad(changesFormat + '写入并更新引用示例 ' + replaceImageExample + '。');
   }
-  if (edits !== undefined && (!Array.isArray(edits) || edits.length < 1 || edits.length > 24)) bad('edits 每次提交 1 至 24 条局部替换。');
+  if (edits !== undefined && (!Array.isArray(edits) || !edits.length)) bad('edits 必须是包含至少一条局部替换的数组。');
 }
 
 export function applySourceEdits(files, input) {
@@ -207,13 +235,22 @@ export function applySourceEdits(files, input) {
     const label = '第 ' + (index + 1) + ' 条局部替换';
     if (!validPath(name)) bad(label + '的文件路径缺失或格式不支持。代码用 .html、.css、.js、.json，图片用 .svg、.png、.jpg、.jpeg、.webp、.gif。');
     const location = label + '涉及文件 ' + name;
+    if (!hasOnly(edit, ['path', 'before', 'after'])) bad(location + '，每条替换只接受 path、before 和 after。');
     const source = Object.hasOwn(changes, name) ? changes[name] : files?.[name];
     if (typeof source !== 'string') bad(location + '，该文件不存在或已在本次提交中删除。新文件请写入 changes。');
     if (typeof before !== 'string' || !before) bad(location + '，原文 before 必须是非空字符串。');
     if (typeof after !== 'string') bad(location + '，替换内容 after 必须是字符串。');
     const start = source.indexOf(before);
     if (start < 0 || start !== source.lastIndexOf(before)) {
-      bad(location + (start < 0 ? '，找不到这段原文。' : '，这段原文出现多次。') + 'before 需要唯一匹配。');
+      if (start < 0 && before.includes('\\n') && source.includes(before.replaceAll('\\n', '\n'))) {
+        bad(location + '，before 中有字面 \\n，文件里对应位置是真实换行。请在反引号里直接另起一行后重试。');
+      }
+      const matchingPaths = start < 0 ? [...new Set([...Object.keys(files), ...Object.keys(changes)])]
+        .filter(path => path !== name &&
+          (Object.hasOwn(changes, path) ? changes[path] : files[path])?.includes(before)).slice(0, 3) : [];
+      const hint = matchingPaths.length ? '这段原文出现在 ' + matchingPaths.join('、') + '。请核对 path。'
+        : '请使用 inspect_source 的 search 查找当前原文，再从目标文件复制唯一片段。';
+      bad(location + (start < 0 ? '，找不到这段原文。' : '，这段原文出现多次。') + 'before 需要唯一匹配。' + hint + '本批替换尚未写入。');
     }
     changes[name] = source.slice(0, start) + after + source.slice(start + before.length);
   }

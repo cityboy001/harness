@@ -115,7 +115,8 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         const { x, y, width, height } = element.getBoundingClientRect();
         const style = getComputedStyle(element);
         const image = element instanceof HTMLImageElement && {
-          source: element.getAttribute('data-preview-src'), complete: element.complete,
+          source: element.getAttribute('data-preview-src') ?? (/^https:/i.test(element.currentSrc) ? element.currentSrc.slice(0, 2048) : null),
+          complete: element.complete,
           loaded: element.complete && element.naturalWidth > 0, naturalWidth: element.naturalWidth, naturalHeight: element.naturalHeight
         };
         return { tag: element.tagName.toLowerCase(), id: element.id.slice(0, 100), x, y, width, height,
@@ -283,7 +284,8 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
 }
 
 async function actionError(frame, step, error) {
-  const message = String(error.message).split('\n')[0].slice(0, 300);
+  const [headline, ...callLog] = String(error.message).split('\n');
+  const message = headline.slice(0, 300);
   if (step.action === 'assert_layout' || step.action === 'scroll_until') return message;
   const target = frame.locator(step.selector || 'body');
   const count = await target.count().catch(() => undefined);
@@ -295,6 +297,13 @@ async function actionError(frame, step, error) {
     if (count > 1) return step.selector + ' 匹配到 ' + count + ' 个元素。' + step.action + ' 需要唯一且当前可见的控件。';
     const visible = await target.first().isVisible().catch(() => false);
     if (!visible) return step.selector + ' 在 DOM 中但当前不可见。先 click 打开它所在的编辑器、抽屉或对话框，再执行 ' + step.action + '。';
+    if (step.action === 'click') {
+      const lines = callLog.map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trim());
+      const blocker = lines.findLast(line => line.includes('intercepts pointer events'));
+      const lastReason = lines.findLast(line => /element is (?:not stable|not enabled|outside of the viewport)|element was detached/.test(line));
+      const detail = (blocker ?? lastReason)?.replace(/^-\s*/, '').slice(0, 220);
+      return step.selector + ' 点击超时。' + (detail ?? message);
+    }
     if (step.action === 'fill') return step.selector + ' 已经可见，但在时限内无法填写。它必须是启用的 input、textarea 或 contenteditable，且没有被其他元素挡住。';
   }
   if (step.action === 'assert_text' && error.name === 'TimeoutError') {
@@ -463,6 +472,10 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     if (operation === 'list') {
       return { status: 'passed', pages: [...tabs.values()].map(tab => tab.document).filter(Boolean) };
     }
+    if (operation === 'close' && tabId === undefined) {
+      await close();
+      return { status: 'passed', pages: [], browserPage: { state: 'closed', reason: 'browser_close_requested' } };
+    }
     const opening = operation === 'open';
     let tab = tabs.get(tabId);
     if (!opening && !tab) return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND',
@@ -517,9 +530,10 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       if (result.errors.length) result.status = 'failed';
       return { ...result, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
-      if (tab) await closeTab(tab);
+      const pageAvailable = tab && tabs.has(tab.tabId) && !tab.page.isClosed();
       return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
-        browserPage: { state: 'closed', reason: 'browser_error', previous, start } };
+        browserPage: { state: pageAvailable ? 'unchanged' : 'closed', reason: 'browser_error', previous, start,
+          ...(pageAvailable && { current: tab.document }) } };
     }
   }
   return { browse, close };

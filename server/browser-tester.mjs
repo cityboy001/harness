@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
-import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshotsPerCall } from './generation-browser.mjs';
+import { maxPlaywrightScreenshotPayloadBytes, maxScreenshotBytes, maxScreenshotsPerCall, maxWorkspaceArtifactBytes, maxWorkspaceArtifactsPerCall } from './generation-browser.mjs';
+import { maxWorkspaceSourceBytes } from './workspace-source.mjs';
 
 const unavailable = { status: 'unavailable', error: 'The isolated browser was unavailable for this attempt.' };
-const sessionUnavailable = { status: 'unavailable', error: '隔离 Chromium 会话已结束或超时。可重开会话，页面状态会重置。' };
+const sessionUnavailable = { status: 'unavailable', error: '隔离任务容器已退出或连接已断开。' };
 const sessionOutputLimit = Math.max(24000 + maxPlaywrightScreenshotPayloadBytes, 2 * 1024 * 1024 + 4096);
 
 export function openBrowserSession(child, input, signal) {
   let closed = false;
+  let unavailableResult = sessionUnavailable;
   let pending;
   let chunks = [];
   let size = 0;
@@ -14,7 +16,7 @@ export function openBrowserSession(child, input, signal) {
     if (closed) return;
     closed = true;
     signal.removeEventListener('abort', close);
-    finish(sessionUnavailable);
+    finish(unavailableResult);
     child.stdin.end();
     // Give the runner time to close Chromium and remove its temporary files.
     const stop = setTimeout(() => child.kill(), 1500);
@@ -31,7 +33,12 @@ export function openBrowserSession(child, input, signal) {
     resolve(result);
   }
   child.on('error', close);
-  child.once('close', close);
+  child.once('close', code => {
+    if (!closed && code === 137) {
+      unavailableResult = { status: 'unavailable', error: '隔离任务容器被系统终止（退出码 137）。' };
+    }
+    close();
+  });
   child.stdin.on('error', close);
   child.stdout.on('data', (chunk) => {
     if (closed) return;
@@ -55,8 +62,12 @@ export function openBrowserSession(child, input, signal) {
   let chain = Promise.resolve();
   function request(message, timeoutMs, outputLimit = sessionOutputLimit) {
     const job = chain.then(() => new Promise((resolve) => {
-      if (closed) return resolve(sessionUnavailable);
-      pending = { resolve, outputLimit, timer: setTimeout(close, timeoutMs) };
+      if (closed) return resolve(unavailableResult);
+      const timer = setTimeout(() => {
+        unavailableResult = { status: 'unavailable', error: '隔离任务容器未在时限内响应 ' + (message.op ?? 'shell') + '。' };
+        close();
+      }, timeoutMs);
+      pending = { resolve, outputLimit, timer };
       child.stdin.write(JSON.stringify(message) + '\n');
     }));
     chain = job.then(() => {}, () => {});
@@ -67,17 +78,20 @@ export function openBrowserSession(child, input, signal) {
     get closed() { return closed; },
     ready() { return request({ op: 'ready' }, 20000); },
     runCommand(command, timeoutMs = 20000) { return request({ command, timeoutMs }, timeoutMs + 10000); },
-    snapshot() { return request({ op: 'snapshot' }, 20000); },
+    snapshot() { return request({ op: 'snapshot' }, 20000, maxWorkspaceSourceBytes + 4096); },
     // Source replies add paths, hashes and ranges to a full workspace snapshot.
-    inspectSource(input) { return request({ op: 'inspect_source', input }, 15000, sessionOutputLimit + 1024 * 1024); },
+    inspectSource(input) { return request({ op: 'inspect_source', input }, 15000, maxWorkspaceSourceBytes + 1024 * 1024); },
     applySource(input) { return request({ op: 'apply_source', input }, 20000); },
     checkBackend(source) { return request({ op: 'check_backend', source }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
-    artifacts(paths) { return request({ op: 'artifacts', paths }, 20000); },
+    artifacts(paths) {
+      const outputLimit = maxWorkspaceArtifactsPerCall * Math.ceil(maxWorkspaceArtifactBytes / 3) * 4 + 4096;
+      return request({ op: 'artifacts', paths }, 20000, outputLimit);
+    },
     readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },
     writeFiles(files) { return request({ op: 'write_files', files }, 20000); },
     check(payload) { return request({ op: 'check', ...payload }, 50000); },
-    browse(payload) { return request({ op: 'browse', ...payload }, 50000); }
+    browse(payload) { return request({ op: 'browse', ...payload }, 120000); }
   };
 }
 

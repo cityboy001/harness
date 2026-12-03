@@ -28,7 +28,7 @@ SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>`
 
 新版建站任务使用 `/usr/local/sbin/ai-site-builder-browser-test` 启动器。发布前需用仓库的 `deploy/browser-test-launcher` 更新启动器（root 所有，0755），并安装 `deploy/sudoers` 中的对应规则。已有浏览器基础镜像若没有 Git 或 curl，使用 `deploy/Dockerfile.browser` 重建镜像后再执行离线发布。任务容器用 gVisor 运行，按任务 ID 挂载 Docker 卷。源码、临时 Git 和测试 SQLite 随卷保留。任务交付、只读任务完成或删除任务所属对话时清理工作区。
 
-`run <task-id>` 首次启动时创建专用 Docker 网桥 `ai-site-builder-web-egress`，供任务容器访问公网 IPv4。启动器在挂接网络前用 iptables 的 `DOCKER-USER` 和主机输入规则拦截私网、链路本地地址和发往宿主机的流量。任务容器通过只读挂载的 `resolv.conf` 使用公共 DNS。正式浏览器验收仍用独立离线容器和待交付的源码快照。
+`run <task-id>` 首次启动时创建专用 Docker 网桥 `ai-site-builder-web-egress`，供任务容器访问公网 IPv4。启动器在挂接网络前用 iptables 的 `DOCKER-USER` 和主机输入规则拦截私网、链路本地地址和发往宿主机的流量。更新启动器前，先用 `sudo install -o root -g root -m 0644 deploy/web-egress-resolv.conf /etc/ai-site-builder/web-egress-resolv.conf` 安装 DNS 配置。启动器只读加锁并把该文件挂载进任务容器，兼容系统服务的只读文件系统。正式浏览器验收仍用独立离线容器和待交付的源码快照。
 
 发布脚本会用测试数据调用已安装的启动器，检查 shell 文件是否跨命令保留、预览是否能读到 SQLite 副本的改动，以及关闭再启动 Chromium 后能否通过 CDP 看到预期页面。任一步失败都会进入发布回滚流程。本地已有 Chrome 时，可单独运行同一组检查。
 

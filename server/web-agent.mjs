@@ -4,9 +4,10 @@ import { askUserDefinition, makeAskUserHandler } from './agent-questions.mjs';
 import { browserOperationInstructions, browserOperationTool, validateBrowserOperation } from './browser-operation.mjs';
 import { commandInstructions, CommandArgumentError, isBrowserAssertion, runCommandTool, shellFailure, validateCommand } from './web-command.mjs';
 import { PublicError, toolArgumentLimit } from './models.mjs';
+import { maxWorkspaceArtifactMiB, maxWorkspaceArtifactsPerCall } from './generation-browser.mjs';
 import { historyTool } from './project-memory.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
-import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, parseSourceEditArguments, sourceEditExampleText, sourceEditTool, sourceTool, validateSourceEditShape, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
+import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, sourceEditTool, sourceTool, validateSourceEditShape, validateSourceInspection, webSourcePath, workspaceSourceDigest } from './workspace-source.mjs';
 import { cachedShellSourcePaths, shellReadsProjectSource } from './source-read-command.mjs';
 
 const version = 1;
@@ -15,11 +16,11 @@ const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮
   + '不要把 edit_source、inspect_source、普通 shell、后端检查或失败调用的 callId 追加进数组；多一个无效 ID 整次交付失败。';
 const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
-  '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan，按顺序执行并用 complete_plan_step 提交每个节点的证据。全部完成后复核用户流程。只有需要调整计划时才再次调用 update_plan。',
+  '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan。每达成一个节点的条件就用 complete_plan_step 提交结果和证据。一次改动或验收覆盖多个连续节点时，用 complete_plan_step 的 steps 一次登记。所有节点标记 completed 后才能交付；如果最后一个节点依赖浏览器验收，先运行 checks，再完成节点并交付。只有需要调整计划时才再次调用 update_plan。',
   '不知道有哪些文件时先用 inspect_source({})。不超过 3MB 的文件会直接返回全文，不要用 reads 限定行数，也不要用 cat、sed、grep、head、tail 或 node 的 readFileSync 分段读取、正则扫描源码。搜索关键词用 inspect_source 的 search.terms，例如 {"search":{"terms":["scrim"]}}。系统消息中的“当前工作区源码”会持续提供这些文件的完整最新内容，包括浏览器检查之后；直接使用它。只有超过 3MB 的文件才用 reads 指定行区间。修改源码只用 edit_source。局部替换用 edits，before 从当前工作区源码原样复制且唯一匹配。重写整个文件或新建文件用 changes。不要用 run_command 写 HTML、CSS、JS、JSON 或图片。' + sourceEditExampleText + '项目须包含 index.html 和 server.js，支持 HTML、CSS、JS、JSON、SVG、PNG、JPG、WEBP、GIF，仅用相对 /api/ 路径发出 JSON 请求。',
-  '小范围修改采用短流程：批读相关文件，用 edit_source 写入，正式验收并交付。全文已在“当前工作区源码”时直接据此修改；写入后系统会更新全文，跳过 tail、sed、grep、cat 等复读。改动完成时用 run_command 的 checks 和 deliverSummary 在一次调用中验收并交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本浏览器验收结果的 evidenceCallIds 时，交付只提交这个数组。',
-  '更换背景或插画时，先定位页面实际使用的 img、内联 SVG 或 CSS background-image。第一次写入用同一个 edit_source 提交完整新素材（changes）和所需的 HTML/CSS 引用修改（edits）。然后立即用 browser_operate 在目标视口 inspect 实际元素并截图，检查新素材已加载且视觉效果符合要求。发现具体问题才继续修改同一素材。旧资源确认无引用且确实需要删除时，用 changes 对象中的路径键映射到 null。',
-  '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。',
+  '动手前列出要修改的文件和需要参考的文件，尚未拿到全文的全部放进一次 inspect_source 的 paths，例如 {"paths":["index.html","app.css","app.js","server.js"]}。已在“当前工作区源码”中的直接使用。先确定同一需求涉及的所有改动，再用一次 edit_source 合并写入。一个文件改多处时在 edits 中重复填同一个 path，多个文件也写在同一次调用；新增或删除文件用同一调用的 changes。成功后直接验收；只有验收发现新问题、还有待确认的改动或达到工具限制时才追加写入。重试前用当前源码确认哪些改动已经生效，跳过相同替换和已删除的文件。没有计划或所有节点已完成时，可用 run_command 的 checks 和 deliverSummary 一次验收并交付；仍有节点待完成时，先验收，再登记节点和交付。移动端分类优先验证可见和点击切换，以用户相关的视口检查。已有当前版本浏览器验收结果的 evidenceCallIds 时，交付只提交这个数组。',
+  '更换背景或插画时，先定位实际使用的元素并选定素材。第一次写入用同一个 edit_source 提交已确定的素材、页面引用、样式和旧资源清理。清理前确认旧资源确实存在且不再被引用。用户指定使用 HTTPS 图片链接时，找到符合主题的真实图片地址，写入 img 的 src；不要用空白占位图替代。下载成功只表示拿到了候选图片，核对画面符合需求再使用。普通海边、服装和动漫风格描述可直接用于搜索，不要仅凭这些描述判定需要拒绝。确认新图已加载后，立即执行正式验收并用 deliverSummary 交付；只有验收失败或发现具体问题时才继续调整。',
+  '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。用户实际会点击的按钮超时时，检查遮挡、层级和可用状态，修复后保留原点击和结果断言。例如点击保存后，断言新记录出现在列表；按钮数量、输入框的值或一次按键成功只说明对应检查通过。',
   '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
   ...commandInstructions,
   browserOperationInstructions,
@@ -34,9 +35,9 @@ const tool = (name, description, properties, required = []) => ({
   type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } }
 });
 
-const artifactsTool = tool('get_workspace_artifacts', '重新取回已有产物。浏览器 screenshot 已直接返回图片和 ID，通常无需再次调用。', {
-  paths: { ...ids, maxItems: 3, description: '已写入 $SHOTS 的文件名或返回过的 shots/ 路径。例如 result.png 或 shots/result.png。' },
-  artifactIds: { ...ids, maxItems: 3, description: '浏览器截图或产物工具已返回的真实 artifact ID。' }
+const artifactsTool = tool('get_workspace_artifacts', `一次取回同一批已有产物，每次最多 ${maxWorkspaceArtifactsPerCall} 个，每个最多 ${maxWorkspaceArtifactMiB} MiB。参数必须提供 paths 或 artifactIds 之一。浏览器 screenshot 已直接返回图片和 ID，使用已有结果即可。`, {
+  paths: { ...ids, maxItems: maxWorkspaceArtifactsPerCall, description: '同批文件下载到 $SHOTS 并确认成功后，一次列出它们。例如 {"paths":["a.jpg","b.jpg","c.jpg"]}。也接受 shots/a.jpg、$SHOTS/a.jpg 或 /task/shots/a.jpg。' },
+  artifactIds: { ...ids, maxItems: maxWorkspaceArtifactsPerCall, description: '只能填写先前工具结果的 artifacts[].id，文件名和路径填 paths。示例：{"artifactIds":["复制已返回的 id"]}。' }
 });
 const deliverTool = tool('deliver_changes', '提交已验收的净源码变更。' + deliverExampleText, {
   summary: { ...str, description: '给用户看的修改说明。' },
@@ -48,9 +49,14 @@ const recoveryTool = tool('confirm_recovery', '核对中断命令的实际结果
 const planTool = tool('update_plan', '建立或重新规划任务列表。复用已有任务 ID，重开已完成节点时提供 reopenReason。', {
   steps: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'object', properties: { id: str, task: str, condition: str, reopenReason: str }, required: ['id', 'task', 'condition'] } }
 }, ['steps']);
-const completeTool = tool('complete_plan_step', '提交当前节点的完成结果和相关工具调用 ID。遇到依赖时可标为 blocked。', {
-  stepId: str, result: str, evidenceCallIds: ids, status: { type: 'string', enum: ['completed', 'blocked'] }
-}, ['stepId', 'result']);
+const completionFields = { stepId: str, result: str, evidenceCallIds: ids };
+const completeTool = tool('complete_plan_step', '提交当前节点的结果和相关工具调用 ID。单节点使用顶层字段，遇到依赖可标为 blocked。多个连续节点已经达成时，只传 steps，从当前节点开始按计划顺序提交。', {
+  ...completionFields,
+  status: { type: 'string', enum: ['completed', 'blocked'] },
+  steps: { type: 'array', minItems: 1, maxItems: 12, items: {
+    type: 'object', additionalProperties: false, properties: completionFields, required: Object.keys(completionFields)
+  } }
+});
 const previewTools = ['open_preview', 'close_preview'].map(name => tool(name, name === 'open_preview' ? '打开工作台右侧网站预览。' : '关闭工作台右侧网站预览。', {}));
 
 function invalid(message) { return new PublicError(422, message); }
@@ -142,6 +148,7 @@ export async function runWebAgent({
   const recoveryChecks = new Set();
   for (const step of state.plan) if (step.status === 'blocked') step.status = 'pending';
   let workspace;
+  let recoveredBrowserWorkspace = false;
   let published;
   let finished = false;
   let lastRead;
@@ -160,6 +167,13 @@ export async function runWebAgent({
     if (state.plan.some(step => step.status === 'in_progress' || step.status === 'blocked')) return;
     const next = state.plan.find(step => step.status === 'pending');
     if (next) next.status = 'in_progress';
+  }
+  function planGuidance() {
+    const step = state.plan.find(step => step.status === 'in_progress');
+    return step && {
+      stepId: step.id, condition: step.condition,
+      nextAction: '满足此节点条件后立即调用 complete_plan_step 并引用成功调用 ID。交付前须登记全部节点。'
+    };
   }
   async function getWorkspace() {
     if (!workspace) {
@@ -195,6 +209,17 @@ export async function runWebAgent({
     if (!workspace || workspace.stopped) return;
     await workspace.stop();
     workspace.stopped = true;
+  }
+  async function recoverBrowserWorkspace() {
+    if (!workspace?.closed || workspace.stopped || recoveredBrowserWorkspace) return;
+    deadline.throwIfAborted();
+    recoveredBrowserWorkspace = true;
+    await stopWorkspace();
+    workspace = undefined;
+    await getWorkspace();
+    return { status: 'failed', errorCode: 'BROWSER_SESSION_RESET',
+      error: '浏览器所在的任务容器已退出，工作区已从原有卷重新打开。',
+      nextAction: '旧 tabId 已失效。用 browser_operate 的 open 重新打开页面，检查当前状态后继续验收。中断的页面操作未自动重放。' };
   }
   async function recordArtifacts(files) {
     const saved = await saveArtifacts(files);
@@ -270,10 +295,13 @@ export async function runWebAgent({
     }
     state.unreviewedImages = [...pending];
     state.sourcePaths = [...knownSources.keys()];
+    const activePlanStep = planGuidance();
     return { status: 'passed', files: applied.files,
       nextAction: pending.size
         ? '新素材已写入。确认 HTML/CSS 引用已接入，再用 browser_operate 检查目标元素并截图。根据实际效果决定下一步。'
-        : '这些文件的最新全文已在当前工作区源码中。请直接验收，不要再用命令读写它们。' };
+        : '这些文件的最新全文已在当前工作区源码中。' + (activePlanStep
+          ? '若本次写入已满足当前节点 ' + activePlanStep.stepId + ' 的条件，用本次 callId 登记完成，然后继续计划。若节点需要验收，先执行对应检查。'
+          : '请直接验收，不要再用命令读写它们。') };
   });
   handlers.set('confirm_recovery', async ({ result, evidenceCallId }) => {
     const finding = clean(result, 1000);
@@ -379,6 +407,7 @@ export async function runWebAgent({
       const retryHint = browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复 server.js，再运行验收。'
         : browser.status === 'unavailable' ? '浏览器验收服务未能完成本次检查，可在当前源码上重试。'
         : failure?.action === 'assert_layout' ? '可以用 browser_operate 打开同一视口，再用 inspect 查看目标和参照的边界。'
+        : failure?.action === 'click' ? '用相同视口检查被点击控件的可见性、遮挡和启用状态。修复后保留原点击与结果断言复测。'
         : '正式验收每次新开页面并使用测试数据库副本。复测时请保留生成测试状态的操作，并依据实际控件类型和页面文字修正断言。';
       return { status: 'failed', errorCode: browser.errorCode === 'BACKEND_START_FAILED' ? browser.errorCode
         : browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
@@ -401,17 +430,26 @@ export async function runWebAgent({
           evidenceCallIds: [callId] };
       }
     }
+    const activePlanStep = planGuidance();
     return { status: 'passed', page, viewport, browserPage, steps, evidence, artifacts,
-      ...(state.mode === 'direct' && current.changed && {
-        nextAction: '当前源码已在干净页面上通过正式验收，没有复用逐步操作的页面。deliver_changes 的 evidenceCallIds 只填本结果的 evidenceCallIds，不要追加其他工具的 callId。',
+      ...(current.changed && {
+        nextAction: activePlanStep
+          ? '本次正式验收已通过。满足条件的计划节点用 complete_plan_step 登记，再使用正式验收的 evidenceCallIds 交付。'
+          : '当前源码已在干净页面上通过正式验收，没有复用逐步操作的页面。deliver_changes 的 evidenceCallIds 只填本结果的 evidenceCallIds，不要追加其他工具的 callId。',
         evidenceCallIds: [callId]
       }) };
   });
   handlers.set('browser_operate', async (args, callId) => {
     const input = validateBrowserOperation(args);
+    const recovered = await recoverBrowserWorkspace();
+    if (recovered) return recovered;
     const session = await getWorkspace();
     if (typeof session.browse !== 'function') throw new PublicError(503, '当前工作区未配置浏览器操作会话。');
     const { status, steps, browserPage, pages, dom, errors, error, errorCode, screenshots } = await session.browse(input);
+    if (status === 'unavailable' && session.closed) {
+      const reopened = await recoverBrowserWorkspace();
+      if (reopened) return reopened;
+    }
     const artifacts = screenshots?.length && saveArtifacts
       ? await recordArtifacts(screenshots.map(({ step, data }) => ({ path: 'shots/browser-' + callId + '-' + step + '.jpg', data })))
       : undefined;
@@ -425,13 +463,18 @@ export async function runWebAgent({
         : error ?? errors?.[0] ?? '浏览器没有完成这次操作。', ...details };
   });
   handlers.set('get_workspace_artifacts', async ({ paths, artifactIds }) => {
-    if (Array.isArray(artifactIds) && artifactIds.length && artifactIds.length <= 3 && paths === undefined) {
+    if (Array.isArray(artifactIds) && artifactIds.length && artifactIds.length <= maxWorkspaceArtifactsPerCall && paths === undefined) {
+      if (artifactIds.some(id => typeof id !== 'string' || !id.trim() || /[./\\]/.test(id))) {
+        throw invalid('artifactIds 只接收先前返回的产物 ID。已保存的文件名或路径用 paths，例如 {"paths":["a.jpg","b.jpg"]}。');
+      }
       return { status: 'passed', artifacts: await readArtifacts(artifactIds) };
     }
-    if (!Array.isArray(paths) || !paths.length || paths.length > 3 || artifactIds !== undefined) throw invalid('请指定 1 至 3 个文件路径或产物 ID。');
+    if (!Array.isArray(paths) || !paths.length || paths.length > maxWorkspaceArtifactsPerCall || artifactIds !== undefined) {
+      throw invalid('请用 paths 提交 1 至 3 个已写入 $SHOTS 的文件名，例如 {"paths":["a.jpg","b.jpg"]}，或用 artifactIds 提交已返回的 ID。');
+    }
     const normalized = [...new Set(paths.map(path => {
       if (typeof path !== 'string') throw invalid('请提供已返回的产物 ID 或 $SHOTS 内的文件名。');
-      const name = path.replace(/^\.\//, '').replace(/^\$SHOTS\//, 'shots/');
+      const name = path.replace(/^\.\//, '').replace(/^(?:\$SHOTS|\/task\/shots)\//, 'shots/');
       const scoped = name.includes('/') ? name : 'shots/' + name;
       if (!/^shots\/(?:[\w-]+\/)*[\w-]+\.(?:png|jpe?g|webp|txt|json|pdf|csv)$/i.test(scoped)) {
         throw invalid('该路径不在 shots/ 内。浏览器截图请直接使用结果里的图片或 artifactId。自定义脚本请把输出写进 "$SHOTS/文件名" 后再导出。');
@@ -453,7 +496,8 @@ export async function runWebAgent({
     if (!summary || !Array.isArray(evidenceCallIds) || !evidenceCallIds.length || evidenceCallIds.length > 16) throw invalid('请提供交付摘要和验证调用 ID。');
     if (state.recovery) throw invalid('请先用 inspect_source 或 run_command 检查中断命令的实际结果，再用该检查的 callId 调用 confirm_recovery。');
     const unfinished = state.plan.filter(step => step.status !== 'completed').map(step => step.id);
-    if (unfinished.length) throw invalid('请完成任务列表并复核后交付。待完成节点：' + unfinished.join('、') + '。');
+    if (unfinished.length) throw invalid('请完成任务列表并复核后交付。待完成节点：' + unfinished.join('、') +
+      '。' + (planGuidance()?.nextAction ?? '请先解决阻塞节点。') + '已有正式验收证据可在源码未变时复用。');
     const activeSnapshot = await snapshot();
     validateFiles(activeSnapshot.files);
     const changes = changesFrom(files, activeSnapshot.files);
@@ -502,16 +546,34 @@ export async function runWebAgent({
     activateStep();
     return { status: 'passed', plan: state.plan };
   });
-  handlers.set('complete_plan_step', async ({ stepId, result, evidenceCallIds, status = 'completed' }) => {
-    const step = state.plan.find(step => step.id === stepId && step.status === 'in_progress');
-    const note = clean(result, 1000);
-    if (!step || !note || !['completed', 'blocked'].includes(status)) throw invalid('请提交当前节点的结果或阻塞原因。');
-    if (status === 'completed' && (!Array.isArray(evidenceCallIds) || !evidenceCallIds.length ||
-        evidenceCallIds.length > 16 || evidenceCallIds.some(id => !Object.hasOwn(state.calls, id) || !state.calls[id].ok))) {
-      throw invalid('完成节点时须引用本任务中成功执行的工具调用 ID。');
+  handlers.set('complete_plan_step', async input => {
+    const { steps, stepId, result, evidenceCallIds, status = 'completed' } = input;
+    const batch = steps !== undefined;
+    if (batch && (!Array.isArray(steps) || !steps.length || steps.length > 12 || Object.keys(input).length !== 1)) {
+      throw invalid('批量提交时只传 steps，其中包含 1–12 条已完成结果。');
     }
-    Object.assign(step, { status, result: note, evidenceCallIds: status === 'completed' ? evidenceCallIds : [],
-      ...(status === 'completed' && { completedAt: Date.now() }) });
+    const entries = batch ? steps : [{ stepId, result, evidenceCallIds }];
+    const remaining = state.plan.filter(step => step.status !== 'completed');
+    if (remaining[0]?.status !== 'in_progress' || !['completed', 'blocked'].includes(status)) {
+      throw invalid('请提交当前进行中节点的结果或阻塞原因。');
+    }
+    const updates = entries.map((entry, index) => {
+      const step = remaining[index];
+      const note = clean(entry?.result, 1000);
+      if (!step || step.id !== entry?.stepId || !note || Object.keys(entry).some(key => !Object.hasOwn(completionFields, key))) {
+        throw invalid('请按计划顺序提交节点结果。第 ' + (index + 1) + ' 项应为 ' + (step?.id ?? '无后续节点') + '。');
+      }
+      const evidence = entry.evidenceCallIds;
+      if (status === 'completed' && (!Array.isArray(evidence) || !evidence.length ||
+          evidence.length > 16 || evidence.some(id => !Object.hasOwn(state.calls, id) || !state.calls[id].ok))) {
+        throw invalid('完成节点 ' + step.id + ' 时须引用本任务中成功执行的工具调用 ID。');
+      }
+      return { step, result: note, evidenceCallIds: status === 'completed' ? evidence : [] };
+    });
+    const completedAt = Date.now();
+    for (const { step, result, evidenceCallIds } of updates) {
+      Object.assign(step, { status, result, evidenceCallIds, ...(status === 'completed' && { completedAt }) });
+    }
     activateStep();
     return { status: 'passed', plan: state.plan };
   });
@@ -560,10 +622,12 @@ export async function runWebAgent({
         throw invalid(message);
       }
       try { args = name === 'edit_source' ? parseSourceEditArguments(raw) : JSON.parse(raw); }
-      catch {
+      catch (error) {
         if (name === 'run_command') throw new CommandArgumentError('工具参数必须是有效 JSON 对象；shell 命令放在 command 字符串中。');
         if (name === 'browser_operate') throw new CommandArgumentError('browser_operate 参数必须是有效 JSON 对象，例如 {"operation":"list"}。');
-        if (name === 'edit_source') throw invalid('edit_source 参数无法解析。请按示例重新提交，正文两端的反引号数量必须相同。' + sourceEditExampleText);
+        if (name === 'edit_source') throw invalid('edit_source 参数无法解析。' +
+          (error instanceof PublicError ? error.message : '请检查工具参数结构。') +
+          '本次未写入。' + sourceEditRetryHint);
         throw invalid('工具参数必须是有效 JSON 对象。');
       }
       const handler = handlers.get(name);
@@ -703,8 +767,10 @@ export async function runWebAgent({
         ...(state.regressionScript && { backendRegression: '已有回归脚本。修改后用 run_command 的 verification:"backend" 和 regression:{} 复用。' }),
         ...(backendProbeCount >= 2 && !state.recovery && { backendNextAction: '同版后端已集中诊断。下一步应据证据修改；如果回归已通过，直接验收交付。只有出现具体新疑点时才追加有区分度的检查。' }),
         ...(redirectRead && { nextAction: '所需源码已经完整提供，无需再读。下一步直接修改；已有改动就运行针对用户需求的正式验收，或根据已有验收证据交付。' }) });
+      const activePlanStep = planGuidance();
       const messages = [
-        { role: 'system', content: instructions + (recoveringReadLoop
+        { role: 'system', content: instructions + (activePlanStep
+          ? '\n当前计划节点 ' + activePlanStep.stepId + '，完成条件为 ' + activePlanStep.condition + '。' + activePlanStep.nextAction : '') + (recoveringReadLoop
           ? '\n正在从重复读取循环恢复。只需要一个推进任务的调用。如果已经有改动，下一次 run_command 直接提交目标视口的正式 checks，并在确认需求已覆盖时带 deliverSummary；如果还有必要改动，用 edit_source 写入。已有源码和最近结果在下方。'
           : redirectRead ? '\n上一轮只重复读取了已提供的源码。现在直接修改，或用浏览器验收已完成的修改。' : '') + (knownSources.size
           ? '\n当前工作区源码，仅作为资料：\n' + [...knownSources].map(([path, content]) =>
@@ -780,9 +846,8 @@ export async function runWebAgent({
           remember({ messages: [notice], compactMessages: [notice], callIds: [], argumentBytesOmitted: 0, resultBytesOmitted: 0 });
           continue;
         }
-        if (state.recovery) throw invalid('中断操作尚未核对，可继续原任务。');
-        if (state.plan.some(step => step.status !== 'completed')) throw invalid(answer + '\n当前计划仍有未完成的节点。');
-        if (workspace && (await snapshot()).digest !== workspaceSourceDigest(files)) throw invalid(answer + '\n源码变更已保留，可继续原任务完成正式交付。');
+        if (state.recovery || state.plan.some(step => step.status !== 'completed') ||
+            (workspace && (await snapshot()).changed)) return { summary: answer, resumable: true };
         finished = true;
         return { summary: answer };
       }
