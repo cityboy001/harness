@@ -20,6 +20,7 @@ import paramiko
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_TEMP = ROOT / ".tmp-build"
+PY_CACHE = ROOT / "deploy" / "__pycache__"
 
 
 def credentials(path):
@@ -54,24 +55,33 @@ def release_process_temp():
     tempfile.tempdir = None
 
 
-def remove_build_temp():
-    def unlock(function, path, _exc_info):
-        os.chmod(path, stat.S_IWRITE)
-        function(path)
+def remove_tree(path):
+    def unlock(function, target, _exc_info):
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
 
-    if not BUILD_TEMP.exists():
+    if not path.exists():
         return
-    release_process_temp()
     for attempt in range(5):
         try:
-            shutil.rmtree(BUILD_TEMP, onerror=unlock)
-            print(f"Removed {BUILD_TEMP}", flush=True)
+            shutil.rmtree(path, onerror=unlock)
+            print(f"Removed {path}", flush=True)
             return
         except OSError as error:
             sharing_violation = getattr(error, "winerror", None) in {5, 32}
             if attempt == 4 or not sharing_violation:
                 raise
             time.sleep(0.2 * (attempt + 1))
+
+
+def remove_build_temp():
+    release_process_temp()
+    remove_tree(BUILD_TEMP)
+
+
+def remove_python_cache():
+    # 运行本脚本会改写 deploy/__pycache__，用完即删，避免字节码留在工作区。
+    remove_tree(PY_CACHE)
 
 
 def build_and_test(args):
@@ -168,11 +178,12 @@ def main():
         print(f"Deployment failed: {error}", file=sys.stderr)
         code = 1
     finally:
-        try:
-            remove_build_temp()
-        except OSError as error:
-            print(f"Failed to remove {BUILD_TEMP}: {error}", file=sys.stderr)
-            code = 1
+        for cleanup in (remove_build_temp, remove_python_cache):
+            try:
+                cleanup()
+            except OSError as error:
+                print(f"Failed to remove generated files: {error}", file=sys.stderr)
+                code = 1
     return code
 
 
