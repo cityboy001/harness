@@ -1,5 +1,5 @@
 import { computed, ref, type Ref } from 'vue';
-import { api, message, type Project, type Revision } from '../api';
+import { api, message, type PreviewSite, type Project, type Revision } from '../api';
 
 type WebsiteTab = 'preview' | 'source' | 'data';
 
@@ -7,7 +7,7 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
   const tab = ref<WebsiteTab>('preview');
   const source = ref<Revision | null>(null);
   const sourceFile = ref('');
-  const preview = ref<Revision | null>(null);
+  const preview = ref<PreviewSite | null>(null);
   const previewReload = ref(0);
   const previewError = ref('');
   const starting = ref(false);
@@ -44,7 +44,7 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
     if (!id) return;
     previewError.value = '';
     try {
-      const result = await api<Revision>('projects/' + id + '/preview');
+      const result = await api<PreviewSite>('projects/' + id + '/preview?frame=1');
       if (token !== previewRequestVersion) return;
       preview.value = result;
       previewReload.value++;

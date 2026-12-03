@@ -30,8 +30,79 @@ export async function loadPreviewAssets(binaryFiles, fetchFile) {
   return assets;
 }
 
+export function installPreviewStorage(port, initial) {
+  const storage = Object.assign(Object.create(null), initial);
+  const previewStorage = Object.freeze({
+    get length() { return Object.keys(storage).length; },
+    key(index) { return Object.keys(storage)[Number(index) >>> 0] ?? null; },
+    getItem(key) { return storage[String(key)] ?? null; },
+    setItem(key, value) {
+      key = String(key);
+      value = String(value);
+      if (key.length > 100 || value.length > 24000 ||
+          (!Object.hasOwn(storage, key) && Object.keys(storage).length >= 12)) return;
+      storage[key] = value;
+      port.postMessage({ type: 'storage', key, value });
+    },
+    removeItem(key) {
+      key = String(key);
+      if (!Object.hasOwn(storage, key)) return;
+      delete storage[key];
+      port.postMessage({ type: 'storage', key, value: null });
+    },
+    clear() {
+      for (const key of Object.keys(storage)) previewStorage.removeItem(key);
+    }
+  });
+  window.previewStorage = previewStorage;
+  // Install an own property before project scripts run. The native getter throws in an opaque frame.
+  Object.defineProperty(window, 'localStorage', { value: previewStorage });
+}
+
+export function installPreviewReference(port) {
+  const host = document.createElement('div');
+  host.setAttribute('data-builder-reference', '');
+  host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;display:none';
+  const shadow = host.attachShadow({ mode: 'closed' });
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = '引用到对话';
+  button.style.cssText = 'font:600 13px system-ui;white-space:nowrap;padding:7px 10px;border:0;border-radius:6px;background:#5242a8;color:white;cursor:pointer;box-shadow:0 3px 12px #17232a30';
+  shadow.append(button);
+  document.body.append(host);
+  let text = '';
+  let frame = 0;
+  function updateReference() {
+    const selection = window.getSelection();
+    text = selection && !selection.isCollapsed ? selection.toString().trim().slice(0, 12000) : '';
+    const rect = text && selection.getRangeAt(0).getBoundingClientRect();
+    if (!rect || !rect.width || rect.bottom < 0 || rect.top > innerHeight) {
+      host.style.display = 'none';
+      return;
+    }
+    host.style.display = 'block';
+    host.style.left = Math.max(4, Math.min(rect.left, innerWidth - host.offsetWidth - 4)) + 'px';
+    host.style.top = Math.max(4, Math.min(rect.bottom + 5, innerHeight - host.offsetHeight - 4)) + 'px';
+  }
+  function scheduleReference() {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(updateReference);
+  }
+  host.addEventListener('mousedown', event => event.preventDefault());
+  host.addEventListener('click', event => {
+    if (!event.isTrusted || !text) return;
+    port.postMessage({ type: 'reference', text });
+    window.getSelection()?.removeAllRanges();
+    host.style.display = 'none';
+    text = '';
+  });
+  document.addEventListener('selectionchange', scheduleReference);
+  window.addEventListener('scroll', scheduleReference, true);
+  window.addEventListener('resize', scheduleReference);
+}
+
 // The opaque frame receives only public project files. Platform requests stay in the parent.
-function frameHost(nonce) {
+function frameHost(nonce, installPreviewStorage, installPreviewReference) {
   window.addEventListener('message', function init(event) {
     if (event.source !== window.parent || event.data?.type !== 'builder-preview' || !event.ports[0]) return;
     window.removeEventListener('message', init);
@@ -43,32 +114,7 @@ function frameHost(nonce) {
     const pathBase = 'https://preview.invalid/' + activePage + event.data.search;
     let sequence = 0;
     const pending = new Map();
-    const storage = Object.assign(Object.create(null), event.data.storage);
-    const previewStorage = Object.freeze({
-      get length() { return Object.keys(storage).length; },
-      key(index) { return Object.keys(storage)[Number(index) >>> 0] ?? null; },
-      getItem(key) { return storage[String(key)] ?? null; },
-      setItem(key, value) {
-        key = String(key);
-        value = String(value);
-        if (key.length > 100 || value.length > 24000 ||
-            (!Object.hasOwn(storage, key) && Object.keys(storage).length >= 12)) return;
-        storage[key] = value;
-        port.postMessage({ type: 'storage', key, value });
-      },
-      removeItem(key) {
-        key = String(key);
-        if (!Object.hasOwn(storage, key)) return;
-        delete storage[key];
-        port.postMessage({ type: 'storage', key, value: null });
-      },
-      clear() {
-        for (const key of Object.keys(storage)) previewStorage.removeItem(key);
-      }
-    });
-    window.previewStorage = previewStorage;
-    // Install an own property before project scripts run. The native getter throws in an opaque frame.
-    Object.defineProperty(window, 'localStorage', { value: previewStorage });
+    installPreviewStorage(port, event.data.storage);
     port.onmessage = ({ data }) => {
       const callback = pending.get(data.id);
       if (!callback) return;
@@ -196,47 +242,7 @@ function frameHost(nonce) {
       document.head.append(style);
     }
     document.body.replaceChildren(...documentData.body.childNodes);
-    if (event.data.references) {
-      const host = document.createElement('div');
-      host.setAttribute('data-builder-reference', '');
-      host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;display:none';
-      const shadow = host.attachShadow({ mode: 'closed' });
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = '引用到对话';
-      button.style.cssText = 'font:600 13px system-ui;white-space:nowrap;padding:7px 10px;border:0;border-radius:6px;background:#5242a8;color:white;cursor:pointer;box-shadow:0 3px 12px #17232a30';
-      shadow.append(button);
-      document.body.append(host);
-      let text = '';
-      let frame = 0;
-      function updateReference() {
-        const selection = window.getSelection();
-        text = selection && !selection.isCollapsed ? selection.toString().trim().slice(0, 12000) : '';
-        const rect = text && selection.getRangeAt(0).getBoundingClientRect();
-        if (!rect || !rect.width || rect.bottom < 0 || rect.top > innerHeight) {
-          host.style.display = 'none';
-          return;
-        }
-        host.style.display = 'block';
-        host.style.left = Math.max(4, Math.min(rect.left, innerWidth - host.offsetWidth - 4)) + 'px';
-        host.style.top = Math.max(4, Math.min(rect.bottom + 5, innerHeight - host.offsetHeight - 4)) + 'px';
-      }
-      function scheduleReference() {
-        cancelAnimationFrame(frame);
-        frame = requestAnimationFrame(updateReference);
-      }
-      host.addEventListener('mousedown', event => event.preventDefault());
-      host.addEventListener('click', event => {
-        if (!event.isTrusted || !text) return;
-        port.postMessage({ type: 'reference', text });
-        window.getSelection()?.removeAllRanges();
-        host.style.display = 'none';
-        text = '';
-      });
-      document.addEventListener('selectionchange', scheduleReference);
-      window.addEventListener('scroll', scheduleReference, true);
-      window.addEventListener('resize', scheduleReference);
-    }
+    if (event.data.references) installPreviewReference(port);
     for (const script of scripts) {
       if (typeof script.text !== 'string' || ![null, '', 'text/javascript', 'module'].includes(script.type)) continue;
       const element = document.createElement('script');
@@ -257,5 +263,74 @@ export function createPreviewDocument({ allowExternalImages = false } = {}) {
     '<meta name="referrer" content="no-referrer">' +
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'nonce-' + nonce +
     '\'; style-src \'unsafe-inline\'; img-src ' + imageSources + '; font-src data: blob:; form-action \'none\'; base-uri \'none\'">' +
-    '<body><script nonce="' + nonce + '">(' + frameHost.toString() + ')(' + JSON.stringify(nonce) + ');<\/script></body></html>';
+    '<body><script nonce="' + nonce + '">(' + frameHost.toString() + ')(' + JSON.stringify(nonce) + ',' + installPreviewStorage + ',' + installPreviewReference + ');<\/script></body></html>';
+}
+
+export function previewSiteBridge({ root, path, origin, references }, installStorage, installReference) {
+  const { port1: port, port2 } = new MessageChannel();
+  let initial;
+  try { initial = JSON.parse(window.name); } catch { /* Direct navigation has no saved state. */ }
+  window.name = '';
+  installStorage(port, initial);
+  parent.postMessage({ type: 'builder-preview-site', root }, origin, [port2]);
+
+  const site = new URL(root, origin);
+  const projectUrl = (value) => {
+    let url;
+    try { url = new URL(value, location.href); } catch { return null; }
+    if (url.origin !== origin) return null;
+    if (url.pathname.startsWith(root)) return url;
+    if (String(value).startsWith('/') && !String(value).startsWith('//')) {
+      return new URL(root + url.pathname.slice(1) + url.search + url.hash, site);
+    }
+    return null;
+  };
+  function navigate(value) {
+    const url = projectUrl(value);
+    if (!url) return;
+    let page;
+    try { page = decodeURIComponent(url.pathname.slice(root.length)); } catch { return; }
+    if (page.endsWith('.html')) port.postMessage({ type: 'navigate', page, search: url.search, hash: url.hash });
+  }
+  window.previewLocation = Object.freeze({ pathname: '/' + path, search: location.search, navigate });
+  document.addEventListener('click', event => {
+    const link = event.target?.closest?.('a');
+    const href = link?.getAttribute('href');
+    if (!href || href.startsWith('#')) return;
+    event.preventDefault();
+    navigate(href);
+  }, true);
+  document.addEventListener('submit', event => event.preventDefault());
+  if (references) document.addEventListener('DOMContentLoaded', () => installReference(port), { once: true });
+
+  const nativeFetch = window.fetch.bind(window);
+  let sequence = 0;
+  const pending = new Map();
+  port.onmessage = ({ data }) => {
+    if (!pending.has(data.id)) return;
+    const resolve = pending.get(data.id);
+    pending.delete(data.id);
+    resolve(new Response([204, 205, 304].includes(data.status) ? null : JSON.stringify(data.body), {
+      status: data.status, headers: { 'content-type': 'application/json' }
+    }));
+  };
+  window.fetch = async (input, options) => {
+    const address = input instanceof Request ? input.url : String(input);
+    const url = projectUrl(address);
+    if (!url) throw new TypeError('预览只能请求本项目的文件和接口');
+    const pathname = '/' + url.pathname.slice(root.length);
+    const method = (options?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (!pathname.startsWith('/api/')) {
+      if (!['GET', 'HEAD'].includes(method)) throw new TypeError('预览文件只支持读取');
+      return nativeFetch(url, { ...(input instanceof Request ? { signal: input.signal } : {}), ...options, method, credentials: 'omit' });
+    }
+    const raw = options?.body ?? (input instanceof Request && !['GET', 'HEAD'].includes(method) ? await input.text() : null);
+    if (raw != null && (typeof raw !== 'string' || raw.length > 70000)) throw new TypeError('接口请求必须是 JSON');
+    const body = raw == null ? null : JSON.parse(raw);
+    return new Promise(resolve => {
+      const id = ++sequence;
+      pending.set(id, resolve);
+      port.postMessage({ type: 'request', id, method, path: pathname, query: Object.fromEntries(url.searchParams), body });
+    });
+  };
 }

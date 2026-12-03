@@ -231,7 +231,7 @@ async function initialize() {
 async function openSharedPage() {
   sharedError.value = '';
   try {
-    sharedPage.value = await api<SharedRevision>(sharedPath, 'GET', undefined, true);
+    sharedPage.value = await api<SharedRevision>(sharedPath + '?frame=1', 'GET', undefined, true);
     document.title = sharedPage.value.name + ' · 分享预览';
     sharedPreviewVersion.value++;
   } catch (error) {

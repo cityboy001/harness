@@ -98,6 +98,9 @@ test('generation timeouts report the interrupted stage and preserve any saved ca
   const preview = await request('POST', project + '/preview/start', { draft: true });
   assert.equal(preview.statusCode, 200, preview.body);
   assert.match((await request('GET', project + '/preview')).json().files['index.html'], /可继续的候选/);
+  const draftFrame = (await request('GET', project + '/preview?frame=1')).json();
+  assert.equal(draftFrame.revision, preview.json().draftRevision);
+  assert.match((await app.inject(draftFrame.root + 'index.html')).body, /可继续的候选/);
 });
 
 test('a failed browser check preserves a private candidate and resumes the same run after reopening SQLite', async (t) => {
@@ -446,6 +449,19 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   const initialPreview = await request('GET', previewPath, undefined, owner);
   assert.equal(initialPreview.statusCode, 200, initialPreview.body);
   assert.equal(Object.hasOwn(initialPreview.json().files, 'server.js'), false);
+  const frameResponse = await request('GET', previewPath + '?frame=1', undefined, owner);
+  assert.equal(frameResponse.statusCode, 200, frameResponse.body);
+  const frame = frameResponse.json();
+  assert.deepEqual(Object.keys(frame).sort(), ['pages', 'revision', 'root']);
+  assert.equal(frame.revision, source.revision);
+  const home = await app.inject(frame.root + 'index.html');
+  assert.equal(home.statusCode, 200, home.body);
+  assert.match(home.headers['content-type'], /^text\/html/);
+  assert.match(home.headers['content-security-policy'], /sandbox allow-scripts/);
+  assert.match(home.body, /builder-preview-site/);
+  assert.equal((await app.inject(frame.root + 'server.js')).statusCode, 404);
+  assert.equal((await app.inject(frame.root.replace(source.revision, '0'.repeat(32)) + 'index.html')).statusCode, 401);
+  assert.equal((await request('GET', previewPath + '?frame=1', undefined, outsider)).statusCode, 404);
   const call = (method, path, body, revision = source.revision, cookie = owner) =>
     request('POST', previewPath + '/request', { method, path, body, revision }, cookie);
   const added = (await call('POST', '/api/tasks', { title: '持久化这条记录' })).json();
@@ -467,6 +483,10 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   const shared = (await request('GET', sharePath)).json();
   assert.equal(shared.name, '每日待办');
   assert.equal(Object.hasOwn(shared.files, 'server.js'), false);
+  const sharedFrame = (await request('GET', sharePath + '?frame=1')).json();
+  assert.deepEqual(Object.keys(sharedFrame).sort(), ['name', 'pages', 'revision', 'root']);
+  assert.equal((await app.inject(sharedFrame.root + 'index.html')).statusCode, 200);
+  assert.equal((await app.inject(sharedFrame.root + 'server.js')).statusCode, 404);
   const guestCall = (method, body) => request('POST', sharePath + '/request', {
     revision: shared.revision, path: '/api/tasks', method, body
   });
@@ -513,6 +533,7 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   const replacement = await request('POST', shareAdmin, {}, owner);
   assert.equal(replacement.json().share.version, 2);
   assert.equal((await request('GET', sharePath)).statusCode, 404);
+  assert.equal((await app.inject(sharedFrame.root + 'index.html')).statusCode, 404);
   assert.equal((await guestCall('GET')).statusCode, 404);
   const replacementPath = 'shares/' + new URL(replacement.json().share.url).searchParams.get('share');
   assert.equal((await request('GET', replacementPath)).statusCode, 200);
@@ -524,6 +545,7 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   assert.equal((await request('POST', project + '/preview/start', {}, owner)).statusCode, 200);
   assert.equal((await call('GET', '/api/tasks', null, latest.revision)).json().body.length, 1);
   assert.equal((await request('POST', 'logout', {}, owner)).statusCode, 200);
+  assert.equal((await app.inject(frame.root + 'index.html')).statusCode, 401);
   assert.equal((await request('GET', previewPath, undefined, owner)).statusCode, 401);
   const login = await request('POST', 'login', { name: 'builder-one', password: '123456' });
   assert.equal(login.statusCode, 200);

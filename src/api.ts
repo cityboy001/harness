@@ -210,7 +210,8 @@ export interface ChatAttachment {
 }
 export interface ProjectBinaryFile { bytes: number; mime: string }
 export interface Revision { revision: string; version: number; files: Record<string, string>; binaryFiles?: Record<string, ProjectBinaryFile> }
-export interface SharedRevision extends Revision { name: string }
+export interface PreviewSite { revision: string; root: string; pages: string[] }
+export interface SharedRevision extends PreviewSite { name: string }
 export interface ShareLink { url: string; expires: number; version: number; current: boolean }
 
 export type KnowledgeNodeType = 'folder' | 'doc' | 'file';

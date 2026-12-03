@@ -19,6 +19,7 @@ import { closePptBrowser } from "./ppt-browser.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
 import { describeProjectFiles, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
+import { makePreviewAccess, sendPreviewSiteFile } from "./preview-site.mjs";
 import { makePreviews } from "./preview.mjs";
 import { readTextField } from "./request-fields.mjs";
 import { checkPassword, cookieValue, hashPassword, openStore, sessionLifetime, token } from "./storage.mjs";
@@ -91,6 +92,7 @@ export async function createApp(config) {
   const agentQuestions = new Map();
   let closing = false;
   const draftPreviews = new Map();
+  const previewAccess = makePreviewAccess();
   const completion = config.completion ?? chatCompletion;
   const completeText = (model) => async (messages, maxTokens, options) => {
     const res = await retryModelCompletion(
@@ -252,6 +254,16 @@ export async function createApp(config) {
       item.id,
       item.active_revision,
     );
+  }
+  function runningRevision(item) {
+    const draft = activeDraft(item);
+    const current = draft ?? revision(item);
+    preview.touch(draft?.key ?? item.id, current.id);
+    return current;
+  }
+  function previewFrameMetadata(version, root) {
+    const pages = Object.keys(JSON.parse(version.files)).filter(path => projectFilePath.test(path) && path.endsWith('.html'));
+    return { revision: version.id, root, pages };
   }
   function sendProjectBinary(reply, path, version, messageId) {
     const bytes = typeof path === 'string' && projectFilePath.test(path)
@@ -737,22 +749,27 @@ export async function createApp(config) {
   );
   route("GET", "/projects/:id/preview", async (request) => {
     const item = ownedProject(request);
-    const draft = activeDraft(item);
-    if (draft) {
-      preview.touch(draft.key, draft.id);
-      return {
-        revision: draft.id,
-        version: 0,
-        ...describeProjectFiles(JSON.parse(draft.files)),
-      };
+    const rev = runningRevision(item);
+    if (request.query.frame === '1') {
+      const access = previewAccess.issue(item.id, rev.id, digest(sessionKey(request)));
+      return previewFrameMetadata(rev, apiRoot + '/projects/' + item.id + '/preview/site/' + rev.id + '/' + access + '/');
     }
-    const rev = revision(item);
-    preview.touch(item.id, rev.id);
     return {
       revision: rev.id,
-      version: rev.version,
+      version: rev.version ?? 0,
       ...describeProjectFiles(JSON.parse(rev.files)),
     };
+  });
+  route('GET', '/projects/:id/preview/site/:revision/:access/*', async (request, reply) => {
+    const { id: projectId, revision: expected, access, '*': path } = request.params;
+    const hash = previewAccess.verify(projectId, expected, access);
+    const session = hash && store.get('SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ?', hash, Date.now());
+    if (!session) throw new PublicError(401, '请重新打开项目预览。');
+    const item = project(projectId, session.user_id);
+    const current = runningRevision(item);
+    if (current.id !== expected) throw new PublicError(409, '项目版本已更新，请刷新。');
+    const root = apiRoot + '/projects/' + projectId + '/preview/site/' + expected + '/' + access + '/';
+    return sendPreviewSiteFile(reply, store, current, { root, path, origin: config.origin, references: true });
   });
   route('GET', '/projects/:id/preview/file', async (request, reply) => {
     const item = ownedProject(request);
@@ -836,12 +853,24 @@ export async function createApp(config) {
     reply.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     limit("share-view:" + request.ip, 120, 60000);
     const row = publicShare(request.params.token);
+    if (request.query.frame === '1') {
+      const root = apiRoot + '/shares/' + request.params.token + '/site/' + row.id + '/';
+      return { name: row.name, ...previewFrameMetadata(row, root) };
+    }
     return {
       name: row.name,
       revision: row.id,
       version: row.version,
       ...describeProjectFiles(JSON.parse(row.files)),
     };
+  });
+  route('GET', '/shares/:token/site/:revision/*', async (request, reply) => {
+    reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    const { token: access, revision: expected, '*': path } = request.params;
+    const row = publicShare(access);
+    if (row.id !== expected) throw new PublicError(409, '分享版本已更新。');
+    const root = apiRoot + '/shares/' + access + '/site/' + expected + '/';
+    return sendPreviewSiteFile(reply, store, { id: row.revision_id, files: row.files }, { root, path, origin: config.origin });
   });
   route('GET', '/shares/:token/file', async (request, reply) => {
     reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
