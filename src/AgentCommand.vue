@@ -1,81 +1,88 @@
 <script setup lang="ts">
-import { ChevronRight } from 'lucide-vue-next';
+import { computed } from 'vue';
+import { Check, ChevronDown, CircleAlert, LoaderCircle, TerminalSquare, Wrench } from 'lucide-vue-next';
 import AgentArtifacts from './AgentArtifacts.vue';
 import type { CommandLog } from './agent-command';
 
-defineProps<{ log: CommandLog; elapsed?: string }>();
+const props = defineProps<{ log: CommandLog; elapsed?: string }>();
+const labels = { running: '运行中', complete: '成功', failed: '失败', stopped: '已停止', interrupted: '已中断' };
+const preview = computed(() => {
+  const script = props.log.command?.trim();
+  if (!script) return props.log.title;
+  const [firstLine] = script.split(/\r?\n/, 1);
+  return firstLine + (script.includes('\n') ? ' …' : '');
+});
 
-const states = { running: '运行中', complete: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断' };
 </script>
 
 <template>
   <details class="agent-command" :data-state="log.state">
     <summary>
-      <ChevronRight class="agent-command-chevron" :size="14" aria-hidden="true" />
-      <code class="agent-command-title" :title="log.title">{{ log.title }}</code>
-      <span v-if="log.state" class="agent-command-status" :data-state="log.state">{{ states[log.state] }}</span>
-      <span v-if="elapsed" class="agent-command-time">{{ elapsed }}</span>
+      <TerminalSquare v-if="log.command" :size="15" aria-hidden="true" />
+      <Wrench v-else :size="14" aria-hidden="true" />
+      <code v-if="log.command" class="agent-command-title" :title="preview">{{ preview }}</code>
+      <span v-else class="agent-command-title" :title="preview">{{ preview }}</span>
+      <span v-if="log.state && log.state !== 'complete'" class="agent-command-status">
+        <LoaderCircle v-if="log.state === 'running'" :size="13" class="spin" aria-hidden="true" />
+        <CircleAlert v-else-if="log.state === 'failed'" :size="13" aria-hidden="true" />
+        {{ labels[log.state] }}
+      </span>
+      <ChevronDown class="agent-command-chevron" :size="14" aria-hidden="true" />
     </summary>
     <div class="agent-command-body">
-      <div v-if="log.command" class="agent-command-result">
-        <div class="agent-command-meta">Shell 命令</div>
-        <pre aria-label="Shell 命令"><code>{{ log.command }}</code></pre>
-      </div>
-      <div v-if="log.parameters" class="agent-command-result">
-        <div class="agent-command-meta">{{ log.parametersLabel }}</div>
-        <pre :aria-label="log.parametersLabel"><code>{{ log.parameters }}</code></pre>
-      </div>
-      <div v-if="log.output || log.error || log.exitCode !== undefined" class="agent-command-result">
-        <div class="agent-command-meta">
-          <span v-if="log.output">{{ log.outputLabel }}</span>
-          <span v-if="log.exitCode !== undefined">退出码 {{ log.exitCode }}</span>
-          <span v-if="log.truncated">输出已截断</span>
+      <template v-if="log.command">
+        <div class="agent-command-label">Shell</div>
+        <pre class="agent-command-script" aria-label="Shell 脚本"><code>{{ log.command }}</code></pre>
+      </template>
+      <template v-else>
+        <div v-if="log.tool && log.tool !== preview" class="agent-command-label">{{ log.tool }}</div>
+        <div v-if="log.parameters" class="agent-command-section">
+          <div class="agent-command-label">{{ log.parametersLabel }}</div>
+          <pre :aria-label="log.parametersLabel"><code>{{ log.parameters }}</code></pre>
         </div>
-        <AgentArtifacts v-if="log.artifacts?.length" :artifacts="log.artifacts" />
+      </template>
+      <div v-if="log.output || log.error || log.artifacts?.length" class="agent-command-section">
+        <div v-if="!log.command && log.output" class="agent-command-label">{{ log.outputLabel }}</div>
         <pre v-if="log.output" :aria-label="log.outputLabel"><code>{{ log.output }}</code></pre>
         <pre v-if="log.error" class="agent-command-error" aria-label="执行错误"><code>{{ log.error }}</code></pre>
+        <AgentArtifacts v-if="log.artifacts?.length" :artifacts="log.artifacts" />
       </div>
+      <footer v-if="log.state || elapsed || log.exitCode !== undefined || log.truncated">
+        <span v-if="log.truncated">输出已截断</span>
+        <span v-if="log.exitCode !== undefined && log.exitCode !== 0">退出码 {{ log.exitCode }}</span>
+        <span v-if="elapsed">{{ elapsed }}</span>
+        <span v-if="log.state" class="agent-command-status">
+          <Check v-if="log.state === 'complete'" :size="13" aria-hidden="true" />{{ labels[log.state] }}
+        </span>
+      </footer>
     </div>
   </details>
 </template>
 
 <style scoped>
-.agent-command {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--ink);
-}
-.agent-command[data-state="running"] {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-.agent-command[data-state="failed"] {
-  border-color: color-mix(in srgb, var(--danger) 30%, var(--line));
-  background: color-mix(in srgb, var(--danger) 5%, var(--surface));
-  box-shadow: inset 2px 0 0 var(--danger);
-}
+.agent-command { min-width: 0; max-width: 100%; color: var(--muted); }
 .agent-command > summary {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
-  min-height: 34px;
-  padding: 5px 8px;
+  min-height: 30px;
+  padding: 4px 6px;
   list-style: none;
-  border-radius: 8px;
+  border-radius: 6px;
+  font-size: .8125rem;
 }
 .agent-command > summary::-webkit-details-marker { display: none; }
-.agent-command > summary:hover { background: var(--hover); }
-.agent-command[data-state="failed"] > summary:hover { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
-.agent-command[data-state="running"] > summary:hover { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
-.agent-command > summary:focus-visible { outline: 2px solid #7460c9; outline-offset: -2px; }
-.agent-command-chevron { flex: none; color: var(--muted); }
-.agent-command[open] .agent-command-chevron { transform: rotate(90deg); }
+.agent-command > summary:hover { color: var(--ink); background: var(--hover); }
+.agent-command[open] > summary { color: var(--ink); }
+.agent-command[data-state="failed"] > summary,
+.agent-command[data-state="failed"] > summary:hover {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.agent-command svg { flex: none; }
+.agent-command-chevron { color: var(--muted); }
+.agent-command[open] .agent-command-chevron { transform: rotate(180deg); }
 @media (prefers-reduced-motion: no-preference) {
   .agent-command-chevron { transition: transform .15s ease; }
 }
@@ -83,45 +90,41 @@ const states = { running: '运行中', complete: '已完成', failed: '失败', 
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  color: var(--ink);
   white-space: nowrap;
   text-overflow: ellipsis;
-  font: .78rem/1.45 var(--mono);
 }
-.agent-command-status, .agent-command-time, .agent-command-meta {
-  color: var(--muted);
-  font-size: .72rem;
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-.agent-command-status, .agent-command-time { flex: none; white-space: nowrap; }
-.agent-command-status[data-state="complete"] { color: var(--green); }
-.agent-command-status[data-state="failed"] { color: var(--danger); }
-.agent-command-status[data-state="running"] { color: var(--accent); }
-.agent-command-body,
-.agent-command-result,
-.agent-command pre { min-width: 0; }
-.agent-command-body { display: grid; gap: 8px; padding: 0 8px 8px; }
-.agent-command pre {
-  max-height: 230px;
-  margin: 0;
-  padding: 8px 10px;
-  overflow: auto;
+code.agent-command-title { font: .75rem/1.5 var(--mono); }
+.agent-command-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 3px 0 7px 6px;
+  padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 9px;
+  background: var(--hover);
   color: var(--ink);
-  background: var(--canvas);
+}
+.agent-command[data-state="failed"] .agent-command-body {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--line));
+}
+.agent-command-section { display: grid; gap: 4px; min-width: 0; }
+.agent-command-label, .agent-command footer, .agent-command-status { color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; }
+.agent-command footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 4px 10px; }
+.agent-command-status { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.agent-command[data-state="failed"] .agent-command-status, .agent-command .agent-command-error { color: var(--danger); }
+.agent-command[data-state="running"] .agent-command-status { color: var(--accent); }
+.agent-command[data-state="complete"] .agent-command-status { color: var(--green); }
+.agent-command pre {
+  min-width: 0;
+  max-height: 250px;
+  margin: 0;
+  overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: .78rem/1.55 var(--mono);
   tab-size: 4;
+  font: .75rem/1.65 var(--mono);
 }
-.agent-command pre.agent-command-error {
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 22%, var(--line));
-  background: color-mix(in srgb, var(--danger) 6%, var(--canvas));
-}
-.agent-command-result { display: grid; gap: 6px; }
-.agent-command-meta { display: flex; gap: 10px; }
-.agent-command-meta:empty { display: none; }
+.agent-command pre code { font: inherit; }
+.agent-command-script { padding-bottom: 8px; border-bottom: 1px solid var(--control-line); }
 </style>

@@ -7,6 +7,7 @@ export interface AgentArtifact { id: string; path: string; url: string; image: b
 
 export interface CommandLog {
   title: string;
+  tool?: string;
   command?: string;
   parameters?: string;
   parametersLabel?: string;
@@ -38,6 +39,11 @@ function artifactsFromResult(result: Record<string, unknown> | undefined, base?:
 
 export function toolArtifacts(result: string | null, base: string): AgentArtifact[] {
   return artifactsFromResult(parseObject(result), base);
+}
+
+function pretty(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; }
 }
 
 function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState,
@@ -90,44 +96,59 @@ function commandLog(args: string, result?: string | null, error?: string | null,
 }
 
 export function toolCommand(call: AgentToolCall, artifactBase?: string): CommandLog {
-  return commandLog(call.arguments, call.result, call.error, call.failed && call.state === 'complete' ? 'failed' : call.state,
-    call.name === 'browser_operate', artifactBase);
+  const state = call.failed && call.state === 'complete' ? 'failed' : call.state;
+  if (isCommandTool(call.name)) {
+    return { ...commandLog(call.arguments, call.result, call.error, state, call.name === 'browser_operate', artifactBase), tool: call.name };
+  }
+  return {
+    title: call.name, tool: call.name, state,
+    parameters: pretty(call.arguments), parametersLabel: '调用参数',
+    output: pretty(call.result), outputLabel: '工具结果', error: call.error ?? undefined,
+    artifacts: artifactsFromResult(parseObject(call.result), artifactBase)
+  };
 }
 
 export function isCommandTool(name: string) {
   return name === 'run_command' || name === 'browser_operate';
 }
 
-function isCommandActivity(event: AgentEvent): event is Activity {
-  return event.kind === 'activity' && isCommandTool(event.detail.split(' · ').at(-1) ?? '');
-}
-
-function activityCommand(event: Activity, artifactBase?: string): CommandLog {
-  const details = event.details?.match(/\n输入：([\s\S]*?)(?:\n(结果|错误)：([\s\S]*))?$/);
-  const state = event.details?.match(/\n状态：(running|complete|failed|stopped|interrupted)\n/)?.[1] as CommandState | undefined;
-  const result = details?.[2] === '结果' ? details[3] : undefined;
-  const error = details?.[2] === '错误' ? details[3] : undefined;
-  return commandLog(details?.[1] ?? event.decision ?? '', result, error, state, event.detail.endsWith('browser_operate'), artifactBase);
+function loggedActivity(event: Activity) {
+  const record = event.details?.match(/^工具：([^\n]+)\n状态：(running|complete|failed|stopped|interrupted)\n(?:耗时：[^\n]*\n)?输入：([\s\S]*?)(?:\n(结果|错误)：([\s\S]*))?$/);
+  const name = record?.[1] ?? event.detail.split(' · ').at(-1) ?? '';
+  if (!record && !event.toolCallId && !isCommandTool(name)) return;
+  return {
+    id: event.toolCallId ?? '', name,
+    arguments: record?.[3] ?? event.decision ?? '',
+    result: record?.[4] === '结果' ? record[5] : null,
+    error: record?.[4] === '错误' ? record[5] : null,
+    state: (record?.[2] ?? 'running') as CommandState,
+    startedAt: 0, elapsedMs: null
+  };
 }
 
 export function activityCommands(events: AgentEvent[], tools: AgentToolCall[], runStartedAt?: number, artifactBase?: string) {
   const commands = new Map<AgentEvent, CommandLog>();
-  const calls = tools.filter(call => isCommandTool(call.name) && !call.agent);
+  const calls = tools.filter(call => !call.agent);
   const callsById = new Map(calls.map(call => [call.id, call]));
 
   // Legacy events kept only an argument prefix. The trace also includes tools from earlier attempts.
   const currentCalls = runStartedAt === undefined ? [] : calls.filter(call => call.startedAt >= runStartedAt);
   let next = 0;
-  for (const event of events.filter(isCommandActivity)) {
+  for (const event of events) {
+    if (event.kind !== 'activity') continue;
+    const fallback = loggedActivity(event);
+    if (!fallback) continue;
     let call = event.toolCallId ? callsById.get(event.toolCallId) : undefined;
     if (!event.toolCallId && event.decision) {
-      const index = currentCalls.findIndex((candidate, i) => i >= next && candidate.arguments.slice(0, 600) === event.decision);
+      const index = currentCalls.findIndex((candidate, i) => i >= next && candidate.name === fallback.name && candidate.arguments.slice(0, 600) === event.decision);
       if (index >= 0) {
         call = currentCalls[index];
         next = index + 1;
       }
     }
-    commands.set(event, call ? toolCommand(call, artifactBase) : activityCommand(event, artifactBase));
+    const log = toolCommand(call ?? fallback, artifactBase);
+    if (!isCommandTool(fallback.name)) log.title = event.detail;
+    commands.set(event, log);
   }
   return commands;
 }

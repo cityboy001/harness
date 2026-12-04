@@ -70,6 +70,7 @@ export type AgentEvent =
     id: string; condition: string; status: 'pending' | 'in_progress' | 'completed' | 'blocked'; result?: string
   }> } }
   | { kind: 'progress'; detail: string; details?: string; elapsedMs?: number; taskId?: never; decision?: never }
+  | { kind: 'commentary'; detail: string; elapsedMs?: number; taskId?: never }
   | { kind: 'acceptance'; taskId?: string; candidateDigest: string; round: number; items: AcceptanceItem[] };
 export interface AgentQuestion {
   id: string;

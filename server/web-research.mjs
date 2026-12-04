@@ -1,7 +1,7 @@
 import sanitizeHtml from 'sanitize-html';
 import { traceAgentTool } from './agent-trace.mjs';
 import { PublicError } from './models.mjs';
-import { fetchPublicPage, webUrl } from './research-network.mjs';
+import { fetchPublicPage, resolvePublicPageAddresses, webUrl } from './research-network.mjs';
 
 export const tool = (name, description, parameter) => ({
   type: 'function',
@@ -13,14 +13,15 @@ export const tool = (name, description, parameter) => ({
 const searchTool = tool('search_web', '搜索公开网页，返回标题、网址、摘要。查询最多 128 个字符。', 'query');
 const readTool = tool('read_web_page', '读取网页正文。可使用本轮用户提供的完整链接或搜索结果中的链接。', 'url');
 
-async function deepSeekWebRequest(key, data, signal) {
-  const response = await fetch('https://api.deepseek.com/v1/tools/search', {
+async function deepSeekWebRequest(tool, key, data, signal) {
+  const timeout = AbortSignal.timeout(12000);
+  const response = await fetch('https://api.deepseek.com/v1/tools/' + tool, {
     method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-    body: JSON.stringify(data), redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(12000)])
+    body: JSON.stringify(data), redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new PublicError(502, 'DeepSeek 搜索返回 HTTP ' + response.status + '。');
+    throw new PublicError(502, 'DeepSeek ' + (tool === 'search' ? '搜索' : '抓取') + '返回 HTTP ' + response.status + '。');
   }
   return response.json();
 }
@@ -28,15 +29,31 @@ async function deepSeekWebRequest(key, data, signal) {
 export function deepSeekWebTools(key) {
   return {
     async search(query, signal) {
-      const data = await deepSeekWebRequest(key, { query, count: 6 }, signal);
+      const data = await deepSeekWebRequest('search', key, { query, count: 6 }, signal);
       return (data.results ?? []).map(({ title, url, snippet }) => ({ title, url, description: snippet }));
-    }
+    },
+    read: (url, signal, askUser) => readWebPage(url, signal, askUser, key)
   };
 }
 
-async function readWebPage(value, signal, askUser) {
+async function readWebPage(value, signal, askUser, key) {
   let page;
   try {
+    if (key) {
+      const url = webUrl(value);
+      if (!url) throw new PublicError(400, '网址无效，或网址中包含登录凭据。');
+      const timeout = AbortSignal.timeout(10000);
+      await resolvePublicPageAddresses(url, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      url.hash = '';
+      try {
+        const data = await deepSeekWebRequest('fetch', key, { url: url.href }, signal);
+        const text = typeof data?.content === 'string' ? data.content.trim() : '';
+        if (text) return { url: url.href, text: text.slice(0, 12000), ...(text.length > 12000 ? { truncated: true } : {}) };
+      } catch {
+        signal?.throwIfAborted();
+        // A provider error can still be resolved by reading the public page directly.
+      }
+    }
     page = await fetchPublicPage(value, {
       signal,
       ...(askUser ? { async approveCertificate({ url, reason }, questionSignal) {

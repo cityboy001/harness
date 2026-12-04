@@ -8,6 +8,7 @@ const actionNames = [
   "press",
   "scroll",
   "scroll_until",
+  "wait_for",
   "assert_text",
   "assert_value",
   "assert_count",
@@ -85,7 +86,8 @@ export const maxPlaywrightScreenshotPayloadBytes = 8_000_000;
 
 export function previewTestActions(actions) {
   return actions.map((step) => {
-    const selector = step.selector?.replace(
+    if (typeof step.selector !== "string") return step;
+    const selector = step.selector.replace(
       /\[href\s*=\s*(["'])([^"']+)\1\]/giu,
       (attribute, quote, href) =>
         /^(?:\.?\.?\/)?(?:[a-z\d_-]+\/)*[a-z\d_-]+\.html(?:[?#][^\r\n]*)?$/iu.test(
@@ -133,6 +135,7 @@ export function describeBrowserCheck(result, actions, launch) {
     press: "按键",
     scroll: "滚动",
     scroll_until: "滚动到元素",
+    wait_for: "等待元素可见并稳定",
     assert_text: "检查文字",
     assert_value: "检查表单值",
     assert_count: "核对元素数量",
@@ -169,6 +172,7 @@ const interactionFields = {
   press: [['value'], ['selector']],
   scroll: [[], ['selector']],
   scroll_until: [['selector'], []],
+  wait_for: [['selector'], ['timeoutMs']],
 };
 const assertionFields = {
   assert_text: [['value'], ['selector', 'exact', 'acceptanceId', 'precondition']],
@@ -177,13 +181,28 @@ const assertionFields = {
   assert_layout: [['selector', 'metric'], ['scope', 'reference', 'comparison', 'limit', 'tolerance', 'acceptanceId']],
 };
 
+const locatorRoles = ['button', 'link', 'textbox', 'searchbox', 'combobox', 'option', 'checkbox', 'radio',
+  'tab', 'menuitem', 'dialog', 'heading', 'cell', 'gridcell', 'row', 'listitem', 'region', 'status'];
+const accessibleLocator = {
+  type: 'object', additionalProperties: false, required: ['role', 'name'],
+  properties: {
+    role: { type: 'string', enum: locatorRoles },
+    name: { type: 'string', description: '完整可访问名称，按文字精确匹配。' }
+  }
+};
+function validAccessibleLocator(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === 2 && locatorRoles.includes(value.role) && validSelector(value.name);
+}
+
 export function browserActionSchema(fields, assertions = false) {
   const variants = assertions ? { ...interactionFields, ...assertionFields } : interactionFields;
   return { anyOf: Object.entries(variants).map(([action, [required, optional]]) => ({
     type: 'object',
     properties: {
       action: { type: 'string', enum: [action] },
-      ...Object.fromEntries([...required, ...optional].map(key => [key, fields[key]]))
+      ...Object.fromEntries([...required, ...optional].map(key => [key,
+        key === 'selector' && action !== 'assert_layout' ? { anyOf: [fields[key], accessibleLocator] } : fields[key]]))
     },
     required: ['action', ...required],
     additionalProperties: false
@@ -266,6 +285,7 @@ export const browserTool = {
                 description:
                   "输入文字、select 的 option.value、按键或预期的可见文字。press 支持单个英文字母、数字和 Enter、Tab、Escape、Space、方向键。",
               },
+              timeoutMs: { type: "integer", minimum: 500, maximum: 6000, description: "wait_for 的等待上限，默认 3500 毫秒。" },
               exact: {
                 type: "boolean",
                 description: "assert_text 是否完全匹配预期文字。",
@@ -443,7 +463,7 @@ export function previewActionError(
     if (step.action === "screenshot" && !allowScreenshots) {
       return `${label}的 screenshot 需要支持图片输入的模型。`;
     }
-    const selector = validSelector(step.selector);
+    const selector = validSelector(step.selector) || (step.action !== "assert_layout" && validAccessibleLocator(step.selector));
     const text = typeof step.value === "string" && step.value.length <= 300;
     if (
       (step.selector !== undefined ||
@@ -452,6 +472,7 @@ export function previewActionError(
           "fill",
           "select",
           "scroll_until",
+          "wait_for",
           "assert_count",
           "assert_value",
           "assert_layout",
@@ -461,7 +482,11 @@ export function previewActionError(
       if (step.action === "assert_layout" && step.selector === undefined) {
         return `${label}的 assert_layout 缺少 selector（实际被测元素）。示例：{"action":"assert_layout","selector":"#editor","scope":"#workspace","metric":"rightInset","comparison":"max","limit":1}。`;
       }
-      return `${label}的 selector 无效（${step.action}，实际为${receivedType(step.selector)}）。需要 1 至 240 字符的 CSS 选择器。`;
+      return `${label}的 selector 无效（${step.action}，实际为${receivedType(step.selector)}）。需要 1 至 240 字符的 CSS 选择器，普通操作也可用 {role,name}。`;
+    }
+    if (step.timeoutMs !== undefined && (step.action !== "wait_for" ||
+        !Number.isInteger(step.timeoutMs) || step.timeoutMs < 500 || step.timeoutMs > 6000)) {
+      return `${label}的 timeoutMs 仅用于 wait_for，须为 500 至 6000 毫秒的整数。`;
     }
     if (step.action === "fill" && !text) {
       return `${label}的 fill.value 实际为${receivedType(step.value)}，需要最多 300 字符的输入文本。`;
@@ -595,7 +620,9 @@ export function previewActions(value, limit, options) {
       comparison,
       limit,
       tolerance,
+      timeoutMs,
     }) => ({
+      ...(timeoutMs !== undefined && { timeoutMs }),
       ...(action === "assert_layout"
         ? {
             action,

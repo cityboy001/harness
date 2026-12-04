@@ -70,3 +70,19 @@ test('browser screenshots are resolved to the owned artifact endpoint in both re
   assert.deepEqual(activityCommands([event], [call], undefined, base).get(event).artifacts, log.artifacts);
   assert.deepEqual(activityCommands([event], [], undefined, base).get(event).artifacts, log.artifacts);
 });
+
+test('ordinary timeline tools use complete trace parameters and results and support legacy previews', () => {
+  const input = { operation: 'read', search: 'save' };
+  const output = { files: ['index.html'] };
+  const call = { ...tool(input, output), name: 'workspace_files' };
+  const event = { kind: 'activity', detail: '操作项目文件 · workspace_files', toolCallId: call.id,
+    decision: '{"operation":' };
+  const log = activityCommands([event], [call]).get(event);
+  assert.equal(log.title, event.detail);
+  assert.deepEqual(JSON.parse(log.parameters), input);
+  assert.deepEqual(JSON.parse(log.output), output);
+
+  const legacy = { kind: 'activity', detail: event.detail,
+    details: `工具：workspace_files\n状态：complete\n耗时：100 ms\n输入：${call.arguments}\n结果：${call.result}` };
+  assert.deepEqual(activityCommands([legacy], []).get(legacy), log);
+});

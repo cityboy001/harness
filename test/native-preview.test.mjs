@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,8 @@ import { createCanvas } from '@napi-rs/canvas';
 import { chromium } from 'playwright-core';
 import { createApp } from '../server/app.mjs';
 import { openStore } from '../server/storage.mjs';
-import { browserTest } from '../server/browser-runner.mjs';
+import { browserTest, createBrowserOperations } from '../server/browser-runner.mjs';
+import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 
 const chrome = process.env.BUILDER_TEST_CHROMIUM;
 const png = createCanvas(12, 10).toBuffer('image/png');
@@ -243,4 +245,73 @@ test('browser inspection reports transparent ancestors and covering elements', {
   assert.equal(target.hiddenAncestor.opacity, '0');
   assert.match(target.hiddenAncestor.transition, /opacity/);
   assert.equal(target.coveredBy, 'div#overlay');
+});
+
+test('browser waits for an animated named button and supplies unique selectors for ambiguous matches', {
+  skip: !chrome, timeout: 20000,
+}, async () => {
+  const files = {
+    'index.html': '<main style="opacity:0;transform:translateX(25px);transition:all .4s">' +
+      '<button class="day" data-date="2026-12-14">14</button><button class="day" data-date="2026-12-15">15</button>' +
+      '<a href="detail.html">Details</a></main><script>setTimeout(()=>{' +
+      'document.querySelector("main").style.cssText="opacity:1;transform:none;transition:all .4s";},400);' +
+      'document.querySelectorAll(".day").forEach(button=>button.onclick=()=>button.classList.add("selected"));</script>',
+    'detail.html': '<h1>Next page</h1>',
+  };
+  const named = { role: 'button', name: '15' };
+  const result = await browserTest({ files, actions: [
+    { action: 'wait_for', selector: named, timeoutMs: 2400 },
+    { action: 'click', selector: named },
+    { action: 'assert_count', selector: 'button[data-date="2026-12-15"].selected', minCount: 1 },
+    { action: 'click', selector: { role: 'link', name: 'Details' } },
+    { action: 'assert_text', selector: 'h1', value: 'Next page' },
+    { action: 'screenshot' },
+  ] }, { executablePath: chrome });
+  assert.equal(result.status, 'passed', JSON.stringify({ ...result, screenshots: undefined }));
+  assert.equal(result.steps[2].page, 'index.html');
+  assert.equal(result.steps[4].page, 'detail.html');
+  assert.equal(result.screenshots[0].page, 'detail.html');
+
+  const ambiguous = await browserTest({ files, actions: [{ action: 'click', selector: '.day' }] }, { executablePath: chrome });
+  assert.equal(ambiguous.status, 'failed');
+  assert.match(ambiguous.steps[0].error, /2/);
+  assert(ambiguous.steps[0].controls.every(control => control.selector?.includes('data-date')));
+  const layout = await browserTest({ files, actions: [
+    { action: 'assert_layout', selector: 'a', reference: '.day', metric: 'widthDifference', comparison: 'equals', limit: 0 },
+  ] }, { executablePath: chrome });
+  assert.equal(layout.status, 'failed');
+  assert.match(layout.steps[0].error, /\.day.*2/);
+  assert(layout.steps[0].controls.every(control => control.selector?.includes('data-date')));
+});
+
+test('a Chromium renderer crash invalidates the old tab and leaves a new tab usable', {
+  skip: !chrome, timeout: 20000,
+}, async t => {
+  const workspace = await createCandidateWorkspace({ files: { 'index.html': '<h1>Ready</h1>' } });
+  let browser;
+  const launch = chromium.launch.bind(chromium);
+  t.mock.method(chromium, 'launch', async options => {
+    browser = await launch(options);
+    return browser;
+  });
+  const ops = createBrowserOperations(workspace, { executablePath: chrome });
+  t.after(async () => { await ops.close(); await workspace.close(); });
+  const opened = await ops.browse({ operation: 'open' });
+  assert.equal(opened.status, 'passed', JSON.stringify(opened));
+  const tabId = opened.browserPage.current.tabId;
+  const context = browser.contexts()[0];
+  const page = context.pages()[0];
+  const devtools = await context.newCDPSession(page);
+  const crashed = once(page, 'crash');
+  const command = devtools.send('Page.crash').catch(() => {});
+  await crashed;
+  await command;
+  assert.deepEqual((await ops.browse({ operation: 'list' })).pages, []);
+  const stale = await ops.browse({ operation: 'act', tabId, actions: [{ action: 'inspect' }] });
+  assert.equal(stale.errorCode, 'BROWSER_TAB_CRASHED');
+  assert.equal(stale.browserPage.state, 'closed');
+  assert.equal(stale.browserPage.current, undefined);
+  const recovered = await ops.browse({ operation: 'open', actions: [{ action: 'inspect' }] });
+  assert.equal(recovered.status, 'passed', JSON.stringify(recovered));
+  assert.notEqual(recovered.browserPage.current.tabId, tabId);
 });

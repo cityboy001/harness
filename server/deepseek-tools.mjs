@@ -63,7 +63,7 @@ function workspaceRequestSchema({ properties }) {
 export function deepSeekStrictTools(tools) {
   return tools.map(tool => {
     const { name, parameters } = tool.function;
-    const schema = name === 'browser_operate'
+    const schema = ['browser_operate', 'complete_plan_step'].includes(name)
       ? strictObject({ request: { anyOf: parameters.anyOf.map(strictSchema) } })
       : name === 'run_command' ? commandRequestSchema(parameters)
       : name === 'workspace_files' ? workspaceRequestSchema(parameters) : strictSchema(parameters);
@@ -80,11 +80,14 @@ export function deepSeekStrictMessages(messages, tools) {
   const browserNote = tools.some(tool => tool.function.name === 'browser_operate')
     ? '\\n严格模式下 browser_operate 参数放进 request，例如 {"request":{"operation":"list"}}。'
     : '';
+  const planNote = tools.some(tool => tool.function.name === 'complete_plan_step')
+    ? '\n严格模式下 complete_plan_step 参数放进 request。批量只传 request.steps。'
+    : '';
   const [first, ...rest] = messages;
   if (first?.role !== 'system' || typeof first.content !== 'string') {
-    return [{ role: 'system', content: (note + browserNote).trim() }, ...messages];
+    return [{ role: 'system', content: (note + browserNote + planNote).trim() }, ...messages];
   }
-  return [{ ...first, content: first.content + note + browserNote }, ...rest];
+  return [{ ...first, content: first.content + note + browserNote + planNote }, ...rest];
 }
 
 function decodeArguments(schema, value) {
@@ -101,8 +104,11 @@ function decodeArguments(schema, value) {
     return schema.items ? value.map(item => decodeArguments(schema.items, item)) : value;
   }
   if (schema.anyOf && typeof value === 'object') {
-    const branch = schema.anyOf.find(option => Object.entries(option.properties ?? {}).some(
-      ([key, field]) => field.enum?.length === 1 && field.enum[0] === value[key]));
+    const keys = Object.keys(value);
+    const branch = schema.anyOf.find(option => option.properties &&
+      (option.required ?? []).every(key => Object.hasOwn(value, key) && value[key] !== null) &&
+      keys.every(key => Object.hasOwn(option.properties, key) &&
+        (value[key] === null || !option.properties[key].enum || option.properties[key].enum.includes(value[key]))));
     if (branch) return decodeArguments(branch, value);
   }
   if (schema.type !== 'object' || typeof value !== 'object' || dictionaryValues(schema)) return value;
@@ -125,7 +131,7 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
     } catch {
       return call;
     }
-    if (['run_command', 'workspace_files', 'browser_operate'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
+    if (['run_command', 'workspace_files', 'browser_operate', 'complete_plan_step'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
         Object.keys(input).length === 1 && input.request && typeof input.request === 'object' && !Array.isArray(input.request)) {
       input = { ...input.request };
       if (call.function.name === 'run_command' && input.verification === 'shell') delete input.verification;

@@ -103,7 +103,7 @@ export function createAgentTrace({ store, messageId, context, notify, onActivity
           const label = command ? commandLabel(event.arguments) : labels[event.name];
           onProgress?.('正在' + (label ?? '调用工具 ' + event.name) + '…');
           updates.set(event.id, onActivity?.(label ? `${label} · ${event.name}` : event.name,
-            event.arguments.slice(0, 600), undefined, command || event.name === 'browser_operate' ? event.id : undefined));
+            event.arguments.slice(0, 600), undefined, event.id));
         }
       } else {
         store.run('UPDATE agent_tool_calls SET state = ?, result = ?, error = ?, elapsed_ms = ? WHERE id = ? AND message_id = ?',

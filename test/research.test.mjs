@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import https from 'node:https';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -11,7 +15,7 @@ import { showReportCharts } from '../server/report-charts.mjs';
 import { cleanReport } from '../server/research.mjs';
 import { runResearchCode } from '../server/research-code.mjs';
 import { PublicError } from '../server/models.mjs';
-import { readUserWebLinks } from '../server/web-research.mjs';
+import { createWebResearchTools, deepSeekWebTools, readUserWebLinks } from '../server/web-research.mjs';
 
 const sourceUrl = 'https://example.org/research';
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
@@ -203,6 +207,64 @@ test('direct webpage reading reports blocked local addresses and unsupported pro
   });
   assert.match(pages[0].error, /公网 IP/);
   assert.match(pages[1].error, /公开 HTTPS/);
+});
+
+test('DeepSeek Fetch reads user links and search results through the shared webpage tools', async t => {
+  const supplied = 'https://1.1.1.1/article?q=a%2Bb';
+  const found = 'https://1.1.1.1/another-article';
+  const signal = new AbortController().signal;
+  const api = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(init.method, 'POST');
+    assert.equal(init.headers.Authorization, 'Bearer fixture');
+    if (url === 'https://api.deepseek.com/v1/tools/search') {
+      assert.deepEqual(JSON.parse(init.body), { query: '公开资料', count: 6 });
+      return Response.json({ results: [{ url: found, title: '资料', snippet: '摘要' }] });
+    }
+    assert.equal(url, 'https://api.deepseek.com/v1/tools/fetch');
+    const { url: page } = JSON.parse(init.body);
+    assert.ok([supplied, found].includes(page));
+    return Response.json({ title: '资料', content: '# 网页正文\n\n' + (page === found ? '正文'.repeat(6500) : '第一段') });
+  });
+  const web = deepSeekWebTools('fixture');
+  const pages = await readUserWebLinks(supplied + '#section https://127.0.0.1/private', { read: web.read, signal });
+  assert.deepEqual(pages[0], { requestedUrl: supplied + '#section', url: supplied, text: '# 网页正文\n\n第一段' });
+  assert.match(pages[1].error, /公网 IP/);
+  assert.equal(api.mock.callCount(), 1);
+  const tools = createWebResearchTools({ ...web, webPages: pages, signal });
+  const search = JSON.parse(await tools.handlers.get('search_web')({ query: '公开资料' }));
+  const result = JSON.parse(await tools.handlers.get('read_web_page')({ url: search[0].url }));
+  assert.equal(result.url, found);
+  assert.equal(result.truncated, true);
+  assert.equal(result.text.length, 12000);
+  assert.equal(api.mock.callCount(), 3);
+});
+
+test('DeepSeek Fetch falls back for failed or empty responses and respects cancellation', async t => {
+  const direct = t.mock.method(https, 'request', (url, options, callback) => {
+    assert.equal(options.method, 'GET');
+    const request = new EventEmitter();
+    request.end = () => callback(Object.assign(Readable.from([Buffer.from('<p>直连正文</p>')]), {
+      statusCode: 200, headers: { 'content-type': 'text/html' }
+    }));
+    return request;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { direct.mock.restore(); syncBuiltinESMExports(); });
+  const controller = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (_url, { body, signal }) => {
+    const { url } = JSON.parse(body);
+    if (url.endsWith('/limited')) return new Response(null, { status: 429 });
+    if (url.endsWith('/empty')) return Response.json({ content: '   ' });
+    controller.abort(new Error('cancelled'));
+    signal.throwIfAborted();
+  });
+  const web = deepSeekWebTools('fixture');
+  for (const path of ['limited', 'empty']) {
+    const url = 'https://1.1.1.1/' + path;
+    assert.deepEqual(await web.read(url, controller.signal), { url, text: '直连正文' });
+  }
+  await assert.rejects(web.read('https://1.1.1.1/cancel', controller.signal), /cancelled/);
+  assert.equal(direct.mock.callCount(), 2);
 });
 
 test('research saves a private, editable report per turn and exports the saved HTML', async (t) => {

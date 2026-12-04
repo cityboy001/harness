@@ -256,12 +256,9 @@ export function registerGenerationRoutes({
     }
     const model = modelConfig(modelId, item.user_id);
     const webKey = isDeepSeek(model) ? model.key : config.deepseekKey;
-    const web =
-      config.searchWeb === undefined && webKey
-        ? deepSeekWebTools(webKey)
-        : undefined;
-    const search = config.searchWeb ?? web?.search;
-    const read = config.readResearchPage;
+    const web = webKey ? deepSeekWebTools(webKey) : undefined;
+    const search = config.searchWeb === undefined ? web?.search : config.searchWeb;
+    const read = config.readResearchPage ?? web?.read;
     const messageId = resumeId ?? id();
     const startedAt = Date.now();
     const started = performance.now();

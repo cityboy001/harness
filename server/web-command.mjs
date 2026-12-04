@@ -36,14 +36,14 @@ export const commandInstructions = [
   '公开素材优先用 workspace_files write.downloads 和 view。需要 Shell 下载时用 curl --fail --location --silent --show-error --max-time 20 --output images/candidate.jpg "图片网址"，失败后结束命令，避免后续成功命令掩盖失败。下载后立即用 workspace_files view 看候选。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
-  'run_command 浏览器验收每次用独立浏览器和新的测试数据库副本，从 checks.page 指定的 HTML 文件开始。每次至少有一个 assert_text、assert_value、assert_count 或 assert_layout。把准备数据、打开抽屉、填写等前置操作写进同一组 checks.actions。checks 只接受 page、viewport、actions。只有 checks 时可省略 verification。deliverSummary 与 checks 并列，写在 run_command 顶层。actions 里用 click 跟随页面链接、用 assert_text 等待文本。元素是否可见用 assert_count，minCount 至少为 1。支持 inspect、click、fill、select、press、scroll、scroll_until、assert_text、assert_value、assert_count、assert_layout、screenshot。最小完整示例：' + JSON.stringify(browserExample),
+  'run_command 浏览器验收每次用独立浏览器和新的测试数据库副本，从 checks.page 指定的 HTML 文件开始。每次至少有一个 assert_text、assert_value、assert_count 或 assert_layout。把准备数据、打开抽屉、填写等前置操作写进同一组 checks.actions。checks 只接受 page、viewport、actions。只有 checks 时可省略 verification。deliverSummary 与 checks 并列，写在 run_command 顶层。actions 里用 click 跟随页面链接、用 assert_text 等待文本。元素是否可见用 assert_count，minCount 至少为 1。支持 inspect、click、fill、select、press、scroll、scroll_until、wait_for、assert_text、assert_value、assert_count、assert_layout、screenshot。最小完整示例：' + JSON.stringify(browserExample),
   'click、fill、select 只能作用在当前视口里已经可见的控件上。编辑器、抽屉或对话框默认隐藏时，先 click 打开它的按钮，再 fill 里面的输入框。不要对 display:none 容器里的 input 直接填写，否则会在 2200 毫秒后超时。隐藏表单示例：' + JSON.stringify(hiddenFormExample),
   '移动端布局示例：' + JSON.stringify(layoutExample),
   '测量对齐用 {"action":"assert_layout","selector":".trash-link","reference":".nav","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}。对齐指标可以省略 comparison 和 limit，分别默认为 equals 和 0。间距、Inset 和宽度差需要写出 min/max/equals 以及实际要求的阈值。截图在工具结果中直接返回，只有明确需要重新取回时才用已有 artifactId。',
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
   '样式改动按用户要求在相关视口验收。先用 inspect 确认可见性及父子关系。仅在用户要求贴边时检查边距接近零。日期页可能自动选中今天，先看实际状态，再断言所需行为。',
   '用 assert_value 验证 input、select 或 textarea 的实际值，可以传空字符串。页面文字含图标、动态前缀时，只有需要完全相等才用 exact:true。正式验收的工作区数据库副本可能已有后端测试记录。需要新记录时在同一用例创建独特记录，再按其文字限定选择器。复测应保留本用例的准备动作和用户要求的断言。',
-  '提交 deliver_changes 时，evidenceCallIds 只复制最近一次通过的浏览器验收结果里的 evidenceCallIds。源码摘要、workspace_files、普通 shell、后端检查和失败调用的 callId 都不是交付证据，追加后整次交付失败。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
+  '提交 deliver_changes 时，evidenceCallIds 只复制当前源码通过的正式浏览器验收结果里的 ID。多页面分别验收时，引用覆盖各页面的结果。源码摘要、workspace_files、普通 shell、后端检查和失败调用的 callId 都不是交付证据，追加后整次交付失败。参数错时按返回的字段和示例修正；断言失败时检查返回的失败步骤和页面样本。命令超时或连接中断时，先核对实际写入再决定是否重试。'
 ];
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
@@ -179,7 +179,7 @@ export function validateCommand(args) {
           ? { ...original, action: 'assert_text' }
           : { ...original, action: 'assert_count', minCount: original.minCount ?? 1 }
         : original;
-      if (step.action === 'goto' || step.action === 'wait_for' || step.action === 'wait_for_text') {
+      if (step.action === 'goto' || step.action === 'wait_for_text') {
         throw new CommandArgumentError('第 ' + (index + 1) + ' 步不支持 ' + step.action +
           '。用 checks.page 打开页面，用 assert_text 的 value 等待可见文字。');
       }
@@ -211,7 +211,7 @@ export function validateCommand(args) {
   if (steps.some(relativeLayout)) throw new CommandArgumentError('assert_layout 请使用 min、max 或 equals 与明确阈值比较。');
   if (!steps.some(isBrowserAssertion)) {
     const prefix = deliverSummary === undefined ? '' : '交付需要通过正式浏览器验收。';
-    throw new CommandArgumentError(prefix + '浏览器验收至少需要一个 assert_text、assert_value、assert_count 或 assert_layout。仅打开、点击或观察页面请用 browser_operate，例如 {"operation":"open","actions":[{"action":"inspect"}]}。');
+    throw new CommandArgumentError(prefix + '正式浏览器验收用 checks.page 指定页面，checks.actions 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout。仅打开、点击或观察页面请用 browser_operate，例如 {"operation":"open","actions":[{"action":"inspect"}]}。');
   }
   return { command, timeoutMs, verification, launch, steps, deliverSummary };
 }

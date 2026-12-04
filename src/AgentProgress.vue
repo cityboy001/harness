@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { Check, CircleAlert, LoaderCircle, Minus } from 'lucide-vue-next';
+import { Check, ChevronDown, CircleAlert, LoaderCircle, Minus } from 'lucide-vue-next';
 import AgentAcceptance from './AgentAcceptance.vue';
-import AgentStep from './AgentStep.vue';
+import AgentTimeline from './AgentTimeline.vue';
 import { activityCommands } from './agent-command';
 import type { AgentEvent, AgentRole, AgentState, AgentToolCall, Conversation } from './api';
 
-const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; tools?: AgentToolCall[]; runStartedAt?: number; artifactBase?: string }>();
-const emit = defineEmits<{ toggle: [event: Event] }>();
+const props = defineProps<{ events: AgentEvent[]; state: Conversation['state']; elapsedMs?: number; tools?: AgentToolCall[]; runStartedAt?: number; artifactBase?: string; expanded?: boolean }>();
+const emit = defineEmits<{ loadTrace: [] }>();
 const execution = computed(() => props.events.filter(
   (event): event is Extract<AgentEvent, { kind: 'activity' }> => event.kind === 'activity'
 ).filter(event => event.execution).at(-1)?.execution);
 const planStates = { pending: '待执行', in_progress: '进行中', completed: '已完成', blocked: '受阻' };
-const activities = computed(() => props.events.filter(event => event.kind === 'activity' || event.kind === 'progress'));
+const activities = computed(() => props.events.filter(event => event.kind === 'activity' || event.kind === 'progress' || event.kind === 'commentary'));
 const standaloneActivities = computed(() => activities.value.filter(event => !event.taskId));
 const commands = computed(() => activityCommands(props.events, props.tools ?? [], props.runStartedAt, props.artifactBase));
 
@@ -36,7 +36,7 @@ const standaloneAcceptance = computed(() => acceptanceEvents.value.filter(event 
 const jobs = computed(() => {
   const active = new Map<string, { key: string; title: string; state: AgentState; task?: string; detail?: string; dependsOn?: string[] }>();
   for (const event of props.events) {
-    if (event.kind === 'acceptance' || event.kind === 'activity' || event.kind === 'progress' || (event.kind === 'check' && event.diagnostic)) continue;
+    if (event.kind === 'acceptance' || event.kind === 'activity' || event.kind === 'progress' || event.kind === 'commentary' || (event.kind === 'check' && event.diagnostic)) continue;
     const key = event.kind === 'check' ? event.role : event.taskId ? 'task:' + event.taskId : event.role;
     const previous = active.get(key);
     const title = (event.kind === 'check' ? undefined : event.title) ?? previous?.title ?? roles[event.role];
@@ -66,7 +66,7 @@ const checkpoints = computed(() => props.events.filter(
 </script>
 
 <template>
-  <section v-if="execution" class="agent-execution" aria-label="执行模式与任务">
+  <section v-if="execution && (!expanded || execution.steps.length)" class="agent-execution" aria-label="执行模式与任务">
     <p>模式：<strong>{{ execution.mode === 'hybrid' ? 'Hybrid 混合模式' : 'Direct 直接执行' }}</strong><span v-if="execution.steps.length" class="agent-tally">已完成 {{ execution.completed }} / {{ execution.steps.length }}</span></p>
     <ol v-if="execution.steps.length" aria-label="计划任务">
       <template v-if="execution.stepDetails">
@@ -87,20 +87,17 @@ const checkpoints = computed(() => props.events.filter(
       </template>
     </ol>
   </section>
-  <details class="agent-progress" @toggle.self="emit('toggle', $event)">
+  <details class="agent-progress" :open="expanded">
     <summary>
-      {{ tasks.length ? '任务清单' : 'Agent 进度' }}
-      <span v-if="elapsedMs !== undefined" class="agent-tally">{{ state === 'running' ? '已用时' : '总用时' }} {{ formatElapsed(elapsedMs) }}</span>
+      <span v-if="expanded && elapsedMs !== undefined">{{ state === 'running' ? '已用时' : '用时' }} {{ formatElapsed(elapsedMs) }}</span>
+      <span v-else>{{ tasks.length ? '任务清单' : 'Agent 进度' }}</span>
+      <span v-if="!expanded && elapsedMs !== undefined" class="agent-tally">{{ state === 'running' ? '已用时' : '总用时' }} {{ formatElapsed(elapsedMs) }}</span>
       <span v-if="tasks.length" class="agent-tally">已完成 {{ completed }} / {{ tasks.length }}</span>
       <span v-if="acceptance?.items.length" class="agent-tally">主验收 {{ acceptance.items.filter(item => item.kind === 'primary' && item.status === 'passed').length }} / {{ acceptance.items.filter(item => item.kind === 'primary').length }}</span>
+      <ChevronDown class="agent-progress-chevron" :size="14" aria-hidden="true" />
     </summary>
     <div class="agent-progress-body">
-      <ol v-if="standaloneActivities.length" class="agent-activity" aria-label="执行步骤">
-        <li v-for="(event, index) in standaloneActivities" :key="index">
-          <AgentStep :title="event.detail" :details="event.details ?? event.decision" :command="commands.get(event)"
-            :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
-        </li>
-      </ol>
+      <AgentTimeline v-if="standaloneActivities.length" :events="standaloneActivities" :commands="commands" :running="state === 'running'" @load-trace="emit('loadTrace')" />
       <p v-else-if="!jobs.length && !standaloneAcceptance && !checkpoints.length" class="meta">
         {{ state === 'running' ? '正在等待执行步骤…' : '暂无执行步骤。' }}
       </p>
@@ -130,12 +127,7 @@ const checkpoints = computed(() => props.events.filter(
             <p v-if="job.dependencyTitles" class="agent-detail">依赖 {{ job.dependencyTitles }}</p>
             <p v-if="job.detail && job.state !== 'stopped'" class="agent-detail">{{ job.detail }}</p>
             <div v-if="job.activity.length || job.acceptance.length" class="agent-task-log">
-              <ol v-if="job.activity.length" class="agent-activity">
-                <li v-for="(event, index) in job.activity" :key="index">
-                  <AgentStep :title="event.detail" :details="event.details ?? event.decision" :command="commands.get(event)"
-                    :elapsed="event.elapsedMs === undefined ? undefined : formatElapsed(event.elapsedMs)" />
-                </li>
-              </ol>
+              <AgentTimeline v-if="job.activity.length" :events="job.activity" :commands="commands" :running="state === 'running'" @load-trace="emit('loadTrace')" />
               <AgentAcceptance v-for="(event, index) in job.acceptance" :key="index" :items="event.items" />
             </div>
           </div>
@@ -164,7 +156,24 @@ const checkpoints = computed(() => props.events.filter(
 </template>
 
 <style scoped>
-.agent-activity { min-width: 0; }
+.agent-progress > summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  list-style: none;
+  color: var(--muted);
+}
+.agent-progress > summary::-webkit-details-marker { display: none; }
+.agent-progress > summary:hover { color: var(--ink); background: var(--hover); }
+.agent-progress-chevron { flex: none; transform: rotate(-90deg); }
+.agent-progress[open] .agent-progress-chevron { transform: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .agent-progress-chevron { transition: transform .15s ease; }
+}
 .agent-execution { margin: 8px 0; font-size: .85rem; }
 .agent-execution p { margin: 0 0 6px; }
 .agent-execution ol { margin: 0; padding-left: 22px; }

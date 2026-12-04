@@ -31,7 +31,8 @@ class PageCertificateError extends PublicError {
   }
 }
 
-async function requestPage(url, { method, maxBytes, signal, approvedAddress }) {
+export async function resolvePublicPageAddresses(url, signal) {
+  signal.throwIfAborted();
   const host = url.hostname.replace(/^\[|\]$/g, '');
   if (url.protocol !== 'https:' || url.port || (!host.includes('.') && !isIP(host))) {
     throw new PublicError(400, '仅支持公开 HTTPS 地址（默认端口）。');
@@ -45,6 +46,11 @@ async function requestPage(url, { method, maxBytes, signal, approvedAddress }) {
   if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
     throw new PublicError(403, '仅支持解析到公网 IP 的地址，已阻止读取。');
   }
+  return addresses;
+}
+
+async function requestPage(url, { method, maxBytes, signal, approvedAddress }) {
+  const addresses = await resolvePublicPageAddresses(url, signal);
   const pinned = approvedAddress
     ? addresses.find(({ address }) => address === approvedAddress)
     : addresses.find(({ family }) => family === 4) ?? addresses[0];

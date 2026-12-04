@@ -277,6 +277,7 @@ export function createWebsiteGenerator({
         },
         onToolEvent,
         onReasoning,
+        onCommentary: (detail) => recordEvent({ kind: "commentary", detail }),
         askUser,
         search,
         readWebPage: read,

@@ -14,19 +14,73 @@ async function snapshot(target) {
     undefined, { timeout: actionTimeout })).slice(0, 4500);
 }
 
-async function visibleControls(scope, selector = 'button, input, select, textarea, a, [role="button"]') {
-  return scope.evaluateAll((roots, selector) => [...new Set(roots.flatMap(root =>
-    [...(root.matches(selector) ? [root] : []), ...root.querySelectorAll(selector)]
-  ))].filter(node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible')
-    .slice(0, 20).map(node => ({
-      tag: node.tagName.toLowerCase(),
-      id: node.id.slice(0, 100),
-      class: node.getAttribute('class')?.slice(0, 100),
-      name: node.getAttribute('name')?.slice(0, 100),
-      href: (node.getAttribute('data-preview-href') || node.getAttribute('href'))?.slice(0, 140),
-      label: (node.getAttribute('aria-label') || node.textContent || '').trim().slice(0, 100),
-      ...(node.matches('input:not([type="password"]), textarea, select') && { value: node.value.slice(0, 300) })
-    })), selector);
+function locate(frame, selector) {
+  return typeof selector === 'object'
+    ? frame.getByRole(selector.role, { name: selector.name, exact: true })
+    : frame.locator(selector || 'body');
+}
+
+const describeSelector = selector => typeof selector === 'object' ? JSON.stringify(selector) : selector;
+const framePage = frame => decodeURIComponent(new URL(frame.url()).pathname.slice(1)) || 'index.html';
+
+async function visibleControls(scope, { matches = false } = {}) {
+  return scope.evaluateAll((roots, matches) => {
+    const interactive = 'button, input, select, textarea, a, [role="button"]';
+    const nodes = matches ? roots : [...new Set(roots.flatMap(root =>
+      [...(root.matches(interactive) ? [root] : []), ...root.querySelectorAll(interactive)]))];
+    return nodes.filter(node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible')
+      .slice(0, 20).map(node => {
+        const tag = node.tagName.toLowerCase();
+        const candidates = node.id ? ['#' + CSS.escape(node.id)] : [];
+        for (const attr of ['data-testid', 'data-date', 'aria-label', 'name', 'href']) {
+          const value = node.getAttribute(attr);
+          if (value && value.length <= 100) candidates.push(tag + '[' + attr + '="' + CSS.escape(value) + '"]');
+        }
+        const selector = candidates.find(candidate => candidate.length <= 240 && document.querySelectorAll(candidate).length === 1);
+        return {
+          tag, id: node.id.slice(0, 100), class: node.getAttribute('class')?.slice(0, 100),
+          name: node.getAttribute('name')?.slice(0, 100),
+          href: (node.getAttribute('data-preview-href') || node.getAttribute('href'))?.slice(0, 140),
+          label: (node.getAttribute('aria-label') || node.textContent || '').trim().slice(0, 100),
+          ...(selector && { selector }),
+          ...(node.matches('input:not([type="password"]), textarea, select') && { value: node.value.slice(0, 300) })
+        };
+      });
+  }, matches);
+}
+
+// Let Chromium use its own visibility rules, then require an unchanged rectangle over several frames.
+async function waitForStableTarget(target, timeout) {
+  return target.evaluate((element, duration) => new Promise((resolve, reject) => {
+    let lastBox, stableSince, reason = '等待元素可见';
+    let request;
+    const timer = setTimeout(() => {
+      cancelAnimationFrame(request);
+      reject(new Error('等待目标超时。' + reason));
+    }, duration);
+    function check(now) {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      const visible = element.isConnected && width > 0 && height > 0 &&
+        (element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ?? true);
+      const box = visible && [x, y, width, height];
+      if (!visible) {
+        reason = '目标或祖先仍不可见，请检查 display、visibility 和 opacity。';
+        stableSince = undefined;
+      } else {
+        reason = '目标位置或尺寸尚未稳定，请检查动画和过渡。';
+        stableSince = lastBox && lastBox.every((value, index) => Math.abs(value - box[index]) < 0.25)
+          ? stableSince ?? now : now;
+        if (now - stableSince >= 120) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+      }
+      lastBox = box;
+      request = requestAnimationFrame(check);
+    }
+    request = requestAnimationFrame(check);
+  }), timeout, { timeout });
 }
 
 async function measureLayout(frame, step) {
@@ -100,7 +154,8 @@ async function measureLayout(frame, step) {
 }
 
 async function performAction(page, frame, step, { includeMarkup = false } = {}) {
-  const target = step.selector ? frame.locator(step.selector) : frame.locator('body');
+  const target = locate(frame, step.selector);
+  const selectorLabel = describeSelector(step.selector);
   const options = { timeout: actionTimeout };
   switch (step.action) {
     case 'inspect': {
@@ -155,6 +210,9 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         controls: await visibleControls(target)
       };
     }
+    case 'wait_for':
+      await waitForStableTarget(target, step.timeoutMs ?? 3500);
+      break;
     case 'click':
       await target.click(options);
       break;
@@ -209,7 +267,7 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         await new Promise((resolve) => setTimeout(resolve, 300));
       } while (scrolls < 24 && Date.now() < deadline);
       if (await target.first().isVisible()) return {};
-      throw new Error(`滚动了 ${scrolls} 次，目标 ${step.selector} 仍未显示。`);
+      throw new Error(`滚动了 ${scrolls} 次，目标 ${selectorLabel} 仍未显示。`);
     }
     case 'screenshot': {
       await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', ...options });
@@ -233,9 +291,8 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         }
         if (!clip) throw new Error('自动滚动后，截图目标仍在视口外。');
       }
-      const backgroundError = await frame.locator('html').evaluate(async (_, { selector, allowExternal, timeout }) => {
-        const target = selector && document.querySelector(selector);
-        const elements = target ? [target, ...target.querySelectorAll('*')] : document.querySelectorAll('*');
+      const backgroundError = await (step.selector ? target : frame.locator('html')).evaluate(async (root, { allowExternal, timeout }) => {
+        const elements = [root, ...root.querySelectorAll('*')];
         const urls = new Set();
         for (const element of elements) {
           const box = element.getBoundingClientRect();
@@ -264,7 +321,7 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
             new Promise(resolve => { timer = setTimeout(() => resolve('截图前等待背景图解码超时。'), timeout); }),
           ]);
         } finally { clearTimeout(timer); }
-      }, { selector: step.selector, allowExternal: includeMarkup, timeout: 3500 });
+      }, { allowExternal: includeMarkup, timeout: 3500 });
       if (backgroundError) throw new Error(backgroundError);
       const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip });
       if (image.length > maxScreenshotBytes) throw new Error('截图超过 1 MB 上限，请缩小视口或截取具体元素。');
@@ -273,6 +330,7 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
           data: image.toString('base64'), mimeType: 'image/jpeg',
           width: (clip ?? viewport).width,
           height: (clip ?? viewport).height,
+          page: framePage(frame),
           ...(step.selector ? { selector: step.selector } : {})
         }
       };
@@ -296,11 +354,11 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
             sample: texts[0]?.slice(0, 250) };
         }, { value: step.value, exact: step.exact });
         if (result.matched || (step.exact && await descendant.isVisible())) return {};
-        if (result.control) throw new Error(`${step.selector} 是表单控件。检查实际值请用 assert_value。`);
+        if (result.control) throw new Error(`${selectorLabel} 是表单控件。检查实际值请用 assert_value。`);
         sample = result.sample ?? '';
         await new Promise((resolve) => setTimeout(resolve, 100));
       } while (Date.now() < deadline);
-      throw new Error(`在 ${step.selector} 未找到匹配的可见文字 ${JSON.stringify(step.value)}。` +
+      throw new Error(`在 ${selectorLabel} 未找到匹配的可见文字 ${JSON.stringify(step.value)}。` +
         (sample ? ` 目标可见文字样本 ${JSON.stringify(sample)}。` : ''));
     }
     case 'assert_value': {
@@ -310,13 +368,13 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         const values = await target.evaluateAll(nodes => nodes.filter(node =>
           node.matches('input, select, textarea') && node.getClientRects().length &&
           getComputedStyle(node).visibility === 'visible').map(node => node.value.slice(0, 301)));
-        if (values.length > 1) throw new Error(`${step.selector} 匹配到多个可见表单控件，请缩小选择器范围。`);
+        if (values.length > 1) throw new Error(`${selectorLabel} 匹配到多个可见表单控件，请缩小选择器范围。`);
         actual = values[0];
         if (actual === step.value) return {};
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (Date.now() < deadline);
-      throw new Error(actual === undefined ? `${step.selector} 未匹配到可见的 input、select 或 textarea。`
-        : `${step.selector} 预期值 ${JSON.stringify(step.value)}，实际值 ${JSON.stringify(actual)}。`);
+      throw new Error(actual === undefined ? `${selectorLabel} 未匹配到可见的 input、select 或 textarea。`
+        : `${selectorLabel} 预期值 ${JSON.stringify(step.value)}，实际值 ${JSON.stringify(actual)}。`);
     }
     case 'assert_count': {
       const deadline = Date.now() + actionTimeout;
@@ -341,24 +399,27 @@ async function actionError(frame, step, error) {
   const [headline, ...callLog] = String(error.message).split('\n');
   const message = headline.slice(0, 300);
   if (step.action === 'assert_layout' || step.action === 'scroll_until') return message;
-  const target = frame.locator(step.selector || 'body');
+  if (step.action === 'wait_for' && !message.includes('strict mode violation')) return message;
+  const target = locate(frame, step.selector);
+  const selectorLabel = describeSelector(step.selector);
   const count = await target.count().catch(() => undefined);
-  if (count === 0 && step.selector && step.action !== 'assert_count') return `当前预览页找不到 ${step.selector}。`;
+  if (count === 0 && step.selector && step.action !== 'assert_count') return `当前预览页找不到 ${selectorLabel}。`;
   if (count > 1 && message.includes('strict mode violation')) {
-    return `${step.selector} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
+    return `${selectorLabel} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
   }
   if (['click', 'fill', 'select'].includes(step.action) && count > 0 && /Timeout \d+ms exceeded/.test(message)) {
-    if (count > 1) return step.selector + ' 匹配到 ' + count + ' 个元素。' + step.action + ' 需要唯一且当前可见的控件。';
+    if (count > 1) return selectorLabel + ' 匹配到 ' + count + ' 个元素。' + step.action + ' 需要唯一且当前可见的控件。';
     const visible = await target.first().isVisible().catch(() => false);
-    if (!visible) return step.selector + ' 在 DOM 中但当前不可见。先 click 打开它所在的编辑器、抽屉或对话框，再执行 ' + step.action + '。';
+    if (!visible) return selectorLabel + ' 在 DOM 中但当前不可见。先 click 打开它所在的编辑器、抽屉或对话框，再执行 ' + step.action + '。';
     if (step.action === 'click') {
       const lines = callLog.map(line => line.replace(/\x1b\[[0-9;]*m/g, '').trim());
       const blocker = lines.findLast(line => line.includes('intercepts pointer events'));
       const lastReason = lines.findLast(line => /element is (?:not stable|not enabled|outside of the viewport)|element was detached/.test(line));
       const detail = (blocker ?? lastReason)?.replace(/^-\s*/, '').slice(0, 220);
-      return step.selector + ' 点击超时。' + (detail ?? message);
+      return selectorLabel + ' 点击超时。' + (detail ?? message) +
+        (detail?.includes('not stable') ? ' 先用 wait_for 等待该元素可见且稳定。' : '');
     }
-    if (step.action === 'fill') return step.selector + ' 已经可见，但在时限内无法填写。它必须是启用的 input、textarea 或 contenteditable，且没有被其他元素挡住。';
+    if (step.action === 'fill') return selectorLabel + ' 已经可见，但在时限内无法填写。它必须是启用的 input、textarea 或 contenteditable，且没有被其他元素挡住。';
   }
   if (step.action === 'assert_text' && error.name === 'TimeoutError') {
     const actual = await target.filter({ visible: true }).evaluateAll((elements) => elements.slice(0, 3)
@@ -416,7 +477,7 @@ async function runBrowserActions(page, frame, actions, errors, settleNavigation)
         if (before.page !== after.page || before.search !== after.search) throw new Error('测量时页面发生了跳转。');
         const measurement = { ...geometry, ...after };
         const verdict = relativeLayout(step) ? null : compareLayout(step, measurement);
-        steps.push({ action: step.action, ok: !verdict || verdict.status === 'passed', measurement,
+        steps.push({ action: step.action, page: after.page, ok: !verdict || verdict.status === 'passed', measurement,
           ...(verdict?.status === 'failed' && { error: verdict.detail }) });
         if (verdict && verdict.status !== 'passed') break;
         continue;
@@ -430,15 +491,18 @@ async function runBrowserActions(page, frame, actions, errors, settleNavigation)
         actionApplied = true;
         await settleNavigation();
       }
-      steps.push({ action: step.action, ok: true, ...outcome });
+      steps.push({ action: step.action, ...(step.action.startsWith('assert_') && { page: framePage(frame) }), ok: true, ...outcome });
     } catch (error) {
-      const ambiguous = String(error.message).includes('strict mode violation');
-      const matches = ambiguous && step.selector
-        ? await visibleControls(frame.locator('body'), step.selector).catch(() => []) : [];
+      const message = String(error.message);
+      const layoutSelector = step.action === 'assert_layout' &&
+        message.match(/(?:组件容器|目标|参考元素) (.+) 匹配到 (\d+) 个元素/);
+      const ambiguousSelector = (Number(layoutSelector?.[2]) > 1 && layoutSelector[1]) || (message.includes('strict mode violation') && step.selector);
+      const matches = ambiguousSelector
+        ? await visibleControls(locate(frame, ambiguousSelector), { matches: true }).catch(() => []) : [];
       const controls = matches.length ? matches : await visibleControls(frame.locator('body')).catch(() => []);
       const errorText = await actionError(frame, step, error);
       const classToken = step.action === 'assert_text' && /^[A-Za-z_][\w-]{0,39}$/.test(step.value) ? step.value : null;
-      const classMatches = classToken && await frame.locator(step.selector || 'body').evaluateAll(
+      const classMatches = classToken && await locate(frame, step.selector).evaluateAll(
         (nodes, token) => nodes.some((node) => Array.from(node.getElementsByClassName(token)).some(
           (match) => match.getClientRects().length && getComputedStyle(match).visibility === 'visible'
         )), classToken
@@ -468,13 +532,31 @@ export async function browserTest(input, options = {}) {
 
 export function createBrowserOperations(workspace, { executablePath } = {}) {
   const tabs = new Map();
+  const crashedTabs = new Map();
   const maxTabs = 6;
+  const crashError = '浏览器标签页已崩溃，旧 tabId 已失效。请用 open 重新打开该页并先检查当前状态；点击、填写和保存不会自动重放。';
+
+  function forgetCrashedTab(tab) {
+    if (tab.crashed) return;
+    tab.crashed = true;
+    if (tabs.delete(tab.tabId)) {
+      crashedTabs.set(tab.tabId, tab.document);
+      if (crashedTabs.size > maxTabs) crashedTabs.delete(crashedTabs.keys().next().value);
+    }
+    void tab.context.close().catch(() => {});
+  }
+
+  function crashedResult(previous, details = {}) {
+    return { ...details, status: 'failed', errorCode: 'BROWSER_TAB_CRASHED', error: crashError,
+      browserPage: { state: 'closed', reason: 'page_crashed', previous } };
+  }
   let browser;
 
   async function close() {
     await browser?.close().catch(() => {});
     browser = undefined;
     tabs.clear();
+    crashedTabs.clear();
   }
 
   async function newTab(viewport) {
@@ -493,6 +575,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     const tabId = randomUUID();
     const tab = { tabId, context, page, frame: page.mainFrame(), errors: [] };
     tabs.set(tabId, tab);
+    page.once('crash', () => forgetCrashedTab(tab));
     page.once('close', () => {
       if (tabs.delete(tabId)) void context.close().catch(() => {});
     });
@@ -529,6 +612,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     }
     const opening = operation === 'open';
     let tab = tabs.get(tabId);
+    if (!opening && !tab && crashedTabs.has(tabId)) return crashedResult(crashedTabs.get(tabId));
     if (!opening && !tab) return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND',
       error: '找不到该标签页。用 browser_operate 的 list 查看当前标签页，或用 open 重新打开。' };
     if (operation === 'close') {
@@ -577,10 +661,15 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       }
       start = tab.document;
       const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
+      if (tab.crashed) return crashedResult(tab.document ?? start ?? previous, result);
       result.errors.push(...tab.errors.splice(0));
       if (result.errors.length) result.status = 'failed';
       return { ...result, sourceDigest: digest, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
+      if (tab && (tab.crashed || /target crashed|page crashed/i.test(String(error?.message)))) {
+        forgetCrashedTab(tab);
+        return crashedResult(tab.document ?? start ?? previous);
+      }
       const pageAvailable = tab && tabs.has(tab.tabId) && !tab.page.isClosed();
       return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
         browserPage: { state: pageAvailable ? 'unchanged' : 'closed', reason: 'browser_error', previous, start,

@@ -16,6 +16,7 @@ import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
+import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
 import { readCompletionStream } from '../server/models.mjs';
 import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection, workspaceSourceDigest } from '../server/workspace-source.mjs';
 
@@ -35,6 +36,28 @@ const writeFiles = input => call('workspace_files', { operation: 'write', ...inp
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
 
+test('public progress appears between tool batches, with a factual fallback when the model stays silent', async t => {
+  const events = [];
+  const previewCall = name => call(name, {}).message.tool_calls[0];
+  const turns = [
+    { message: { content: '<think>hidden</think>先打开预览。', reasoning_content: 'private', tool_calls: [previewCall('open_preview')] } },
+    call('close_preview', {}),
+    call('open_preview', {}),
+    call('close_preview', {}),
+    answer('检查完成。')
+  ];
+  const result = await runWebAgent({
+    taskId: 'public-progress', baseRevision: null, prompt: '检查预览', signal: t.signal,
+    complete: () => turns.shift(), saveCheckpoint() {},
+    controlPreview: action => ({ status: action === 'close' ? 'failed' : 'passed' }),
+    onCommentary: detail => events.push(detail),
+    onToolEvent: ({ state, name }) => { if (state === 'running') events.push(name); }
+  });
+  assert.deepEqual(events, ['先打开预览。', 'open_preview', 'close_preview', 'open_preview',
+    '上一阶段执行了 3 次工具调用，其中 1 次未成功。正在继续处理任务。', 'close_preview']);
+  assert.equal(result.summary, '检查完成。');
+});
+
 test('plan completion batches contiguous steps atomically and reuses browser evidence for delivery', async t => {
   const files = { 'index.html': '<button>Save</button>', 'server.js': backend };
   const workspace = await createCandidateWorkspace({ files });
@@ -49,7 +72,16 @@ test('plan completion batches contiguous steps atomically and reuses browser evi
     openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {} }),
     verifyBrowser: (_files, actions) => ({ status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) }),
     publish: () => 'updated',
-    complete(messages) {
+    complete(messages, _maxTokens, { tools }) {
+      const plan = tools.find(tool => tool.function.name === 'complete_plan_step');
+      const variants = deepSeekStrictTools([plan])[0].function.parameters.properties.request.anyOf;
+      assert.deepEqual(Object.keys(variants.at(-1).properties), ['steps']);
+      assert(variants.slice(0, -1).every(mode => !Object.hasOwn(mode.properties, 'steps')));
+      const [decoded] = decodeDeepSeekStrictCalls(call('complete_plan_step', {
+        request: { stepId: 'fixture', result: 'Checked', evidenceCallIds: ['id'], status: null }
+      }).message.tool_calls, [plan]);
+      assert.deepEqual(JSON.parse(decoded.function.arguments), { stepId: 'fixture', result: 'Checked', evidenceCallIds: ['id'] });
+
       switch (turn++) {
         case 0: return call('update_plan', { steps });
         case 1:
@@ -883,6 +915,7 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
         case 2:
           assert.equal(lastTool(messages).status, 'passed');
           assert.equal(lastTool(messages).visualReview.passed, false);
+          assert.equal(lastTool(messages).visualEvidence.phase, 'candidate');
           assert.equal(messages.findLast(message => message.role === 'assistant').tool_calls.length, 1);
           return writeFiles({ changes: { 'index.html': '<button>Second attempt</button>' } });
         case 3: return call('run_command', { checks: { actions: [assertion] } });
@@ -968,6 +1001,8 @@ test('ambiguous screenshots stay unverified and repeated failed captures reuse a
         case 0: return call('browser_operate', { operation: 'open', actions: [capture] });
         case 1:
           assert.equal(lastTool(messages).visualReview.status, 'insufficient');
+          assert.equal(lastTool(messages).visualEvidence.phase, 'baseline');
+          assert.equal(lastTool(messages).visualEvidence.captures[0].page, 'index.html');
           return act(repro);
         case 2:
           assert.equal(lastTool(messages).visualReview.status, 'failed');
@@ -1074,14 +1109,15 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       const assertText = actionSchema.anyOf.find(item => item.properties.action.enum[0] === 'assert_text');
       assert.ok(assertText.required.includes('action') && assertText.required.includes('value'));
       assert.ok(!tools.some(tool => ['stage_changes', 'run_playwright'].includes(tool.function.name)));
-      const respond = (name, input) => ({ ...call(name, input), usage: { prompt_tokens: 50, completion_tokens: 10 } });
+      const respond = (name, input, content) => ({ message: { ...call(name, input).message, content },
+        usage: { prompt_tokens: 50, completion_tokens: 10 } });
       switch (turn++) {
         case 0: return respond('update_plan', { steps: [{ id: 'build', task: '保存操作', condition: '点击后显示 Saved' }] });
         case 1: return respond('run_command', { command: prepare });
         case 2:
           assert.match(messages[0].content, /recovery.*run_command/);
           assert.match(messages[0].content, /补充需求/);
-          return respond('run_command', { command: inspect });
+          return respond('run_command', { command: inspect }, '我会先核对上次写入的结果。');
         case 3:
           assert.equal(lastTool(messages).status, 'passed');
           assert.match(lastTool(messages).output, /42/);
@@ -1196,6 +1232,11 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.deepEqual(sharedImage.rawPayload, background);
   assert.match(verified['index.html'], /latest/);
   const run = (await request('GET', project + '/messages/' + id + '/trace')).json();
+  const commentaryIndex = record.agent_events.findIndex(event => event.kind === 'commentary' && event.detail === '我会先核对上次写入的结果。');
+  assert.ok(commentaryIndex >= 0);
+  const followUp = record.agent_events[commentaryIndex + 1];
+  assert.equal(run.tools.find(tool => tool.id === followUp.toolCallId).name, 'run_command');
+  assert.deepEqual(run.events, record.agent_events);
   assert.equal(run.context.webAgentUsage.modelTurns, 14);
   assert.equal(run.context.webAgentUsage.modelTurnsWithUsage, 14);
   assert.equal(run.context.webAgentUsage.inputTokens, 700);

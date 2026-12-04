@@ -6,11 +6,12 @@ import { webSourcePath } from './workspace-source.mjs';
 export const browserOperationInstructions = readFileSync(new URL('./browser-operation.md', import.meta.url), 'utf8').trim();
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
-const actionNames = ['inspect', 'screenshot', 'click', 'fill', 'select', 'press', 'scroll', 'scroll_until'];
+const actionNames = ['inspect', 'screenshot', 'click', 'fill', 'select', 'press', 'scroll', 'scroll_until', 'wait_for'];
 const actionFields = {
   action: { type: 'string', enum: actionNames },
   selector: actions.items.properties.selector,
-  value: actions.items.properties.value
+  value: actions.items.properties.value,
+  timeoutMs: actions.items.properties.timeoutMs
 };
 const operations = {
   open: ['page', 'viewport', 'actions'],
