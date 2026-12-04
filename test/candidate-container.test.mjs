@@ -100,6 +100,7 @@ test('a workspace write downloads a binary and updates its reference as one batc
   t.after(() => workspace.close());
   const host = createServer((request, reply) => {
     if (request.url === '/photo') return reply.end(picture);
+    if (request.url === '/html') return reply.end('<html>Rate limited</html>');
     reply.statusCode = 403;
     reply.end();
   });
@@ -108,7 +109,14 @@ test('a workspace write downloads a binary and updates its reference as one batc
   const url = 'http://127.0.0.1:' + host.address().port;
   const path = 'images/download.png';
   const edits = [{ path: 'index.html', before: original, after: next }];
-  await assert.rejects(workspace.applySource({ downloads: [{ path, url: url + '/missing' }], edits }), /HTTP 403/);
+  await assert.rejects(workspace.applySource({ downloads: [
+    { path, url: url + '/missing' }, { path: 'images/error.png', url: url + '/html' }
+  ], edits }), error => {
+    assert.match(error.message, /images\/download\.png 下载失败：HTTP 403/);
+    assert.match(error.message, /images\/error\.png 下载失败：响应不是有效的图片/);
+    assert.match(error.message, /本批未写入/);
+    return true;
+  });
   const unchanged = (await workspace.snapshot()).files;
   assert.equal(unchanged['index.html'], original);
   assert.ok(!Object.hasOwn(unchanged, path));

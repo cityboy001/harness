@@ -55,6 +55,13 @@ const quotedEditExample = JSON.stringify({ edits: [{
 const multilineEditExample = '{"edits":[{"path":"index.html","before":`<h1>旧标题</h1>\n<p>旧说明</p>`,"after":`<h1>新标题</h1>\n<p>新说明</p>`}]}';
 const batchEditFormat = '同一需求中已经确定的修改合在一次调用。edits 没有固定条数上限。一个文件有多个替换点时，每处写一条并重复同一个 path；可以交错写多个文件的替换。数组按顺序应用，before 必须在该步的文件内容中唯一匹配。互相影响的修改优先合成一条，或让后续 before 匹配前一条替换后的正文。';
 const removeFileExample = JSON.stringify({ changes: { 'images/old-bg.svg': null } });
+const candidateExample = JSON.stringify({ operation: 'write',
+  downloads: [{ url: 'https://example.com/pink.webp', path: 'images/candidate.webp' }],
+  view: ['images/candidate.webp'] });
+const commitImageExample = JSON.stringify({ operation: 'write',
+  transfers: [{ from: 'images/candidate.webp', to: 'images/bg.webp', move: true }],
+  changes: { 'images/rejected.webp': null },
+  edits: [{ path: 'index.html', before: 'src="images/old.webp"', after: 'src="images/bg.webp"' }] });
 const changesFormat = 'changes 是 JSON 对象，键是项目相对路径，值是完整文件内容。删除文件用 null，例如 ' + removeFileExample + '。';
 const jsonSourceText = '标准 JSON 字符串内，源码双引号写成 ' + JSON.stringify('"').slice(1, -1)
   + '，源码反斜杠写成 ' + JSON.stringify('\\').slice(1, -1)
@@ -127,19 +134,25 @@ const writeProperties = {
     description: changesFormat + '可以和 edits 一起提交，例如 ' + replaceImageExample,
   }
 };
+const imagePaths = { type: 'array', minItems: 1, maxItems: maxWorkspaceImagesPerCall, items: path };
 
 export const workspaceFilesTool = {
   type: 'function',
   function: {
     name: 'workspace_files',
     description: '操作项目工作区的文本和二进制文件。read 列出、读取或搜索，例如 ' + sourceSearchExample +
-      '。二进制返回路径、类型和字节数。write 新增、替换、复制、移动或删除；view 按项目路径看图片。用 downloads 把网址直接写到项目路径，二进制也可由 Shell 直接生成。复制移动用 transfers，删除用 changes 中的 null。',
+      '。用 read 查询源码，优先一次查多个文件或关键词。view 按项目路径看图。write 可同时新增、修改、移动、删除不同文件，并用 read 查询或 view 看写入后的文件。删除用 changes 中的 null。' +
+      '先下载到候选路径并看图：' + candidateExample + '。选定后原子更新引用并清理：' + commitImageExample +
+      '。transfers 可直接覆盖已有目标，每个目标只能写一次，不要先用 changes 删除它。原样移动保持扩展名类型。edits 可对同一文件顺序提交多条。读写示例：{"operation":"write","changes":{"notes.txt":"新内容","unused.svg":null},"read":{"paths":["index.html","notes.txt"]}}。',
     parameters: {
       type: 'object', additionalProperties: false, required: ['operation'],
       properties: {
         operation: { type: 'string', enum: ['read', 'write', 'view'] },
         ...readProperties,
         ...writeProperties,
+        read: { type: 'object', additionalProperties: false, properties: readProperties,
+          description: 'write 成功后查询。使用与独立 read 相同的 paths、reads、search；优先指定所需文件。' },
+        view: { ...imagePaths, description: 'write 成功后看 1 至 3 张图。下载候选时填入它们的路径，一次取得图片内容。' },
         downloads: { type: 'array', minItems: 1, maxItems: 3,
           description: '从任务容器下载文件并原样写到项目路径。可和 edits 一起更新引用，例如 [{"url":"https://example.com/background.jpg","path":"images/bg.jpg"}]。',
           items: { type: 'object', additionalProperties: false, required: ['url', 'path'],
@@ -154,17 +167,26 @@ export const workspaceFilesTool = {
 };
 
 export function workspaceFileRequest(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError(422, 'workspace_files 参数必须是对象。');
   const { operation, ...options } = input;
   if (operation === 'read') validateSourceInspection(options);
-  else if (operation === 'write') validateSourceEditShape(options);
+  else if (operation === 'write') {
+    const { read, view, ...write } = options;
+    validateSourceEditShape(write);
+    if (read !== undefined) validateSourceInspection(read);
+    if (view !== undefined && !validImagePaths(view)) throw new PublicError(422, 'write.view 需要 1 至 3 个不同的项目图片路径。');
+    return { operation, options: write, read, view };
+  }
   else if (operation !== 'view' || Object.keys(options).length !== 1 || !Array.isArray(options.paths) ||
-      !options.paths.length || options.paths.length > maxWorkspaceImagesPerCall || options.paths.some(name => !validPath(name))) {
+      !validImagePaths(options.paths)) {
     throw new PublicError(422, 'workspace_files 使用 read、write 或 view；view 需要 1 至 3 个项目图片路径。');
   }
   return { operation, options };
 }
 
 const validPath = value => typeof value === 'string' && webSourcePath.test(value);
+const validImagePaths = paths => Array.isArray(paths) && paths.length >= 1 && paths.length <= maxWorkspaceImagesPerCall &&
+  new Set(paths).size === paths.length && paths.every(name => validPath(name) && imageSourcePath.test(name));
 const validLine = value => Number.isSafeInteger(value) && value >= 1;
 const hasOnly = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => keys.includes(key));
@@ -244,8 +266,22 @@ export function validateSourceEditShape(input) {
         downloads.some(item => !hasOnly(item, ['url', 'path']) || !validPath(item.path) || !downloadUrl(item.url))) {
       bad('downloads 需要 1 至 3 个实际文件网址和对应的项目路径。');
     }
-    if (new Set(downloads.map(item => item.path)).size !== downloads.length || downloads.some(item => Object.hasOwn(replacements ?? {}, item.path))) {
-      bad('downloads 的目标路径不可重复或与 changes 冲突。');
+  }
+  const writers = new Map(Object.keys(replacements ?? {}).map(path => [path, 'changes']));
+  function claim(path, operation) {
+    if (writers.has(path)) bad('文件路径冲突：' + path + ' 同时被 ' + writers.get(path) + ' 和 ' + operation +
+      ' 写入。本批未写入。移动或下载可直接覆盖旧目标，目标只提交一次。');
+    writers.set(path, operation);
+  }
+  for (const { path } of downloads ?? []) claim(path, 'downloads');
+  for (const { from, to, move } of transfers ?? []) {
+    claim(to, 'transfers（来自 ' + from + '）');
+    if (move) claim(from, 'transfers（移出到 ' + to + '）');
+  }
+  for (const { from } of transfers ?? []) {
+    if (Object.hasOwn(replacements ?? {}, from) || downloads?.some(item => item.path === from) ||
+        transfers.some(item => item.to === from)) {
+      bad('文件路径冲突：传送源 ' + from + ' 同时是本批写入目标。请使用写入前就存在的源文件。本批未写入。');
     }
   }
 }
@@ -274,10 +310,11 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
     changes[path] = downloaded.get(path);
   }
   for (const { from, to, move } of transfers ?? []) {
-    if (!Object.hasOwn(files, from) || Object.hasOwn(changes, from) || Object.hasOwn(changes, to)) {
-      bad('无法传送 ' + from + ' → ' + to + '：源文件不存在，或与同批操作冲突。');
-    }
+    if (!Object.hasOwn(files, from)) bad('传送源不存在：' + from + '（目标 ' + to + '）。本批未写入。');
     if (textProjectFile.test(from) !== textProjectFile.test(to)) bad('复制和移动保留文件原始类型：' + from + ' → ' + to + '。');
+    if (isBinaryFile(files[from]) && projectFileMime(from) !== projectFileMime(to)) {
+      bad('文件类型冲突：' + from + ' → ' + to + '。复制和移动保留原始字节，请使用匹配的目标扩展名。本批未写入。');
+    }
     changes[to] = files[from];
     if (move) changes[from] = null;
   }
@@ -328,7 +365,12 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
     if (content === null) next.delete(name);
     else next.set(name, content);
   }
-  if (new Set([...next.keys()].map(name => name.toLowerCase())).size !== next.size) bad('项目包含仅大小写不同的路径。');
+  const canonical = new Map();
+  for (const name of next.keys()) {
+    const key = name.toLowerCase();
+    if (canonical.has(key)) bad('文件路径冲突：' + canonical.get(key) + ' 和 ' + name + ' 仅大小写不同。本批未写入。');
+    canonical.set(key, name);
+  }
   if (!workspaceSnapshotFits(Object.fromEntries(next))) {
     bad('提交后会超过项目文件数量或大小上限。');
   }
