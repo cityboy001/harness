@@ -783,9 +783,14 @@ test('Shell and workspace_files share native files and delivery checks missing i
         case 5:
           assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
           return writeFiles({ transfers: [{ from: 'images/candidate.jpg', to: 'images/background.jpg', move: true }],
-            changes: { 'images/discard.bin': null }, edits: [{ path: 'app.css', before: broken, after: css }] });
+            changes: { 'images/discard.bin': null, 'notes.txt': 'Background selected' },
+            edits: [{ path: 'app.css', before: broken, after: css }, { path: 'index.html', before: '<h1>Notes</h1>', after: '<h1>Notes</h1><p>Ready</p>' }],
+            read: { paths: ['app.css', 'notes.txt'] }, view: ['images/background.jpg'] });
         case 6:
-          assert.deepEqual(editResult.files.sort(), ['app.css', 'images/background.jpg', 'images/candidate.jpg', 'images/discard.bin']);
+          assert.deepEqual(editResult.files.sort(), ['app.css', 'images/background.jpg', 'images/candidate.jpg', 'images/discard.bin', 'index.html', 'notes.txt']);
+          assert.deepEqual(editResult.inspection.files.map(file => file.path), ['app.css', 'notes.txt']);
+          assert.deepEqual(editResult.viewedFiles.map(file => file.path), ['images/background.jpg']);
+          assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
           assert.match(messages[0].content, /<file path="images\/background\.jpg" mime="image\/jpeg" bytes="\d+" \/>/);
           assert.ok(!messages[0].content.includes(image.toString('base64')));
           return call('run_command', acceptance);
@@ -1577,4 +1582,22 @@ test('production launcher uses the web egress bridge and preserves the task volu
   assert.equal(source.status, 'passed', JSON.stringify(source));
   assert.deepEqual(source.matches[0].locations, [{ path: 'index.html', line: 1 }]);
   assert.match(source.files[0].snippets[0].content, /^<h1>After restart<\/h1>/);
+
+  const selected = 'images/selected.png';
+  const move = { from: 'images/pixel.png', to: selected, move: true };
+  const conflict = await session.applySource({ changes: { [selected]: null }, transfers: [move] });
+  assert.equal(conflict.status, 'failed');
+  assert.match(conflict.error, /文件路径冲突：images\/selected\.png/);
+  const batch = await session.applySource({ transfers: [move], changes: { 'notes.txt': 'Selected' }, edits: [
+    { path: 'index.html', before: '</h1>', after: '</h1><img id="selected" src="images/selected.png">' },
+    { path: 'index.html', before: 'id="selected"', after: 'id="selected" alt="Selected image"' },
+  ] });
+  assert.equal(batch.status, 'passed', JSON.stringify(batch));
+  assert.deepEqual(batch.files.sort(), [selected, 'images/pixel.png', 'index.html', 'notes.txt'].sort());
+  assert.deepEqual((await session.imageFiles([selected])).files[selected], fixtureImage);
+  const mobile = await session.browse({ operation: 'open', viewport: { width: 390, height: 844 },
+    actions: [{ action: 'inspect', selector: '#selected' }, { action: 'screenshot' }] });
+  assert.equal(mobile.status, 'passed', JSON.stringify(mobile));
+  assert.deepEqual(mobile.steps[0].geometry[0].image,
+    { source: selected, loaded: true, complete: true, naturalWidth: 8, naturalHeight: 8 });
 });

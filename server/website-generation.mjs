@@ -86,6 +86,7 @@ export function createWebsiteGenerator({
         messageId +
         "/artifacts/" +
         artifactId;
+      const vision = supportsImageInput(model.model, model.imageInput);
       const output = await runWebAgent({
         taskId: messageId,
         baseRevision: item.active_revision,
@@ -110,16 +111,13 @@ export function createWebsiteGenerator({
               onActivity("正在第 " + attempt + " 次重试模型请求…", reason),
           );
         },
-        reviewScreenshot(messages, toolSignal) {
-          if (!supportsImageInput(model.model, model.imageInput)) {
-            throw new PublicError(422, "当前模型不支持原生读图。请使用支持图片输入的模型完成截图审查。");
-          }
+        reviewScreenshot: vision ? (messages, toolSignal) => {
           setProgress("正在读取浏览器截图…");
           return retryModelCompletion(completion, model, messages, 2048, {
             signal: toolSignal,
             stream: true,
           });
-        },
+        } : undefined,
         openWorkspace:
           openWebWorkspace &&
           ((toolSignal, options) =>
@@ -285,7 +283,7 @@ export function createWebsiteGenerator({
         webPages,
         attachments,
         memory,
-        vision: supportsImageInput(model.model, model.imageInput),
+        vision,
       });
       flushReasoning();
       if (output.revision) return;

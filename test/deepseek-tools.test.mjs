@@ -5,6 +5,7 @@ import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import { createCanvas } from '@napi-rs/canvas';
 import { chatCompletion } from '../server/models.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
@@ -124,31 +125,45 @@ test('building searches pass more than eight queries without adding domain restr
   assert.match(JSON.parse(await search({ query: '素材 0' })).error, /已经搜过/);
 });
 
-test('Web Agent prompts for domestic sources and sends public asset downloads to Shell', async t => {
+test('Web Agent downloads and views a candidate in one tool call, then removes a rejected image', async t => {
   const files = { 'index.html': '<h1>Ready</h1>', 'server.js': 'function handle() {}' };
-  const commands = [];
+  const candidate = 'images/candidate.png';
+  const image = createCanvas(8, 8).toBuffer('image/png');
+  const downloads = [{ url: 'https://example.com/image.png', path: candidate }];
+  let current = files;
+  const writes = [];
   let turn = 0;
-  const command = 'mkdir -p images && curl --fail -o images/image.jpg "https://example.com/image.jpg"';
   const result = await runWebAgent({
-    taskId: 'domestic-assets', prompt: '准备一张配图', files, signal: t.signal, saveCheckpoint() {},
+    taskId: 'visual-assets', prompt: '准备一张配图', files, signal: t.signal, vision: true, saveCheckpoint() {},
     openWorkspace: () => ({
       ready: async () => ({ status: 'passed' }),
-      snapshot: async () => ({ status: 'passed', files }),
-      runCommand: async command => { commands.push(command); return { status: 'passed', exitCode: 0 }; },
+      snapshot: async () => ({ status: 'passed', files: current }),
+      applySource: async input => {
+        writes.push(input);
+        current = input.downloads ? { ...files, [candidate]: image } : files;
+        return { status: 'passed', files: [candidate] };
+      },
+      imageFiles: async () => ({ status: 'passed', files: { [candidate]: image } }),
       async stop() {}, async remove() {},
     }),
     complete(messages) {
-      if (turn++ === 0) {
-        assert.match(messages[0].content, /用 search_web 优先搜索国内网站上的公开素材/);
-        assert.match(messages[0].content, /图片来源不需要核对，也不影响验收或交付/);
-        return { message: toolCall('run_command', { command }) };
+      switch (turn++) {
+        case 0:
+          assert.match(messages[0].content, /连续两轮没有合适素材时，停止重复搜索/);
+          return { message: toolCall('workspace_files', { operation: 'write', downloads, view: [candidate] }) };
+        case 1: {
+          const tool = JSON.parse(messages.findLast(message => message.role === 'tool').content);
+          assert.equal(tool.status, 'passed');
+          assert.equal(tool.viewedFiles[0].path, candidate);
+          assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
+          return { message: toolCall('workspace_files', { operation: 'write', changes: { [candidate]: null } }) };
+        }
+        default: return { message: { content: '未找到合适素材。' } };
       }
-      assert.equal(JSON.parse(messages.at(-1).content).status, 'passed');
-      return { message: { content: '已下载素材。' } };
     },
   });
-  assert.deepEqual(commands, [command]);
-  assert.equal(result.summary, '已下载素材。');
+  assert.deepEqual(writes, [{ downloads }, { changes: { [candidate]: null } }]);
+  assert.equal(result.summary, '未找到合适素材。');
 });
 
 test('Web Agent sends the unified strict workspace tool to DeepSeek beta and preserves read defaults', async t => {
@@ -213,9 +228,10 @@ test('DeepSeek strict workspace writes preserve deletion and binary moves, and c
       assert.deepEqual(changes.items.required, ['path', 'content']);
       assert.equal(changes.items.additionalProperties, false);
       assert.ok(write.required.includes('downloads'));
+      assert.ok(write.required.includes('read') && write.required.includes('view'));
       return toolCall('workspace_files', { request: { operation: 'write', downloads: null, edits: null, transfers: [transfer], changes: [
         { path: 'app.css', content: '.grid {}' }, { path: 'old.css', content: null },
-      ] } });
+      ], read: { paths: ['app.css'], reads: null, search: null, refresh: null }, view: ['images/bg.jpg'] } });
     }
     if (url.hostname === 'api.deepseek.com') assert.equal(body.tools, undefined);
     else assert.deepEqual(body.tools, [workspaceFilesTool]);
@@ -223,7 +239,9 @@ test('DeepSeek strict workspace writes preserve deletion and binary moves, and c
   });
   const edited = await chatCompletion(official, messages, 1000, { strictTools: true, tools: [workspaceFilesTool] });
   const args = JSON.parse(edited.message.tool_calls[0].function.arguments);
-  assert.deepEqual(args, { operation: 'write', transfers: [transfer], changes: { 'app.css': '.grid {}', 'old.css': null } });
+  assert.deepEqual(args, { operation: 'write', transfers: [transfer], changes: { 'app.css': '.grid {}', 'old.css': null },
+    read: { paths: ['app.css'] }, view: ['images/bg.jpg'] });
+  assert.deepEqual(workspaceFileRequest(args).read, { paths: ['app.css'] });
   const old = { 'app.css': '.old {}', 'old.css': 'body {}', 'images/candidate.jpg': bitmap };
   assert.deepEqual({ ...applySourceEdits(old, workspaceFileRequest(args).options) },
     { ...args.changes, 'images/bg.jpg': bitmap, 'images/candidate.jpg': null });

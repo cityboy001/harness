@@ -50,12 +50,12 @@ function commandRequestSchema({ properties }) {
 }
 
 function workspaceRequestSchema({ properties }) {
-  const { paths, search, reads, refresh, changes, edits, transfers, downloads } = properties;
+  const { paths, search, reads, refresh, changes, edits, transfers, downloads, read, view } = properties;
   const mode = (operation, fields, required = []) => strictSchema({ type: 'object', required: ['operation', ...required],
     properties: { operation: { type: 'string', enum: [operation] }, ...fields } });
   return strictObject({ request: { anyOf: [
     mode('read', { paths, search, reads, refresh }),
-    mode('write', { changes, edits, transfers, downloads }),
+    mode('write', { changes, edits, transfers, downloads, read, view }),
     mode('view', { paths }, ['paths']),
   ] } });
 }
@@ -73,7 +73,7 @@ export function deepSeekStrictTools(tools) {
 
 export function deepSeekStrictMessages(messages, tools) {
   const note = strictToolInstruction + (tools.some(tool => tool.function.name === 'workspace_files')
-    ? '\nworkspace_files 的参数整体放进 request。查图用 {"request":{"operation":"view","paths":["images/bg.jpg"]}}。write 用 downloads 提交 url 和 path，直接下载到项目。changes 是 [{"path":"app.css","content":"body { margin: 0; }"}] 一类数组；删除文件时 content 填 null。复制或移动用 transfers，未使用的写入字段填 null。'
+    ? '\nworkspace_files 的参数整体放进 request。下载候选并在同一次调用看图：{"request":{"operation":"write","downloads":[{"url":"https://example.com/bg.webp","path":"images/candidate.webp"}],"view":["images/candidate.webp"],"changes":null,"edits":null,"transfers":null,"read":null}}。选定后用 transfers 移动、edits 更新引用、changes 删除其他候选。changes 是 [{"path":"images/rejected.webp","content":null}] 一类数组。write.read 可查询更新后的文件；未使用的可选字段填 null。不要把同一路径同时填成删除目标和传送目标。'
     : '') + (tools.some(tool => tool.function.name === 'run_command')
     ? '\n严格模式下，run_command 的参数整体放进 request。普通 Shell 示例 {"request":{"verification":"shell","command":"pwd","timeoutMs":null}}。后端首次用 {"request":{"verification":"backend","regression":{"script":"Node.js 断言脚本"}}}，仅在已有回归脚本时用 script:null 复用。浏览器验收使用 request.verification=browser、request.checks 和可选的 request.deliverSummary。'
     : '');

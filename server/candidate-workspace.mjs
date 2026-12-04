@@ -154,23 +154,58 @@ async function writeProjectFile(root, name, content) {
   }
 }
 
+function downloadedImageFormat(bytes) {
+  const header = bytes.toString('latin1', 0, 32);
+  if (header.startsWith('\x89PNG\r\n\x1a\n')) return 'png';
+  if (header.startsWith('\xff\xd8\xff')) return 'jpg';
+  if (/^GIF8[79]a/.test(header)) return 'gif';
+  if (header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP') return 'webp';
+  if (header.startsWith('BM')) return 'bmp';
+  if (header.startsWith('\x00\x00\x01\x00')) return 'ico';
+  if (header.slice(4, 8) === 'ftyp' && /^avi[fs]$/.test(header.slice(8, 12))) return 'avif';
+  return null;
+}
+
 async function downloadProjectFile({ url, path }) {
   const text = textProjectFile.test(path);
   const limit = text ? maxFullSourceBytes : maxWorkspaceSourceBytes;
-  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
-  if (!response.ok || Number(response.headers.get('content-length')) > limit) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(path + (response.ok ? ' 超过单文件大小限制。' : ' 下载失败，HTTP ' + response.status + '。'));
-  }
   const chunks = [];
   let size = 0;
-  for await (const chunk of response.body ?? []) {
-    size += chunk.length;
-    if (size > limit) throw new Error(path + ' 超过单文件大小限制。');
-    chunks.push(chunk);
+  const signal = AbortSignal.timeout(20000);
+  const failure = reason => new Error(path + ' 下载失败：' + reason);
+  try {
+    const response = await fetch(url, { signal });
+    if (!response.ok || Number(response.headers.get('content-length')) > limit) {
+      await response.body?.cancel().catch(() => {});
+      throw failure(response.ok ? '超过单文件大小限制。' : 'HTTP ' + response.status + '。');
+    }
+    for await (const chunk of response.body ?? []) {
+      size += chunk.length;
+      if (size > limit) throw failure('超过单文件大小限制。');
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    if (error.message.startsWith(path + ' 下载失败：')) throw error;
+    throw failure(signal.aborted ? '连接或读取超时。' : '连接失败或响应中断，请检查素材链接。');
   }
+  if (!size) throw failure('服务器返回空文件。');
   const bytes = Buffer.concat(chunks, size);
-  return [path, text ? utf8.decode(bytes) : bytes];
+  const extension = path.split('.').at(-1).toLowerCase();
+  const mime = projectFileMime(path);
+  if (mime.startsWith('image/')) {
+    const format = downloadedImageFormat(bytes);
+    const expected = extension === 'jpeg' ? 'jpg' : extension;
+    if (format !== expected) throw failure(format
+      ? '图像格式是 ' + format + '，与目标扩展名 .' + extension + ' 不匹配。'
+      : '响应不是有效的图片，链接可能指向网页。');
+  }
+  if (!text) return [path, bytes];
+  let content;
+  try { content = utf8.decode(bytes); } catch { throw failure('响应不是有效的 UTF-8 文本。'); }
+  if (extension === 'svg' && !/^\s*(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE svg[^>]*>\s*)*<svg[\s>]/i.test(content)) {
+    throw failure('响应不是 SVG 文件，链接可能指向网页。');
+  }
+  return [path, content];
 }
 
 async function startListening(server) {
@@ -585,7 +620,10 @@ export async function createCandidateWorkspace(
       async applySource(input) {
         validateSourceEditShape(input);
         const previous = await snapshotFiles();
-        const downloads = new Map(await Promise.all((input.downloads ?? []).map(downloadProjectFile)));
+        const attempts = await Promise.allSettled((input.downloads ?? []).map(downloadProjectFile));
+        const errors = attempts.filter(result => result.status === "rejected");
+        if (errors.length) throw new Error(errors.map(result => result.reason.message).join("\n") + "\n本批未写入。");
+        const downloads = new Map(attempts.map(result => result.value));
         const diff = applySourceEdits(previous, input, downloads);
         const written = [];
         try {
