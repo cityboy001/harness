@@ -135,10 +135,8 @@ const instruction = `按用户需求开发可独立运行的网站。答复、�
  项目必须有 index.html 和 server.js。文本提交可用 HTML、CSS、JS、JSON 或 SVG 等。已有候选时，可用 run_command 把二进制直接写到项目目录，再用 stage_changes 的 workspacePaths 保存。页面在 HTML 或 CSS 中用相对路径引用图片。
  ${projectFileSizeInstructions}
  使用原生 HTML、CSS、JS，通过 src 引用脚本，用 JS 处理事件，链接使用相对路径。
- 预览在沙箱 iframe 中运行。项目导航使用 detail.html?id=123 等相对链接，不得使用建站工作台的绝对地址。
- 在目标页通过 new URLSearchParams(window.previewLocation?.search ?? window.location.search) 获取参数。
- 预览中程序化导航使用 window.previewLocation.navigate('orders.html')，预览外回退到普通页面导航。
- 预览参数不能只通过 location.search 读取。购物车等需要跨预览页面的浏览器状态使用 (window.previewStorage ?? window.localStorage)。
+ 项目以普通 HTTP 网站方式运行。用 detail.html?id=123 等相对链接跳转，用 URLSearchParams(location.search) 读取参数，程序化跳转用 location.assign()。
+ 购物车等需要跨页面的浏览器状态可用 localStorage。兼容旧版工作台沙箱时，可使用已有的 previewLocation 和 previewStorage。
  预览存储仅限当前预览，关闭时重置。需要持久化的记录用项目 API 和 SQLite。
  ${previewApiInstructions}
  每次 setup 或请求最多进行 40 次 SQLite 操作，每条记录最多 8192 字节。

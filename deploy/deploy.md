@@ -10,23 +10,33 @@
 | 环境配置 | `/etc/ai-site-builder/app.env` |
 | 应用监听 | `http://127.0.0.1:3127/builder/` |
 | 持久数据 | `/var/lib/ai-site-builder` |
-| SQLite 快照 | `/var/backups/ai-site-builder`，由 `ai-site-builder-backup.timer` 每天运行 |
+| SQLite 和项目文件备份 | `/var/backups/ai-site-builder`，由 `ai-site-builder-backup.timer` 每天运行，保留最近两份快照 |
 
 ## 脚本发布
 
-在仓库根目录运行。需要 Python 3.11 或更新版本、Paramiko、本机 Chromium，以及已核验并写入 SSH `known_hosts` 的服务器公钥。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
+在仓库根目录运行。需要 Node.js 24.15.0 或更新版本、OpenSSH 的 `ssh-keygen`、本机 Chromium，以及已核验并写入 `~/.ssh/known_hosts` 的服务器公钥。首次使用或发布工具锁文件更新后，先运行 `npm ci --prefix deploy`。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
 
 ```powershell
-python deploy/deploy.py
+node deploy/deploy.mjs
 ```
+
+### 独立预览域名
+
+设置 `PREVIEW_ORIGIN=https://preview.example.com` 启用 iframe 直连。给 `*.preview.example.com` 配置泛域名 DNS 和 TLS 证书，把该域名的请求转发到 `127.0.0.1:3128`，并用 `proxy_set_header Host $http_host;` 保留原始 Host。监听端口可通过 `NATIVE_PREVIEW_PORT` 配置。工作台保持自己的域名和代理规则。预览域名的访问日志应省略带会话标识的完整 Host。
+
+每次打开预览时，工作台为当前版本或草稿签发独立的预览地址。浏览器直接请求 `index.html`、它引用的静态文件和本项目的 `/api/`。本地验收可设置 `BUILDER_TEST_CHROMIUM` 后运行 `node --test test/native-preview.test.mjs`。
+
+Agent 任务容器与正式浏览器验收都从本机 HTTP 服务直接打开项目文档。容器中的 `$PROJECT_URL` 指向项目入口页，Playwright/CDP 在主文档操作。页面链接、脚本、样式和 `/api/` 由浏览器按普通 HTTP 规则处理。
 
 SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>` 指定源地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
 
 脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
 
+发布通过公网验收后，应用目录只保留最近两次已验证发布各自的 `.release-<发布编号>` 和 `.rollback-<发布编号>` 目录。前者是该次发布的解包和验收文件，后者是发布前用于恢复的应用快照。
+
 发布脚本同时更新浏览器验收镜像 `ai-site-builder-browser:1` 和真实预览镜像 `ai-site-builder-preview:1`，并在真实预览镜像内加载超过 24 KB 的后端、执行请求。只同步宿主机 `server/guest.mjs` 或只重建浏览器镜像不会更新真实预览沙箱。两种镜像均保留本次发布前的 rollback 标签，自动回滚时与应用一起恢复。
 
-建站任务的宿主服务和浏览器镜像需一起发布，两端按相同协议传输项目文件。新版的项目二进制文件随版本保存在 `platform.sqlite` 的 BLOB 表中，由原数据库备份覆盖。新版服务可以读取历史版本，并在继续旧任务时转换任务卷中的旧位图文件。含新式二进制文件的版本需要支持该存储格式的服务才能完整预览。
+建站任务的宿主服务和浏览器镜像需一起发布。项目源码和静态资源保存在持久数据目录的 `project-files/<项目 ID>/` 下，发布版本与 Agent 草稿使用各自的快照。SQLite 保存版本引用和业务数据。首次启动会迁移旧版的文本清单与 BLOB。预览按路径读取单个文件，Agent 容器从同一快照取得原始文件。备份与恢复需要同时包含 `platform.sqlite` 和同一快照中的 `project-files/`。
 
 新版建站任务使用 `/usr/local/sbin/ai-site-builder-browser-test` 启动器。发布前需用仓库的 `deploy/browser-test-launcher` 更新启动器（root 所有，0755），并安装 `deploy/sudoers` 中的对应规则。已有浏览器基础镜像若没有 Git 或 curl，使用 `deploy/Dockerfile.browser` 重建镜像后再执行离线发布。任务容器用 gVisor 运行，按任务 ID 挂载 Docker 卷。源码、临时 Git 和测试 SQLite 随卷保留。任务交付、只读任务完成或删除任务所属对话时清理工作区。
 
@@ -60,7 +70,7 @@ $files = git -c core.quotepath=false ls-files --cached --others --exclude-standa
 if ($LASTEXITCODE -ne 0) { throw 'git ls-files failed' }
 $files = $files | Sort-Object -Unique | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
 [IO.File]::WriteAllLines($list, [string[]]$files)
-tar -czf $archive -T $list package.json package-lock.json dist
+tar -czf $archive -T $list package.json package-lock.json dist deploy/backup.mjs deploy/prune-releases.mjs
 if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
 Remove-Item -LiteralPath $list
 $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -140,6 +150,12 @@ release='填入要撤销的发布标识'
   for part in server src test; do test -d "$previous/$part"; done
 
   sudo systemctl stop "$service"
+  if [[ -f "$app/server/project-files-rollback.mjs" && ! -f "$previous/server/project-snapshots.mjs" ]]; then
+    sudo -u ai-site-builder /usr/local/lib/ai-site-builder/node "$app/server/project-files-rollback.mjs" /var/lib/ai-site-builder
+  fi
+  if [[ -f "$previous/deploy/backup.mjs" ]]; then
+    rsync -ac -- "$previous/deploy/backup.mjs" "$app/deploy/backup.mjs"
+  fi
   sudo docker tag "ai-site-builder-browser:rollback-$release" ai-site-builder-browser:1
   sudo docker tag "ai-site-builder-preview:rollback-$release" ai-site-builder-preview:1
   for part in server src test; do
@@ -170,31 +186,11 @@ ssh -v -b 192.168.1.3 ubuntu@43.160.223.162
 scp -o BindAddress=192.168.1.3 $archive "ubuntu@43.160.223.162:builder-$release.tar.gz"
 ```
 
-原生 SSH/SCP 可用上述绑定参数；本次实际使用 Paramiko，关键是传入已绑定的 socket：
+发布入口也支持绑定源地址。遇到认证失败时，核对 `服务器登录.txt` 中的地址、用户名和密码。
 
-```python
-import socket
-import paramiko
-
-sock = socket.socket()
-sock.settimeout(20)
-sock.bind(('192.168.1.3', 0))
-client = paramiko.SSHClient()
-client.load_system_host_keys()  # 预先核对并记录服务器指纹
-try:
-    sock.connect((host, 22))
-    client.connect(
-        host, username=user, password=password,
-        sock=sock, allow_agent=False, look_for_keys=False, timeout=20,
-    )
-    # 上传：client.open_sftp().put(本地文件, 远端路径)
-    # 执行：client.exec_command('bash -c ' + shlex.quote(script))
-finally:
-    client.close()
-    sock.close()
+```powershell
+node deploy/deploy.mjs --bind-address 192.168.1.3
 ```
-
-`host`、`user`、`password` 从最新的 `服务器登录.txt` 读取，不打印或提交凭据。若出现 `Authentication failed`，重新核对登录信息；这是认证失败，与握手前断连分开处理。
 
 ### Codex 提示 `blocked by policy`
 

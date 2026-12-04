@@ -7,7 +7,6 @@ import { GenerationTimeoutError } from "./generation.mjs";
 import { runKnowledgeAgent } from "./knowledge-agent.mjs";
 import { isDeepSeek, PublicError, retryModelCompletion, supportsImageInput, UnsupportedImageInputError } from "./models.mjs";
 import { quickPptReply } from "./ppt.mjs";
-import { readBrowserFiles } from "./preview-files.mjs";
 import { readTextField } from "./request-fields.mjs";
 import { quickResearchReply } from "./research.mjs";
 import { deepSeekWebTools, readUserWebLinks } from "./web-research.mjs";
@@ -155,7 +154,7 @@ export function registerGenerationRoutes({
       if (
         !source ||
         !page.endsWith(".html") ||
-        !Object.hasOwn(readBrowserFiles(source.files), page)
+        !store.listProjectFiles(source.files).includes(page)
       ) {
         throw new PublicError(409, "引用的网页版本已更新，请重新选择。");
       }

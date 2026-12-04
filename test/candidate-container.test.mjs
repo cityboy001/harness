@@ -9,9 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCanvas } from '@napi-rs/canvas';
+import { createBrowserOperations } from '../server/browser-runner.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openStore } from '../server/storage.mjs';
+import { restoreProjectFilesToSqlite } from '../server/project-files-rollback.mjs';
 
 const inContainer = process.env.BUILDER_TEST_CANDIDATE_CONTAINER === '1';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -21,9 +23,13 @@ const runner = fileURLToPath(new URL('../server/browser-runner.mjs', import.meta
 const picture = createCanvas(10, 11).toBuffer('image/png');
 const files = {
   'assets/sample.png': picture,
-  'index.html': `<h1>Loading</h1><img id="fixture" src="assets/sample.png"><script>
-    fetch('/api/rows').then(res => res.json()).then(rows => document.querySelector('h1').textContent = rows[0].name);
+  'index.html': `<h1>Loading</h1><img id="fixture" src="assets/sample.png">
+    <a href="detail.html?id=a%2Bb#summary">Details</a><script>
+    fetch('/api/rows').then(res => res.json()).then(rows => document.querySelector('h1').textContent = rows[0]?.name ?? 'No rows');
   </script>`,
+  'detail.html': '<link rel="stylesheet" href="assets/theme.css"><h1 id="summary"></h1><script type="module" src="assets/detail.js"></script>',
+  'assets/theme.css': '#summary { color: rgb(1, 2, 3); }',
+  'assets/detail.js': 'document.querySelector("h1").textContent = new URLSearchParams(location.search).get("id")',
   'server.js': 'function handle() { return { status: 200, body: db.list("rows") }; }',
   'verify.js': `const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -53,13 +59,18 @@ async function verify(action) {
       const page = browser.contexts().flatMap(context => context.pages())
         .find(page => page.url().startsWith(process.env.PROJECT_URL));
       assert.ok(page, 'Chromium opened the candidate URL');
-      const result = page.frameLocator('#preview').getByRole('heading', {name: 'sandbox edit', exact: true});
+      const result = page.getByRole('heading', {name: 'sandbox edit', exact: true});
       await result.waitFor({timeout: 6000});
-      const image = page.frameLocator('#preview').locator('#fixture');
+      const image = page.locator('#fixture');
       assert.deepEqual(await image.evaluate(async img => {
         await img.decode();
         return [img.naturalWidth, img.naturalHeight];
       }), [10, 11]);
+      await page.getByRole('link', {name: 'Details'}).click();
+      assert.equal(page.url(), new URL('detail.html?id=a%2Bb#summary', process.env.PROJECT_URL).href);
+      const detail = page.getByRole('heading', {name: 'a+b', exact: true});
+      await detail.waitFor({timeout: 6000});
+      assert.equal(await detail.evaluate(heading => getComputedStyle(heading).color), 'rgb(1, 2, 3)');
     } finally {
       await browser.close();
     }
@@ -69,6 +80,29 @@ async function verify(action) {
 }
 verify(process.argv[2]).catch(error => { console.error(error); process.exitCode = 1; });`
 };
+
+test('Agent browser operations follow native links and report the destination document', {
+  skip: !chromium, timeout: 15000
+}, async t => {
+  const workspace = await createCandidateWorkspace({ files });
+  const operations = createBrowserOperations(workspace, { executablePath: chromium });
+  t.after(async () => {
+    await operations.close();
+    await workspace.close();
+  });
+  const opened = await operations.browse({ operation: 'open' });
+  assert.equal(opened.status, 'passed', JSON.stringify(opened));
+  const { tabId, id: documentId } = opened.browserPage.current;
+  const navigated = await operations.browse({ operation: 'act', tabId, documentId, actions: [
+    { action: 'click', selector: 'a' },
+    { action: 'inspect', selector: '#summary' }
+  ] });
+  assert.equal(navigated.status, 'passed', JSON.stringify(navigated));
+  assert.match(navigated.steps[1].dom, /a\+b/);
+  assert.equal(navigated.browserPage.current.page, 'detail.html');
+  assert.equal(navigated.browserPage.current.search, '?id=a%2Bb');
+  assert.notEqual(navigated.browserPage.current.id, documentId);
+});
 
 test('legacy bitmap versions and workspaces reopen as native files', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'builder-legacy-bitmap-'));
@@ -90,6 +124,84 @@ test('legacy bitmap versions and workspaces reopen as native files', async t => 
     assert.deepEqual(await readFile(join(root, path)), picture);
   } finally {
     await reopened.close();
+  }
+});
+
+test('existing SQLite revisions and drafts migrate to files and can be restored for rollback', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'builder-project-file-migration-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  const project = '1'.repeat(32), revision = '2'.repeat(32), message = '3'.repeat(32), draft = '4'.repeat(32);
+  const imagePath = 'images/example.png';
+  const source = '<h1>Published</h1>';
+  const candidate = '<h1>Draft</h1>';
+  const manifest = html => JSON.stringify({ 'index.html': html, 'server.js': files['server.js'], [imagePath]: { bytes: picture.length } });
+  let store = openStore(directory);
+  try {
+    store.run('INSERT INTO users (id,name,password) VALUES (?,?,?)', 'owner', 'owner', 'fixture');
+    store.run('INSERT INTO projects (id,user_id,name,updated,active_revision) VALUES (?,?,?,?,?)', project, 'owner', 'project', 0, revision);
+    store.run('INSERT INTO revisions VALUES (?,?,?,?)', revision, project, 1, manifest(source));
+    store.run(`INSERT INTO messages (id,project_id,prompt,model_id,model_name,state,created)
+      VALUES (?,?,?,?,?,?,?)`, message, project, 'prompt', 'fixture', 'fixture', 'failed', 0);
+    store.run('INSERT INTO generation_runs (message_id,base_revision,draft_id,draft_files) VALUES (?,?,?,?)',
+      message, revision, draft, manifest(candidate));
+    store.run('INSERT INTO revision_binary_files VALUES (?,?,?)', revision, imagePath, picture);
+    store.run('INSERT INTO draft_binary_files VALUES (?,?,?,?)', message, draft, imagePath, picture);
+  } finally {
+    store.db.close();
+  }
+
+  const publishedRef = 'fs:' + project + '/revisions/' + revision;
+  const draftRef = 'fs:' + project + '/drafts/' + message + '/' + draft;
+  function checkReferences() {
+    assert.equal(store.get('SELECT files FROM revisions WHERE id = ?', revision).files, publishedRef);
+    assert.equal(store.get('SELECT draft_files FROM generation_runs WHERE message_id = ?', message).draft_files, draftRef);
+    assert.equal(store.get('SELECT count(*) AS total FROM revision_binary_files').total, 0);
+    assert.equal(store.get('SELECT count(*) AS total FROM draft_binary_files').total, 0);
+  }
+  store = openStore(directory);
+  try {
+    checkReferences();
+    assert.deepEqual(store.readRevisionFiles({ id: revision, files: publishedRef })[imagePath], picture);
+    assert.deepEqual(store.readDraftFiles(message, draft, draftRef)[imagePath], picture);
+    assert.equal(await store.readPreviewFile({ id: revision, files: publishedRef }, 'index.html'), source);
+    assert.equal(await readFile(join(directory, 'project-files', draftRef.slice(3), 'index.html'), 'utf8'), candidate);
+    assert.equal(await store.readPreviewFile({ id: revision, files: publishedRef }, '../credential.key'), null);
+  } finally {
+    store.db.close();
+  }
+
+  const { captureBackup } = await import('../deploy/backup.mjs');
+  const previewDir = join(directory, 'previews', revision);
+  await mkdir(previewDir, { recursive: true });
+  const previewDb = new DatabaseSync(join(previewDir, 'data.sqlite'));
+  previewDb.exec('CREATE TABLE fixture (value INTEGER)');
+  previewDb.close();
+  const backupDir = join(directory, 'backup');
+  await mkdir(backupDir);
+  await captureBackup(directory, backupDir);
+  const restored = openStore(backupDir);
+  try {
+    assert.deepEqual(restored.readRevisionFiles({ id: revision, files: publishedRef })[imagePath], picture);
+    assert.deepEqual(restored.readDraftFiles(message, draft, draftRef)[imagePath], picture);
+  } finally {
+    restored.db.close();
+  }
+
+  restoreProjectFilesToSqlite(directory);
+  const oldDatabase = new DatabaseSync(join(directory, 'platform.sqlite'), { readOnly: true });
+  try {
+    assert.deepEqual(JSON.parse(oldDatabase.prepare('SELECT files FROM revisions WHERE id = ?').get(revision).files), JSON.parse(manifest(source)));
+    assert.deepEqual(JSON.parse(oldDatabase.prepare('SELECT draft_files FROM generation_runs WHERE message_id = ?').get(message).draft_files), JSON.parse(manifest(candidate)));
+    assert.deepEqual(Buffer.from(oldDatabase.prepare('SELECT data FROM revision_binary_files').get().data), picture);
+    assert.deepEqual(Buffer.from(oldDatabase.prepare('SELECT data FROM draft_binary_files').get().data), picture);
+  } finally {
+    oldDatabase.close();
+  }
+  store = openStore(directory);
+  try {
+    checkReferences();
+  } finally {
+    store.db.close();
   }
 });
 

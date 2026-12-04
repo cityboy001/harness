@@ -267,12 +267,46 @@ export function createPreviewDocument({ allowExternalImages = false } = {}) {
 }
 
 export function previewSiteBridge({ root, path, origin, references }, installStorage, installReference) {
-  const { port1: port, port2 } = new MessageChannel();
-  let initial;
-  try { initial = JSON.parse(window.name); } catch { /* Direct navigation has no saved state. */ }
-  window.name = '';
-  installStorage(port, initial);
-  parent.postMessage({ type: 'builder-preview-site', root }, origin, [port2]);
+  let port;
+  const pending = new Map();
+  const bridge = { postMessage: data => port.postMessage(data) };
+  function connect() {
+    port?.close();
+    const { port1, port2 } = new MessageChannel();
+    port = port1;
+    port.onmessage = ({ data }) => {
+      const resolve = pending.get(data.id);
+      if (!resolve) return;
+      pending.delete(data.id);
+      resolve(new Response([204, 205, 304].includes(data.status) ? null : JSON.stringify(data.body), {
+        status: data.status, headers: { 'content-type': 'application/json' }
+      }));
+    };
+    parent.postMessage({ type: 'builder-preview-site', root, page: path }, origin, [port2]);
+  }
+  connect();
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) {
+      for (const resolve of pending.values()) resolve(new Response(null, { status: 409 }));
+      pending.clear();
+      connect();
+    }
+  });
+
+  const saved = Object.create(null);
+  try {
+    const previous = window.name.length <= 2000000 && JSON.parse(window.name);
+    if (previous?.root === root) {
+      for (const [key, value] of Object.entries(previous.storage ?? {}).slice(0, 12)) {
+        if (key.length <= 100 && typeof value === 'string' && value.length <= 24000) saved[key] = value;
+      }
+    }
+  } catch { /* Direct navigation starts without saved state. */ }
+  installStorage({ postMessage({ key, value }) {
+    if (value === null) delete saved[key];
+    else saved[key] = value;
+    window.name = JSON.stringify({ root, storage: saved });
+  } }, saved);
 
   const site = new URL(root, origin);
   const projectUrl = (value) => {
@@ -290,30 +324,22 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
     if (!url) return;
     let page;
     try { page = decodeURIComponent(url.pathname.slice(root.length)); } catch { return; }
-    if (page.endsWith('.html')) port.postMessage({ type: 'navigate', page, search: url.search, hash: url.hash });
+    if (page.endsWith('.html')) location.assign(url.href);
   }
   window.previewLocation = Object.freeze({ pathname: '/' + path, search: location.search, navigate });
   document.addEventListener('click', event => {
-    const link = event.target?.closest?.('a');
-    const href = link?.getAttribute('href');
-    if (!href || href.startsWith('#')) return;
-    event.preventDefault();
-    navigate(href);
+    const link = event.target?.closest?.('a[href], area[href]');
+    if (!link) return;
+    const href = link.getAttribute('href');
+    const url = projectUrl(href);
+    if (!url) event.preventDefault();
+    else if (new URL(href, location.href).href !== url.href) link.setAttribute('href', url.href);
   }, true);
   document.addEventListener('submit', event => event.preventDefault());
-  if (references) document.addEventListener('DOMContentLoaded', () => installReference(port), { once: true });
+  if (references) document.addEventListener('DOMContentLoaded', () => installReference(bridge), { once: true });
 
   const nativeFetch = window.fetch.bind(window);
   let sequence = 0;
-  const pending = new Map();
-  port.onmessage = ({ data }) => {
-    if (!pending.has(data.id)) return;
-    const resolve = pending.get(data.id);
-    pending.delete(data.id);
-    resolve(new Response([204, 205, 304].includes(data.status) ? null : JSON.stringify(data.body), {
-      status: data.status, headers: { 'content-type': 'application/json' }
-    }));
-  };
   window.fetch = async (input, options) => {
     const address = input instanceof Request ? input.url : String(input);
     const url = projectUrl(address);

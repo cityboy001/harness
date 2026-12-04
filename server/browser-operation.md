@@ -42,7 +42,7 @@
 
 | action | 参数与结果 |
 | --- | --- |
-| inspect | `selector` 可选，默认 `body`。返回 `matchCount`、DOM 的可访问性摘要 `dom`、有限 HTML 样本 `html`、`controls` 和元素几何信息。零匹配会返回 `matchCount:0`。直接选中 `img` 时，`geometry[].image` 提供项目内素材路径 `source`、是否成功解码的 `loaded` 和原始尺寸。 |
+| inspect | `selector` 可选，默认 `body`。返回 `matchCount`、DOM 的可访问性摘要 `dom`、有限 HTML 样本 `html`、`controls` 和元素几何信息。需要排查白屏时查看 opacity、hiddenAncestor、coveredBy 和 transition。零匹配会返回 `matchCount:0`。直接选中 `img` 时，`geometry[].image` 提供项目内素材路径 `source`、是否成功解码的 `loaded` 和原始尺寸。 |
 | screenshot | `selector` 可选。默认截当前视口，指定时截取唯一元素。每次最多两张。`artifacts` 中有对应截图文件，支持图片输入的模型会同时收到图片。 |
 | click | `selector` 必填，匹配唯一可操作元素。点击链接后从 `browserPage.current` 读取实际地址。 |
 | fill | `selector` 和字符串 `value` 必填，空字符串清空输入。隐藏面板里的控件先用 `click` 打开。 |
@@ -55,7 +55,7 @@
 
 更换图片后优先在已有标签页用 `act` 检查目标元素并截图。有新视口需要核对时用 `open`。如果使用 `img`，检查 `image.source` 是新的项目路径或 HTTPS 地址，且 `image.loaded` 为 true；若 `image.complete` 为 false，先再次观察。CSS 背景或内联 SVG 用实际应用背景的元素和页面截图核对效果。显式要求使用 HTTPS 链接时，先用任务浏览器确认外图实际加载并符合主题，再用离线正式验收检查图片元素的 HTTPS `src`、页面布局和关键控件。离线验收无法证明外图已加载。验收通过后提交交付，不要再替换已经确认的图。
 
-需要看单张候选图时，用 `workspace_files` 的 `view` 按项目路径读图。下载、重命名或删除候选图都在项目目录完成。若验收中执行了 `screenshot`，先查看读图结果，再决定继续修改还是用 `deliver_changes` 交付。
+需要看单张候选图时，用 `workspace_files` 的 `view` 按项目路径读图。下载、重命名或删除候选图都在项目目录完成。若验收中执行了 `screenshot`，先查看 visualReview.status。failed 时检查目标及祖先的透明度、过渡或遮挡；insufficient 时补拍目标状态；passed 后结合正式断言，再用 `deliver_changes` 交付。
 
 需要正式诊断或交付验收时，用 `run_command` 的 `checks`。每次在新页面和独立测试数据库副本上运行，至少包含一个 `assert_text`、`assert_value`、`assert_count` 或 `assert_layout`。把场景所需的准备动作和断言一起提交。交付使用通过的断言调用所返回的 `evidenceCallIds`。
 

@@ -1,3 +1,4 @@
+import { parseToolJson } from './tool-json.mjs';
 import { chooseMode, createPlan, planTools } from './agent-plan.mjs';
 import { createAgent, createMiddleware, ToolInvocationError } from 'langchain';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
@@ -179,16 +180,11 @@ export async function runReAct({ messages, definitions, handlers, completion, si
             (name === 'submit_patch' ? '请用局部 edits 减小补丁大小。'
               : '修改文件时使用局部 edits，或分批调用 stage_changes 并传入上次保存的候选 ID。'));
         } else {
-          try { args = JSON.parse(payload); } catch {
-            // Recover only an extra closing brace after a complete stage_changes object.
-            if (name === 'stage_changes' && typeof raw === 'string' && raw.trimEnd().endsWith('}')) {
-              const trimmed = raw.trimEnd().slice(0, -1);
-              try {
-                args = JSON.parse(trimmed);
-                payload = trimmed;
-              } catch { /* Return the normal argument error. */ }
-            }
-          }
+          try {
+            const parsed = parseToolJson(payload, name === 'stage_changes');
+            args = parsed.input;
+            if (parsed.argumentRepair) payload = JSON.stringify(args);
+          } catch { /* Return the normal argument error. */ }
           if (!args || typeof args !== 'object' || Array.isArray(args)) toolErrors.set(call.id, name === 'stage_changes'
             ? 'stage_changes 参数必须是一个完整的 JSON 对象。请检查引号、换行转义和括号。'
             : '工具参数必须是有效的 JSON 对象。');

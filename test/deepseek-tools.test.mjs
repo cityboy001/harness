@@ -8,6 +8,7 @@ import test from 'node:test';
 import { chatCompletion } from '../server/models.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
+import { browserOperationTool, validateBrowserOperation } from '../server/browser-operation.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { createWebResearchTools } from '../server/web-research.mjs';
 import { applySourceEdits, inspectWorkspaceSource, workspaceFileRequest, workspaceFilesTool } from '../server/workspace-source.mjs';
@@ -61,6 +62,48 @@ test('run_command strict schema makes Shell, backend regression and browser chec
     assert.deepEqual(JSON.parse(call.function.arguments), args);
     assert.equal(validateCommand(args).verification, args.verification);
   }
+});
+
+test('browser tool branches constrain operation fields and strip only optional strict nulls', () => {
+  const schema = deepSeekStrictTools([browserOperationTool])[0].function.parameters;
+  const act = schema.properties.request.anyOf.find(branch => branch.properties.operation.enum[0] === 'act');
+  assert.deepEqual(Object.keys(act.properties), ['operation', 'tabId', 'documentId', 'actions']);
+  const click = act.properties.actions.items.anyOf.find(branch => branch.properties.action.enum[0] === 'click');
+  assert.deepEqual(Object.keys(click.properties), ['action', 'selector']);
+  const calls = toolCall('browser_operate', { request: { operation: 'act', tabId: 'tab', documentId: null,
+    actions: [{ action: 'click', selector: '#add' }, { action: 'screenshot', selector: null }] } }).tool_calls;
+  const [decoded] = decodeDeepSeekStrictCalls(calls, [browserOperationTool]);
+  const args = JSON.parse(decoded.function.arguments);
+  assert.equal(args.documentId, undefined);
+  assert.equal(args.actions[1].selector, undefined);
+  assert.equal(validateBrowserOperation(args).actions[0].selector, '#add');
+  assert.throws(() => validateBrowserOperation({ ...args, page: 'other.html' }));
+});
+
+test('browser acceptance uses action-specific strict arguments and repairs only one extra final brace', () => {
+  const schema = deepSeekStrictTools([runCommandTool])[0].function.parameters;
+  const browser = schema.properties.request.anyOf.find(branch => branch.properties.verification.enum[0] === 'browser');
+  const actions = browser.properties.checks.properties.actions.items.anyOf;
+  const click = actions.find(action => action.properties.action.enum[0] === 'click');
+  assert.deepEqual(Object.keys(click.properties), ['action', 'selector']);
+  const [base] = toolCall('run_command', { request: { verification: 'browser', checks: {
+    actions: [{ action: 'click', selector: '#add' },
+      { action: 'assert_count', selector: '#modal', minCount: 1, maxCount: null, acceptanceId: null, precondition: null }]
+  }, deliverSummary: null } }).tool_calls;
+  const raw = base.function.arguments;
+  function decode(argumentsText, extra) {
+    return decodeDeepSeekStrictCalls([{ ...base, ...extra, function: { ...base.function, arguments: argumentsText } }], [runCommandTool])[0];
+  }
+  const corrected = decode(raw + '}');
+  assert.equal(corrected.argumentRepair, 'extra_closing_brace');
+  assert.equal(corrected.originalArguments, raw + '}');
+  const args = JSON.parse(corrected.function.arguments);
+  assert.deepEqual(args.checks.actions[1], { action: 'assert_count', selector: '#modal', minCount: 1 });
+  assert.equal(validateCommand(args).steps.length, 2);
+  for (const malformed of [raw + '}}', raw.slice(0, -1), raw + '{}']) {
+    assert.equal(decode(malformed).argumentRepair, undefined);
+  }
+  assert.equal(decode(raw + '}', { argumentOverflow: true }).argumentRepair, undefined);
 });
 
 test('building searches pass more than eight queries without adding domain restrictions', async () => {

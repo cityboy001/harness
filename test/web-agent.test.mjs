@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -17,7 +17,7 @@ import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { readCompletionStream } from '../server/models.mjs';
-import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection } from '../server/workspace-source.mjs';
+import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection, workspaceSourceDigest } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -485,7 +485,7 @@ test('browser operations export screenshots in one call and exclude them from de
     },
     reviewScreenshot(messages) {
       assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,image');
-      return answer(JSON.stringify({ passed: true, reason: '截图中显示 Notes 标题。' }));
+      return answer(JSON.stringify({ status: 'passed', reason: '截图中显示 Notes 标题。' }));
     },
     complete(messages) {
       if (!turn++) return call('browser_operate', { operation: 'open', actions });
@@ -818,7 +818,7 @@ test('resuming a draft exposes bitmap metadata and sends screenshots only throug
     openWorkspace(_signal, { reopen }) { assert.equal(reopen, true); return workspace; },
     reviewScreenshot(messages) {
       assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,' + bitmap);
-      return answer(JSON.stringify({ passed: true, reason: '已查看背景。' }));
+      return answer(JSON.stringify({ status: 'passed', reason: '已查看背景。' }));
     },
     complete(messages) {
       assert.ok(!JSON.stringify(messages).includes(bitmap));
@@ -856,14 +856,14 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
         ...(hasScreenshot && { screenshots: [{ step: actions.length, data: 'dGVzdA==' }] }) };
     },
     async reviewScreenshot(messages) {
-      assert.match(messages[0].content, /passed 仅判断截图中可见的用户要求/);
+      assert.match(messages[0].content, /没拍到目标场景或无法判断/);
       assert.match(messages[0].content, /图片来源.*都不在截图验收范围内/);
       assert.match(messages.at(-1).content[0].text, /动漫插画/);
       assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,dGVzdA==');
       reviews++;
       return answer(JSON.stringify(reviews === 1
-        ? { passed: false, reason: '截图仍没有背景图。' }
-        : { passed: true, reason: '页面已显示动漫少女背景，原有列表仍可见。' }));
+        ? { status: 'failed', reason: '截图仍没有背景图。' }
+        : { status: 'passed', reason: '页面已显示动漫少女背景，原有列表仍可见。' }));
     },
     async publish(next) { assert.equal(next['index.html'], '<button>Second attempt</button>'); publications++; return 'published'; },
     complete(messages) {
@@ -896,6 +896,92 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
   assert.equal(reviews, 2);
   assert.equal(publications, 1);
   assert.deepEqual(result, { revision: 'published' });
+});
+
+test('the Agent repairs an extra browser-check brace and rejects ambiguous JSON before running checks', async t => {
+  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': backend };
+  const checks = { checks: { actions: [{ action: 'assert_text', selector: 'h1', value: 'Ready' }] } };
+  let attempts = 0, runs = 0;
+  const result = await runWebAgent({
+    taskId: 'repair-browser-json', prompt: '核对页面标题', files, signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({ ready: async () => ({ status: 'passed' }),
+      snapshot: async () => ({ status: 'passed', files }), async stop() {}, async remove() {} }),
+    async verifyBrowser(_files, actions) {
+      runs++;
+      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) };
+    },
+    complete(messages) {
+      const attempt = attempts++;
+      if (attempt === 1) {
+        assert.equal(lastTool(messages).status, 'failed');
+        assert.equal(lastTool(messages).errorCode, 'INVALID_COMMAND_ARGUMENTS');
+      }
+      if (attempt === 2) {
+        assert.equal(lastTool(messages).status, 'passed');
+        assert.equal(lastTool(messages).argumentRepair, 'extra_closing_brace');
+        return answer('页面标题已确认。');
+      }
+      const command = call('run_command', checks);
+      command.message.tool_calls[0].function.arguments += attempt === 0 ? '}}' : '}';
+      return command;
+    }
+  });
+  assert.equal(runs, 1);
+  assert.equal(result.summary, '页面标题已确认。');
+});
+
+test('ambiguous screenshots stay unverified and repeated failed captures reuse available evidence', async t => {
+  const files = { 'index.html': '<button id="open">Open</button>', 'server.js': backend };
+  const current = { id: 'doc-a', tabId: 'tab-a', page: 'index.html', viewport: { width: 1050, height: 730 } };
+  const capture = { action: 'screenshot' };
+  const repro = [{ action: 'click', selector: '#open' }, capture];
+  const act = actions => call('browser_operate', { operation: 'act', tabId: current.tabId, documentId: current.id, actions });
+  let turn = 0, reviewed = 0, screenshots = 0;
+  const result = await runWebAgent({
+    taskId: 'visual-reuse', prompt: '点击 Open 后弹窗应显示', files, signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({
+      ready: async () => ({ status: 'passed' }),
+      snapshot: async () => ({ status: 'passed', files }),
+      async stop() {}, async remove() {},
+      async browse({ operation, actions }) {
+        if (operation === 'list') return { status: 'passed', pages: [current] };
+        const steps = actions.map(({ action }) => ({ action, ok: true }));
+        screenshots++;
+        return { status: 'passed', sourceDigest: workspaceSourceDigest(files), browserPage: { current }, steps, screenshots: [
+          { step: steps.length, data: operation === 'open' ? 'aG9tZQ==' : 'Ymxhbms=' }
+        ] };
+      }
+    }),
+    reviewScreenshot() {
+      reviewed++;
+      return answer(JSON.stringify(reviewed === 1
+        ? { passed: true, reason: '只看到初始页面，无法确认点击结果。' }
+        : { status: 'failed', reason: '点击后出现白屏。' }));
+    },
+    complete(messages) {
+      switch (turn++) {
+        case 0: return call('browser_operate', { operation: 'open', actions: [capture] });
+        case 1:
+          assert.equal(lastTool(messages).visualReview.status, 'insufficient');
+          return act(repro);
+        case 2:
+          assert.equal(lastTool(messages).visualReview.status, 'failed');
+          assert.match(lastTool(messages).nextAction, /opacity/);
+          return act([capture]);
+        case 3:
+          assert.equal(lastTool(messages).redundantScreenshot, true);
+          assert.equal(lastTool(messages).screenshotTaken, undefined);
+          return act(repro);
+        case 4:
+          assert.equal(lastTool(messages).visualReview.reused, true);
+          return answer('已定位白屏。');
+        default: assert.fail('Unexpected Agent turn');
+      }
+    }
+  });
+  assert.equal(result.summary, '已定位白屏。');
+  assert.equal(reviewed, 2);
+  assert.equal(screenshots, 3);
 });
 
 test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
@@ -975,12 +1061,13 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       if (!tools) {
         assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
         visualReviews++;
-        return answer(JSON.stringify({ passed: true, reason: '截图中按钮显示 Saved。' }));
+        return answer(JSON.stringify({ status: 'passed', reason: '截图中按钮显示 Saved。' }));
       }
       assert.ok(tools.some(tool => tool.function.name === 'deliver_changes'));
       const command = tools.find(tool => tool.function.name === 'run_command').function.parameters;
       const actionSchema = command.properties.checks.properties.actions.items;
-      assert.ok(actionSchema.required.includes('action') && actionSchema.properties.value);
+      const assertText = actionSchema.anyOf.find(item => item.properties.action.enum[0] === 'assert_text');
+      assert.ok(assertText.required.includes('action') && assertText.required.includes('value'));
       assert.ok(!tools.some(tool => ['stage_changes', 'run_playwright'].includes(tool.function.name)));
       const respond = (name, input) => ({ ...call(name, input), usage: { prompt_tokens: 50, completion_tokens: 10 } });
       switch (turn++) {
@@ -1084,11 +1171,11 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.deepEqual(source.json().binaryFiles, { 'images/bg.png': { bytes: background.length, mime: 'image/png' } });
   const persisted = new DatabaseSync(join(data, 'platform.sqlite'), { readOnly: true });
   try {
-    const row = persisted.prepare('SELECT typeof(data) AS kind, data FROM revision_binary_files WHERE revision_id = ? AND path = ?').get(view.project.revision, 'images/bg.png');
-    assert.equal(row.kind, 'blob');
-    assert.deepEqual(Buffer.from(row.data), background);
+    const row = persisted.prepare('SELECT data FROM revision_binary_files WHERE revision_id = ? AND path = ?').get(view.project.revision, 'images/bg.png');
+    assert.equal(row, undefined);
     const { files } = persisted.prepare('SELECT files FROM revisions WHERE id = ?').get(view.project.revision);
-    assert.deepEqual(JSON.parse(files)['images/bg.png'], { bytes: background.length });
+    assert.match(files, /^fs:/);
+    assert.deepEqual(await readFile(join(data, 'project-files', files.slice(3), 'images/bg.png')), background);
   } finally {
     persisted.close();
   }

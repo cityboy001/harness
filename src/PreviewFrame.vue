@@ -1,47 +1,29 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { api, ApiError, type PreviewSite, type WebsiteSelection } from './api';
-import { previewRoute, previewSandbox, previewStorageUpdate } from './preview-document.js';
+import { previewSandbox } from './preview-document.js';
 
 const props = defineProps<{ requestPath: string; value: PreviewSite; anonymous?: boolean }>();
 const emit = defineEmits<{ expired: []; reference: [selection: WebsiteSelection] }>();
 const frame = ref<HTMLIFrameElement | null>(null);
-const route = ref({ page: 'index.html', search: '', hash: '', storageSeed: '' });
-const storage: Record<string, string> = Object.create(null);
 let channel: MessagePort | undefined;
-
-const pages = Object.fromEntries(props.value.pages.map(page => [page, '']));
 
 function openFrame(event: MessageEvent) {
   const port1 = event.ports[0];
-  if (!port1 || event.origin !== 'null' || event.source !== frame.value?.contentWindow ||
+  if (props.value.previewUrl || !port1 || event.origin !== 'null' || event.source !== frame.value?.contentWindow ||
       event.data?.type !== 'builder-preview-site' || event.data.root !== props.value.root) return;
+  const page = event.data.page;
+  if (typeof page !== 'string' || !props.value.pages?.includes(page)) return;
   channel?.close();
   channel = port1;
-  const attachedRoute = route.value;
   let active = 0;
   port1.onmessage = async ({ data }) => {
     if (channel !== port1 || !data || typeof data !== 'object') return;
     if (data.type === 'reference') {
       const text = typeof data.text === 'string' && data.text.trim();
       if (!props.anonymous && text && text.length <= 12000) {
-        emit('reference', { kind: 'website', artifactId: props.value.revision, page: attachedRoute.page,
-          label: '网页 · ' + attachedRoute.page, text });
-      }
-      return;
-    }
-    if (data.type === 'storage') {
-      previewStorageUpdate(storage, data);
-      return;
-    }
-    if (data.type === 'navigate') {
-      const next = previewRoute(data, pages);
-      const hash = typeof data.hash === 'string' && /^#[^\r\n]{0,2048}$/.test(data.hash) ? data.hash : '';
-      if (next && (next.page !== attachedRoute.page || next.search !== attachedRoute.search || hash !== attachedRoute.hash)) {
-        channel?.close();
-        channel = undefined;
-        // The next document needs this state before its scripts run. The frame name stays out of HTTP requests.
-        route.value = { ...next, hash, storageSeed: JSON.stringify(storage) };
+        emit('reference', { kind: 'website', artifactId: props.value.revision, page: page,
+          label: '网页 · ' + page, text });
       }
       return;
     }
@@ -65,16 +47,31 @@ function openFrame(event: MessageEvent) {
   };
 }
 
-onMounted(() => window.addEventListener('message', openFrame));
+function receiveReference(event: MessageEvent) {
+  if (!props.value.previewUrl || props.anonymous || event.source !== frame.value?.contentWindow ||
+      event.origin !== new URL(props.value.previewUrl).origin || event.data?.type !== 'reference') return;
+  const { text, page } = event.data;
+  if (typeof text === 'string' && text.trim() && text.length <= 12000 &&
+      typeof page === 'string' && page.length <= 256 && page.endsWith('.html')) {
+    emit('reference', { kind: 'website', artifactId: props.value.revision, page, label: '网页 · ' + page, text });
+  }
+}
+onMounted(() => {
+  window.addEventListener('message', openFrame);
+  window.addEventListener('message', receiveReference);
+});
 onBeforeUnmount(() => {
   window.removeEventListener('message', openFrame);
+  window.removeEventListener('message', receiveReference);
   channel?.close();
   channel = undefined;
 });
 </script>
 
 <template>
-  <iframe :key="route.page + route.search + route.hash" ref="frame" :name="route.storageSeed"
+  <iframe v-if="value.previewUrl" ref="frame" :title="anonymous ? '项目分享预览' : '项目私有预览'"
+    sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer" :src="value.previewUrl"></iframe>
+  <iframe v-else ref="frame"
     :title="anonymous ? '项目分享预览' : '项目私有预览'" :sandbox="previewSandbox" referrerpolicy="no-referrer"
-    :src="value.root + route.page + route.search + route.hash"></iframe>
+    :src="value.root + 'index.html'"></iframe>
 </template>

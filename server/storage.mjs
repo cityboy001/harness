@@ -2,7 +2,8 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, scrypt, timi
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { decodeProjectFiles, encodeProjectFiles, legacyBitmapBytes } from './project-files.mjs';
+import { decodeProjectFiles, legacyBitmapBytes } from './project-files.mjs';
+import { isFileSnapshot, openProjectSnapshots } from './project-snapshots.mjs';
 import { promisify } from 'node:util';
 
 const derive = promisify(scrypt);
@@ -253,40 +254,81 @@ export function openStore(root, encryptionKey) {
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const run = (sql, ...params) => db.prepare(sql).run(...params);
-  return {
+  const snapshots = openProjectSnapshots(root);
+  const revisionFiles = (revision) => isFileSnapshot(revision.files) ? snapshots.load(revision.files)
+    : decodeProjectFiles(revision.files, () => new Map(
+      all('SELECT path, data FROM revision_binary_files WHERE revision_id = ?', revision.id)
+        .map(({ path, data }) => [path, data])));
+  const draftFiles = (messageId, draftId, reference) => isFileSnapshot(reference) ? snapshots.load(reference)
+    : decodeProjectFiles(reference, () => new Map(
+      all('SELECT path, data FROM draft_binary_files WHERE message_id = ? AND draft_id = ?', messageId, draftId)
+        .map(({ path, data }) => [path, data])));
+
+  function migrateProjectFiles() {
+    for (const { id } of all("SELECT id FROM revisions WHERE files NOT LIKE 'fs:%'")) {
+      store.transaction(() => {
+        const row = get('SELECT id, project_id, files FROM revisions WHERE id = ?', id);
+        if (!row || isFileSnapshot(row.files)) return;
+        const reference = snapshots.saveRevision(row.project_id, id, revisionFiles(row), true);
+        run('UPDATE revisions SET files = ? WHERE id = ?', reference, id);
+        run('DELETE FROM revision_binary_files WHERE revision_id = ?', id);
+      });
+    }
+    for (const { message_id: messageId } of all("SELECT message_id FROM generation_runs WHERE draft_id IS NOT NULL AND draft_files NOT LIKE 'fs:%'")) {
+      store.transaction(() => {
+        const row = get(`SELECT m.project_id, r.draft_id, r.draft_files FROM generation_runs r
+          JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?`, messageId);
+        if (!row?.draft_files || isFileSnapshot(row.draft_files)) return;
+        const reference = snapshots.saveDraft(row.project_id, messageId, row.draft_id,
+          draftFiles(messageId, row.draft_id, row.draft_files), true);
+        run('UPDATE generation_runs SET draft_files = ? WHERE message_id = ?', reference, messageId);
+        run('DELETE FROM draft_binary_files WHERE message_id = ?', messageId);
+      });
+    }
+  }
+
+  const store = {
     db, get, all, run,
     insertRevision(id, project, version, files) {
-      const { manifest, binaries } = encodeProjectFiles(files);
-      run('INSERT INTO revisions VALUES (?, ?, ?, ?)', id, project, version, manifest);
-      for (const [path, bytes] of binaries) run('INSERT INTO revision_binary_files VALUES (?, ?, ?)', id, path, bytes);
+      const reference = snapshots.saveRevision(project, id, files);
+      run('INSERT INTO revisions VALUES (?, ?, ?, ?)', id, project, version, reference);
     },
-    readRevisionFiles(revision) {
-      return decodeProjectFiles(revision.files, () => new Map(all('SELECT path, data FROM revision_binary_files WHERE revision_id = ?', revision.id)
-        .map(({ path, data }) => [path, data])));
-    },
+    readRevisionFiles: revisionFiles,
+    readDraftFiles: draftFiles,
     saveDraftFiles(messageId, draftId, files) {
-      const { manifest, binaries } = encodeProjectFiles(files);
-      this.transaction(() => {
-        run('UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ?', draftId, manifest, messageId);
+      return this.transaction(() => {
+        const row = get(`SELECT m.project_id FROM generation_runs r
+          JOIN messages m ON m.id = r.message_id WHERE r.message_id = ?`, messageId);
+        if (!row) throw new Error('Draft project no longer exists.');
+        const reference = snapshots.saveDraft(row.project_id, messageId, draftId, files);
+        run('UPDATE generation_runs SET draft_id = ?, draft_files = ? WHERE message_id = ?', draftId, reference, messageId);
         run('DELETE FROM draft_binary_files WHERE message_id = ?', messageId);
-        for (const [path, bytes] of binaries) run('INSERT INTO draft_binary_files VALUES (?, ?, ?, ?)', messageId, draftId, path, bytes);
+        return reference;
       });
-      return manifest;
     },
-    readDraftFiles(messageId, draftId, manifest) {
-      return decodeProjectFiles(manifest, () => new Map(all('SELECT path, data FROM draft_binary_files WHERE message_id = ? AND draft_id = ?', messageId, draftId)
-        .map(({ path, data }) => [path, data])));
+    listProjectFiles(reference) {
+      return isFileSnapshot(reference) ? snapshots.list(reference) : Object.keys(JSON.parse(reference));
     },
-    readProjectBinary(serialized, path, revisionId, messageId) {
-      const files = JSON.parse(serialized);
+    readProjectFile(version, path) {
+      if (isFileSnapshot(version.files)) return snapshots.read(version.files, path);
+      const files = JSON.parse(version.files);
       if (!Object.hasOwn(files, path)) return null;
       const entry = files[path];
-      if (typeof entry === 'string') return legacyBitmapBytes(path, entry);
-      const row = messageId
-        ? get('SELECT data FROM draft_binary_files WHERE message_id = ? AND draft_id = ? AND path = ?', messageId, revisionId, path)
+      if (typeof entry === 'string') return legacyBitmapBytes(path, entry) ?? entry;
+      const revisionId = version.revision_id ?? version.id;
+      const row = version.messageId
+        ? get('SELECT data FROM draft_binary_files WHERE message_id = ? AND draft_id = ? AND path = ?', version.messageId, revisionId, path)
         : get('SELECT data FROM revision_binary_files WHERE revision_id = ? AND path = ?', revisionId, path);
       return row && row.data.byteLength === entry?.bytes ? Buffer.from(row.data) : null;
     },
+    async readPreviewFile(version, path) {
+      return isFileSnapshot(version.files) ? snapshots.readAsync(version.files, path) : this.readProjectFile(version, path);
+    },
+    readProjectBinary(serialized, path, revisionId, messageId) {
+      const file = this.readProjectFile({ id: revisionId, files: serialized, messageId }, path);
+      return Buffer.isBuffer(file) ? file : null;
+    },
+    removeProjectFiles: snapshots.removeProject,
     transaction(action) {
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -326,6 +368,13 @@ export function openStore(root, encryptionKey) {
       return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
     }
   };
+  try {
+    migrateProjectFiles();
+    return store;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export function cookieValue(header = '', name = 'builder_session') {

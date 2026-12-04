@@ -3,6 +3,7 @@ import { DomUtils, parseDocument } from 'htmlparser2';
 import { installPreviewReference, installPreviewStorage, previewSiteBridge } from '../src/preview-document.js';
 import { projectFileMime, projectFilePath, textProjectFile } from './project-files.mjs';
 import { PublicError } from './models.mjs';
+import { previewFileType } from './native-preview.mjs';
 
 // Opaque iframes do not send the workbench's SameSite cookie with subresource requests.
 export function makePreviewAccess() {
@@ -23,10 +24,6 @@ export function makePreviewAccess() {
   };
 }
 
-const textTypes = {
-  html: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript',
-  json: 'application/json', svg: 'image/svg+xml', csv: 'text/csv', txt: 'text/plain', md: 'text/plain',
-};
 const scopedUrl = (value, root) => value.startsWith('/') && !value.startsWith('//') ? root + value.slice(1) : value;
 const scopedCss = (value, root) => value.replace(
   /(url\(\s*['"]?|@import\s+['"])(\/(?![\/\\])[^"'()\s]+)/gi,
@@ -54,7 +51,7 @@ function previewHtml(html, { root, path, origin, nonce, references }) {
         if (child.type === 'text') child.data = scopedCss(child.data, root);
       }
     }
-    if (name === 'a') {
+    if (name === 'a' || name === 'area') {
       delete attribs.target;
       delete attribs.ping;
       delete attribs.download;
@@ -72,15 +69,15 @@ function previewHtml(html, { root, path, origin, nonce, references }) {
   return DomUtils.getOuterHTML(document, { encodeEntities: 'utf8' });
 }
 
-export function sendPreviewSiteFile(reply, store, version, { root, path, origin, references = false }) {
+export async function sendPreviewSiteFile(reply, store, version, { root, path, origin, references = false }) {
   if (!projectFilePath.test(path) || path.toLowerCase() === 'server.js') {
     throw new PublicError(404, '找不到该版本的文件。');
   }
-  const files = JSON.parse(version.files);
-  if (!Object.hasOwn(files, path)) throw new PublicError(404, '找不到该版本的文件。');
+  const file = await store.readPreviewFile(version, path);
+  if (file === null) throw new PublicError(404, '找不到该版本的文件。');
   const extension = path.split('.').at(-1).toLowerCase();
-  if (textProjectFile.test(path) && typeof files[path] === 'string') {
-    let content = files[path];
+  if (textProjectFile.test(path) && typeof file === 'string') {
+    let content = file;
     if (extension === 'html') {
       const nonce = randomBytes(18).toString('hex');
       const assets = origin + root;
@@ -96,11 +93,10 @@ export function sendPreviewSiteFile(reply, store, version, { root, path, origin,
     else if (extension === 'svg') {
       reply.header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
     }
-    return reply.header('Access-Control-Allow-Origin', 'null').type(textTypes[extension] + '; charset=utf-8').send(content);
+    return reply.header('Access-Control-Allow-Origin', 'null').type(previewFileType(path)).send(content);
   }
-  const bytes = store.readProjectBinary(version.files, path, version.id, version.messageId);
-  if (!bytes) throw new PublicError(404, '找不到该版本的文件。');
+  if (!Buffer.isBuffer(file)) throw new PublicError(404, '找不到该版本的文件。');
   const mime = projectFileMime(path);
   if (!/^(?:image|font)\//.test(mime)) reply.header('Content-Disposition', 'attachment');
-  return reply.header('Access-Control-Allow-Origin', 'null').type(mime).send(bytes);
+  return reply.header('Access-Control-Allow-Origin', 'null').type(mime).send(file);
 }

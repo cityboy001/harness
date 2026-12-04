@@ -16,6 +16,7 @@ import { makeKnowledgeParser } from "./knowledge.mjs";
 import { registerModelRoutes } from "./model-routes.mjs";
 import { chatCompletion, PublicError, retryModelCompletion } from "./models.mjs";
 import { closePptBrowser } from "./ppt-browser.mjs";
+import { makeNativePreview } from "./native-preview.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
 import { describeProjectFiles, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
@@ -64,9 +65,15 @@ export async function createApp(config) {
     logController: new LogController({ disableRequestLogging: true }),
   });
   const store = openStore(config.data, config.encryptionKey);
+  const nativePreview = config.previewOrigin && makeNativePreview(config.previewOrigin, config.origin);
+  if (nativePreview) {
+    app.decorate("nativePreview", nativePreview.server);
+    app.addHook("onClose", () => nativePreview.server.close());
+  }
   const workspaceEvents = makeWorkspaceEvents(app.log);
   const preview = makePreviews(join(config.data, "previews"), {
     launcher: config.launcher,
+    readBackend: revision => store.readProjectFile(revision, 'server.js'),
     max: config.maxPreviews ?? 2,
     idleMs: config.idleMs ?? 900000,
     log: app.log,
@@ -83,6 +90,7 @@ export async function createApp(config) {
   });
   const sharedPreview = makePreviews(join(config.data, "previews"), {
     launcher: config.launcher,
+    readBackend: revision => store.readProjectFile(revision, 'server.js'),
     max: config.maxSharedPreviews ?? 2,
     idleMs: config.idleMs ?? 900000,
     log: app.log,
@@ -255,14 +263,13 @@ export async function createApp(config) {
       item.active_revision,
     );
   }
-  function runningRevision(item) {
-    const draft = activeDraft(item);
+  function runningRevision(item, draft = activeDraft(item)) {
     const current = draft ?? revision(item);
     preview.touch(draft?.key ?? item.id, current.id);
     return current;
   }
   function previewFrameMetadata(version, root) {
-    const pages = Object.keys(JSON.parse(version.files)).filter(path => projectFilePath.test(path) && path.endsWith('.html'));
+    const pages = store.listProjectFiles(version.files).filter(path => projectFilePath.test(path) && path.endsWith('.html'));
     return { revision: version.id, root, pages };
   }
   function sendProjectBinary(reply, path, version, messageId) {
@@ -678,6 +685,7 @@ export async function createApp(config) {
     });
     await removeWebTasks(webTasks);
     if (shared) await retireShare(shared);
+    store.removeProjectFiles(item.id);
     if (item.kind === "knowledge") {
       await Promise.all([
         knowledgeVectorStore.deleteProjectVectors(item.id),
@@ -691,7 +699,7 @@ export async function createApp(config) {
     return {
       revision: rev.id,
       version: rev.version,
-      ...describeProjectFiles(JSON.parse(rev.files), { includeBackend: true }),
+      ...describeProjectFiles(store.readRevisionFiles(rev), { includeBackend: true }),
     };
   });
   route("GET", "/projects/:id/data", async (request) => {
@@ -747,9 +755,34 @@ export async function createApp(config) {
   route("POST", "/projects/:id/preview/stop", async (request) =>
     closeProjectPreview(ownedProject(request)),
   );
+  function nativeFiles(revision) {
+    return { file: path => store.readPreviewFile(revision, path) };
+  }
   route("GET", "/projects/:id/preview", async (request) => {
     const item = ownedProject(request);
-    const rev = runningRevision(item);
+    const draft = activeDraft(item);
+    const rev = runningRevision(item, draft);
+    if (request.query.frame === '1' && nativePreview) {
+      const key = draft?.key ?? item.id;
+      const files = nativeFiles(rev);
+      const ownerSession = sessionKey(request);
+      function resolve() {
+        const account = store.session(ownerSession);
+        if (!account) throw new PublicError(401, "请先登录。");
+        const current = project(item.id, account.id);
+        if ((activeDraft(current)?.id ?? current.active_revision) !== rev.id)
+          throw new PublicError(409, "预览版本已更新。");
+        preview.touch(key, rev.id);
+        return files;
+      }
+      return { revision: rev.id, version: rev.version ?? 0, previewUrl: nativePreview.open({
+        resolve, references: true,
+        request(input) {
+          limit("preview:" + item.id, 240, 60000);
+          return preview.request(key, rev.id, input, resolve);
+        },
+      }) };
+    }
     if (request.query.frame === '1') {
       const access = previewAccess.issue(item.id, rev.id, digest(sessionKey(request)));
       return previewFrameMetadata(rev, apiRoot + '/projects/' + item.id + '/preview/site/' + rev.id + '/' + access + '/');
@@ -757,7 +790,7 @@ export async function createApp(config) {
     return {
       revision: rev.id,
       version: rev.version ?? 0,
-      ...describeProjectFiles(JSON.parse(rev.files)),
+      ...describeProjectFiles(draft ? store.readDraftFiles(draft.messageId, rev.id, rev.files) : store.readRevisionFiles(rev)),
     };
   });
   route('GET', '/projects/:id/preview/site/:revision/:access/*', async (request, reply) => {
@@ -853,6 +886,17 @@ export async function createApp(config) {
     reply.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     limit("share-view:" + request.ip, 120, 60000);
     const row = publicShare(request.params.token);
+    if (request.query.frame === '1' && nativePreview) {
+      const accessToken = request.params.token;
+      const files = nativeFiles(row);
+      function resolve() {
+        if (publicShare(accessToken).id !== row.id) throw new PublicError(409, "分享版本已更新。");
+        return files;
+      }
+      return { name: row.name, revision: row.id, version: row.version, previewUrl: nativePreview.open({
+        resolve, request: input => requestShare(accessToken, row, input),
+      }) };
+    }
     if (request.query.frame === '1') {
       const root = apiRoot + '/shares/' + request.params.token + '/site/' + row.id + '/';
       return { name: row.name, ...previewFrameMetadata(row, root) };
@@ -861,7 +905,7 @@ export async function createApp(config) {
       name: row.name,
       revision: row.id,
       version: row.version,
-      ...describeProjectFiles(JSON.parse(row.files)),
+      ...describeProjectFiles(store.readRevisionFiles({ id: row.revision_id, files: row.files })),
     };
   });
   route('GET', '/shares/:token/site/:revision/*', async (request, reply) => {
@@ -878,12 +922,7 @@ export async function createApp(config) {
     if (request.query.revision !== row.id) throw new PublicError(409, '分享版本已更新。');
     return sendProjectBinary(reply, request.query.path, { id: row.revision_id, files: row.files });
   });
-  route("POST", "/shares/:token/request", async (request) => {
-    limit("share-guest:" + request.ip, 240, 60000);
-    const accessToken = request.params.token;
-    const row = publicShare(accessToken);
-    const { revision: rev, input } = previewRequest(request.body);
-    if (rev !== row.id) throw new PublicError(409, "分享版本已更新。");
+  async function requestShare(accessToken, row, input) {
     limit("share-runtime:" + row.id, 360, 60000);
     const project = shareProject(row);
     await sharedPreview.start(project, () => {
@@ -902,9 +941,17 @@ export async function createApp(config) {
             },
       };
     });
-    return sharedPreview.request(project.id, rev, input, () =>
+    return sharedPreview.request(project.id, row.id, input, () =>
       publicShare(accessToken),
     );
+  }
+  route("POST", "/shares/:token/request", async (request) => {
+    limit("share-guest:" + request.ip, 240, 60000);
+    const accessToken = request.params.token;
+    const row = publicShare(accessToken);
+    const { revision: rev, input } = previewRequest(request.body);
+    if (rev !== row.id) throw new PublicError(409, "分享版本已更新。");
+    return requestShare(accessToken, row, input);
   });
   app.get(prefix + "/healthz", async () => ({ ok: true }));
   if (config.assets) {

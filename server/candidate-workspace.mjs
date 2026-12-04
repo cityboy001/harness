@@ -18,13 +18,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import {
-  createPreviewDocument,
-  previewRoute,
-  previewSandbox,
-  previewStorageUpdate,
-  loadPreviewAssets,
-} from "../src/preview-document.js";
+import { previewContentPolicy, previewFileType, previewPage } from "./native-preview.mjs";
 import { stopChromium } from "./candidate-chromium.mjs";
 import { Guest } from "./preview.mjs";
 import { previewInput } from "./preview-requests.mjs";
@@ -36,104 +30,12 @@ import {
   validateSourceEditShape,
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
-import { describeProjectFiles, isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
+import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
   maxWorkspaceImagesPerCall, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-// This runs in the local preview's parent page. The project uses the same opaque iframe as the workbench.
-function mountCandidate(files, binaryFiles, srcdoc, sandbox, validateRoute, updateStorage, loadImages) {
-  const page = decodeURIComponent(location.pathname.slice(1)) || "index.html";
-  const storage = Object.assign(
-    Object.create(null),
-    JSON.parse(sessionStorage.getItem("preview") || "{}"),
-  );
-  const frame = document.querySelector("#preview");
-  frame.dataset.page = page;
-  frame.dataset.search = location.search;
-  frame.setAttribute("sandbox", sandbox);
-  window.builderPending = 0;
-  window.builderNavigating = false;
-  frame.onload = async () => {
-    const images = await loadImages(binaryFiles, path => fetch('/__project_file?' + new URLSearchParams({ path })));
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = async ({ data }) => {
-      if (!data || typeof data !== "object") return;
-      if (data.type === "storage") {
-        updateStorage(storage, data);
-        sessionStorage.setItem("preview", JSON.stringify(storage));
-      } else if (data.type === "navigate") {
-        const next = validateRoute(data, files);
-        if (next && (next.page !== page || next.search !== location.search)) {
-          window.builderNavigating = true;
-          location.assign("/" + next.page + next.search);
-        }
-      } else if (data.type === "request" && Number.isSafeInteger(data.id)) {
-        if (window.builderPending >= 8) {
-          port1.postMessage({
-            id: data.id,
-            status: 429,
-            body: { error: "Too many preview calls" },
-          });
-          return;
-        }
-        window.builderPending++;
-        try {
-          const response = await fetch("/__request", {
-            method: "POST",
-            body: JSON.stringify(data),
-          });
-          port1.postMessage({ id: data.id, ...(await response.json()) });
-        } catch {
-          port1.postMessage({
-            id: data.id,
-            status: 503,
-            body: { error: "Preview request failed" },
-          });
-        } finally {
-          window.builderPending--;
-        }
-      }
-    };
-    frame.contentWindow.postMessage(
-      {
-        type: "builder-preview",
-        page,
-        search: location.search,
-        storage,
-        files,
-        images,
-      },
-      "*",
-      [port2],
-    );
-  };
-  frame.srcdoc = srcdoc;
-}
-
-function renderDocument(files, allowExternalImages) {
-  const json = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
-  const visible = describeProjectFiles(files);
-  return (
-    '<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<style>body{margin:0}iframe{display:block;width:100vw;height:100vh;border:0}</style><body><iframe id="preview"></iframe>' +
-    "<script>(" +
-    mountCandidate +
-    ")(" +
-    [
-      json(visible.files),
-      json(visible.binaryFiles),
-      json(createPreviewDocument({ allowExternalImages })),
-      json(previewSandbox),
-      previewRoute.toString(),
-      previewStorageUpdate.toString(),
-      loadPreviewAssets.toString(),
-    ].join(",") +
-    ")</script></body></html>"
-  );
-}
 
 async function readBoundedFile(path, limit) {
   // O_NONBLOCK also keeps a file swapped for a FIFO from hanging the runner.
@@ -402,7 +304,7 @@ export async function createCandidateWorkspace(
   const nativeFiles = join(volume, '.native-files');
   let setup = true;
   let setupBackend = true;
-  let guest, server, env;
+  let guest, server, url, env;
   const errors = [];
   const api = [];
   let loaded;
@@ -418,9 +320,9 @@ export async function createCandidateWorkspace(
   }
   async function close() {
     if (env) await stopChromium(env.CDP).catch(() => {});
-    if (server) {
+    if (server?.listening) {
       server.closeAllConnections();
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise(resolve => server.close(resolve));
     }
     await queue.catch(() => {});
     await guest?.stop();
@@ -482,49 +384,36 @@ export async function createCandidateWorkspace(
     return result;
   }
   async function serve(req, res) {
-    const url = new URL(req.url, "http://127.0.0.1");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    if (url.pathname === "/__request" && req.method === "POST") {
-      return res.end(JSON.stringify(await dispatch(await inputBody(req))));
-    }
-    if (url.pathname === '/__project_file' && req.method === 'GET') {
-      const name = url.searchParams.get('path');
-      if (name && projectPath.test(name) && !textProjectFile.test(name)) {
-        const bytes = await readProjectFile(root, name);
-        if (bytes) {
-          res.setHeader('Content-Type', projectFileMime(name));
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          return res.end(bytes);
-        }
+    const address = new URL(req.url, 'http://127.0.0.1');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (address.pathname.startsWith('/api/')) {
+      if (req.headers.origin && req.headers.origin !== url) {
+        res.statusCode = 403;
+        return res.end();
       }
-      res.statusCode = 404;
-      return res.end();
-    }
-    if (url.pathname.startsWith("/api/")) {
       const { status, body } = await dispatch({
         method: req.method,
-        path: url.pathname,
-        query: Object.fromEntries(url.searchParams),
+        path: address.pathname,
+        query: Object.fromEntries(address.searchParams),
         body: await inputBody(req),
       });
       res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       return res.end(JSON.stringify(body));
     }
-    const name = decodeURIComponent(url.pathname.slice(1)) || "index.html";
-    if (
-      req.method === "GET" &&
-      name.endsWith(".html") &&
-      projectPath.test(name)
-    ) {
-      const visible = await publicFiles(root, { bounded: true });
-      if (Object.hasOwn(visible, name)) {
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        return res.end(renderDocument(visible, Boolean(persistentDirectory)));
+    const name = decodeURIComponent(address.pathname.slice(1)) || 'index.html';
+    if (['GET', 'HEAD'].includes(req.method) && projectPath.test(name) && name.toLowerCase() !== 'server.js') {
+      const asset = await readProjectFile(root, name);
+      if (asset !== null) {
+        res.setHeader('Content-Type', previewFileType(name));
+        res.setHeader('Content-Security-Policy', previewContentPolicy("'none'", Boolean(persistentDirectory)));
+        return res.end(/\.html$/i.test(name) ? previewPage(asset, url, false, true) : asset);
       }
     }
     res.statusCode = 404;
-    res.end(JSON.stringify({ error: "候选中没有此页面。" }));
+    res.end('候选中没有此文件。');
   }
   try {
     if (persistentDirectory) {
@@ -613,10 +502,15 @@ export async function createCandidateWorkspace(
         );
       }),
     );
-    const url = await startListening(server);
+    url = await startListening(server);
     const portProbe = createServer();
     const cdp = await startListening(portProbe);
     await new Promise((resolve) => portProbe.close(resolve));
+    const localAppData = join(directory, 'AppData', 'Local');
+    const roamingAppData = join(directory, 'AppData', 'Roaming');
+    if (process.platform === 'win32') {
+      await Promise.all([localAppData, roamingAppData].map(path => mkdir(path, { recursive: true })));
+    }
     env = {
       PATH: process.env.PATH ?? "",
       HOME: directory,
@@ -626,6 +520,8 @@ export async function createCandidateWorkspace(
         ComSpec: process.env.ComSpec,
         PATHEXT: process.env.PATHEXT,
         USERPROFILE: directory,
+        LOCALAPPDATA: localAppData,
+        APPDATA: roamingAppData,
         TEMP: directory,
         TMP: directory,
       }),

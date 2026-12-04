@@ -1,3 +1,5 @@
+import { parseToolJson } from './tool-json.mjs';
+
 const unsupportedBounds = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'];
 const sourceChangesDescription = '用数组提交整文件修改。每项的 path 是项目内路径，content 是完整内容，删除时 content 填 null。';
 const strictToolInstruction = '\n严格工具调用使用标准 JSON。Schema 中允许为 null 的可选参数在未使用时填 null。';
@@ -61,7 +63,9 @@ function workspaceRequestSchema({ properties }) {
 export function deepSeekStrictTools(tools) {
   return tools.map(tool => {
     const { name, parameters } = tool.function;
-    const schema = name === 'run_command' ? commandRequestSchema(parameters)
+    const schema = name === 'browser_operate'
+      ? strictObject({ request: { anyOf: parameters.anyOf.map(strictSchema) } })
+      : name === 'run_command' ? commandRequestSchema(parameters)
       : name === 'workspace_files' ? workspaceRequestSchema(parameters) : strictSchema(parameters);
     return { ...tool, function: { ...tool.function, strict: true, parameters: schema } };
   });
@@ -73,11 +77,14 @@ export function deepSeekStrictMessages(messages, tools) {
     : '') + (tools.some(tool => tool.function.name === 'run_command')
     ? '\n严格模式下，run_command 的参数整体放进 request。普通 Shell 示例 {"request":{"verification":"shell","command":"pwd","timeoutMs":null}}。后端首次用 {"request":{"verification":"backend","regression":{"script":"Node.js 断言脚本"}}}，仅在已有回归脚本时用 script:null 复用。浏览器验收使用 request.verification=browser、request.checks 和可选的 request.deliverSummary。'
     : '');
+  const browserNote = tools.some(tool => tool.function.name === 'browser_operate')
+    ? '\\n严格模式下 browser_operate 参数放进 request，例如 {"request":{"operation":"list"}}。'
+    : '';
   const [first, ...rest] = messages;
   if (first?.role !== 'system' || typeof first.content !== 'string') {
-    return [{ role: 'system', content: note.trim() }, ...messages];
+    return [{ role: 'system', content: (note + browserNote).trim() }, ...messages];
   }
-  return [{ ...first, content: first.content + note }, ...rest];
+  return [{ ...first, content: first.content + note + browserNote }, ...rest];
 }
 
 function decodeArguments(schema, value) {
@@ -93,6 +100,11 @@ function decodeArguments(schema, value) {
     }
     return schema.items ? value.map(item => decodeArguments(schema.items, item)) : value;
   }
+  if (schema.anyOf && typeof value === 'object') {
+    const branch = schema.anyOf.find(option => Object.entries(option.properties ?? {}).some(
+      ([key, field]) => field.enum?.length === 1 && field.enum[0] === value[key]));
+    if (branch) return decodeArguments(branch, value);
+  }
   if (schema.type !== 'object' || typeof value !== 'object' || dictionaryValues(schema)) return value;
   const required = new Set(schema.required);
   const properties = schema.properties ?? {};
@@ -107,17 +119,18 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
   return calls.map(call => {
     const schema = schemas.get(call.function?.name);
     if (!schema || call.argumentOverflow) return call;
-    let input;
+    let input, argumentRepair;
     try {
-      input = JSON.parse(call.function.arguments);
+      ({ input, argumentRepair } = parseToolJson(call.function.arguments, call.function.name === 'run_command'));
     } catch {
       return call;
     }
-    if (['run_command', 'workspace_files'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
+    if (['run_command', 'workspace_files', 'browser_operate'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
         Object.keys(input).length === 1 && input.request && typeof input.request === 'object' && !Array.isArray(input.request)) {
       input = { ...input.request };
       if (call.function.name === 'run_command' && input.verification === 'shell') delete input.verification;
     }
-    return { ...call, function: { ...call.function, arguments: JSON.stringify(decodeArguments(schema, input)) } };
+    return { ...call, ...(argumentRepair && { argumentRepair, originalArguments: call.function.arguments }),
+      function: { ...call.function, arguments: JSON.stringify(decodeArguments(schema, input)) } };
   });
 }

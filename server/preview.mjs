@@ -69,7 +69,7 @@ export class Guest {
   }
 }
 
-export function makePreviews(directory, { launcher, max, idleMs, log, onStatusChange }) {
+export function makePreviews(directory, { launcher, max, idleMs, log, onStatusChange, readBackend }) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const running = new Map();
   const locks = new Map();
@@ -233,7 +233,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
               }
             }
           }
-          guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id, JSON.parse(revision.files), Boolean(initialize), signal);
+          guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id, { 'server.js': readBackend(revision) }, Boolean(initialize), signal);
           if (initialize) initialize();
           install(project, revision.id, guest);
         } catch (error) {

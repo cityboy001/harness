@@ -26,6 +26,7 @@ sync_app() {
   for part in server src test; do
     rsync -ac --delete -- "$source/$part/" "$app/$part/" || return
   done
+  rsync -ac -- "$source/deploy/backup.mjs" "$app/deploy/backup.mjs" || return
   # Keep old hashed assets available to browsers that still have the previous page open.
   rsync -ac -- "$source/dist/" "$app/dist/"
 }
@@ -49,11 +50,18 @@ check_public() {
   curl -fsS --retry 3 --max-time 10 "$public_url/api/session" -o /dev/null
 }
 
+restore_legacy_project_files() {
+  if [[ ! -f "$previous/server/project-snapshots.mjs" ]]; then
+    sudo -n -u ai-site-builder "$runtime" "$stage/server/project-files-rollback.mjs" /var/lib/ai-site-builder
+  fi
+}
+
 rollback() {
   local status=$?
   (( status != 0 )) || return 0
   printf 'Release %s failed after the code switch started. Restoring %s\n' "$release" "$previous" >&2
   if sudo -n systemctl stop "$service" &&
+    restore_legacy_project_files &&
     sudo -n docker tag "$previous_browser_image" "$browser_image" &&
     sudo -n docker tag "$previous_preview_image" "$preview_image" &&
     sync_app "$previous" &&
@@ -79,6 +87,9 @@ for manifest in package.json package-lock.json; do
   fi
 done
 test -s "$stage/dist/index.html"
+test -f "$stage/deploy/backup.mjs"
+test -f "$stage/deploy/prune-releases.mjs"
+test -f "$app/deploy/backup.mjs"
 for part in server src test; do test -d "$stage/$part"; done
 ln -s "$app/node_modules" "$stage/node_modules"
 "$runtime" -e 'import(process.argv[1])' "$stage/server/app.mjs"
@@ -87,7 +98,7 @@ ln -s "$app/node_modules" "$stage/node_modules"
 sudo -n docker image tag "$browser_image" "$previous_browser_image"
 sudo -n docker build --network=none --pull=false -t "$next_browser_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_browser_image
-COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/workspace-source.mjs server/workspace-wire.mjs server/project-files.mjs /runner/server/
+COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/tool-json.mjs server/workspace-source.mjs server/workspace-wire.mjs server/project-files.mjs server/native-preview.mjs /runner/server/
 COPY src/preview-document.js /runner/src/
 RUN command -v git && command -v curl && install -d -o pwuser -g pwuser -m 0700 /task && touch /task/.volume
 DOCKERFILE
@@ -107,7 +118,8 @@ printf 'Isolated preview backend above 24 KB verified.\n'
 
 # Capture SQLite and its key through systemd, then snapshot the application before making changes.
 sudo -n systemctl start ai-site-builder-backup.service
-mkdir -m 700 "$previous"
+mkdir -m 700 "$previous" "$previous/deploy"
+cp -a -- "$app/deploy/backup.mjs" "$previous/deploy/"
 cp -a -- "$app/server" "$app/src" "$app/test" "$app/dist" "$previous/"
 printf 'Rollback directory: %s\n' "$previous"
 
@@ -127,3 +139,6 @@ check_service
 check_public "$stage/dist"
 trap - EXIT
 printf 'Release %s is live. Public index, entry assets and session verified.\n' "$release"
+if ! "$runtime" "$stage/deploy/prune-releases.mjs" "$release"; then
+  printf 'Release is live, but old release directories could not be pruned.\n' >&2
+fi

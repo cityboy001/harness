@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { browserTool, normalizeBrowserContext, previewActionError, previewActions } from './generation-browser.mjs';
+import { browserActionSchema, browserTool, normalizeBrowserContext, previewActionError, previewActions } from './generation-browser.mjs';
 import { CommandArgumentError, ensureObject } from './web-command.mjs';
 import { webSourcePath } from './workspace-source.mjs';
 
@@ -26,15 +26,26 @@ const properties = {
   page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
   actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。断言用 run_command 的 checks。',
-    items: { type: 'object', additionalProperties: false, required: ['action'], properties: actionFields } }
+    items: browserActionSchema(actionFields) }
 };
+
+const requiredFields = { open: [], list: [], act: ['tabId', 'actions'], navigate: ['tabId', 'page'], close: [] };
+const operationSchemas = Object.entries(operations).map(([operation, fields]) => ({
+  type: 'object',
+  properties: {
+    operation: { ...properties.operation, enum: [operation] },
+    ...Object.fromEntries(fields.map(field => [field, properties[field]]))
+  },
+  required: ['operation', ...requiredFields[operation]],
+  additionalProperties: false
+}));
 
 export const browserOperationTool = {
   type: 'function',
   function: {
     name: 'browser_operate',
     description: '打开、列出、导航、关闭项目预览标签页，在同一 tabId 上逐步点击、填写、读 DOM 或截图。每次调用后根据结果决定下一步。正式断言和交付验收用 run_command 的 checks。',
-    parameters: { type: 'object', additionalProperties: false, required: ['operation'], properties }
+    parameters: { type: 'object', properties, required: ['operation'], additionalProperties: false, anyOf: operationSchemas }
   }
 };
 

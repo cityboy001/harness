@@ -66,7 +66,7 @@ flowchart TD
 ```
 
 1. 代码修改任务启动时，将项目起始源码和 SQLite 一致性副本放入持久卷。新项目从空工作区和空测试库开始。临时 Git 初始化一次，作为任务起始基线。
-2. Agent 直接读、搜、改工作区。首轮修改后打开预览，后续从同一个标签页刷新，检查用户要求的页面行为。容器预览沿用现有的 `srcdoc` 渲染和 API 转发。
+2. Agent 直接读、搜、改工作区。首轮修改后打开预览，后续从同一个标签页刷新，检查用户要求的页面行为。容器通过本机 HTTP 服务直接打开项目 HTML，浏览器加载项目资源并访问 `/api/`。
 3. Agent 可通过 `workspace_files` 或 Shell 直接操作项目目录。下载和生成二进制文件时写到目标路径。需要对比图片时使用 `view`，确认后删除不需要发布的候选文件。
 4. 准备交付时，暂停派发新命令，等待在途命令完成，并确认后台进程停止写入源码。交付服务从同一份只读源码快照计算指纹、生成变更清单并读取文件。指纹与验证记录不符时，恢复工作区并重新验证。版本核对与源码更新放在同一事务内。正式项目版本已经变化时，返回冲突并保留工作区。
 
@@ -148,9 +148,8 @@ async function verify() {
       .find(tab => tab.url().startsWith(origin + '/'));
     assert.ok(page, '找不到项目标签页');
     await page.reload({ timeout: 8000 });
-    const project = page.frameLocator('#preview');
-    await project.getByRole('button', { name: '保存' }).click({ timeout: 3000 });
-    const status = project.getByRole('status').getByText('保存成功', { exact: true });
+    await page.getByRole('button', { name: '保存' }).click({ timeout: 3000 });
+    const status = page.getByRole('status').getByText('保存成功', { exact: true });
     await status.waitFor({ state: 'visible', timeout: 3000 });
     assert.equal((await status.innerText()).trim(), '保存成功');
     console.log('保存后显示成功提示');

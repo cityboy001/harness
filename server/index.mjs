@@ -15,7 +15,7 @@ const basePath = env.BASE_PATH ?? '';
 if (basePath && !/^\/[a-z0-9-]+$/.test(basePath)) throw new Error('Invalid BASE_PATH');
 if (origin.startsWith('https:') && !env.PREVIEW_LAUNCHER) throw new Error('Set PREVIEW_LAUNCHER for HTTPS deployment.');
 const app = await createApp({
-  origin, basePath,
+  origin, basePath, previewOrigin: env.PREVIEW_ORIGIN,
   data: resolve(env.DATA_DIR ?? '.builder-data'),
   assets: fileURLToPath(new URL('../dist/', import.meta.url)),
   logger: true,
@@ -46,5 +46,9 @@ for (const signal of ['SIGTERM', 'SIGINT']) {
     await app.close();
     process.exit(0);
   });
+}
+if (app.nativePreview) {
+  const previewPort = number('NATIVE_PREVIEW_PORT', port + 1, 1, 65535);
+  await app.nativePreview.listen({ port: previewPort, host: '127.0.0.1' });
 }
 await app.listen({ port, host: '127.0.0.1' });

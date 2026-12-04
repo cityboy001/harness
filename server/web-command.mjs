@@ -1,5 +1,5 @@
 import {
-  alignmentMetrics, browserTool, insetMetrics, maxAcceptanceActions, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
+  alignmentMetrics, browserActionSchema, browserTool, insetMetrics, maxAcceptanceActions, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
 } from './generation-browser.mjs';
 import { PublicError } from './models.mjs';
 import { webSourcePath } from './workspace-source.mjs';
@@ -48,6 +48,7 @@ export const commandInstructions = [
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
 const actionProperties = { ...actions.items.properties };
+actionProperties.minCount = { ...actionProperties.minCount, minimum: 0 };
 actionProperties.precondition = { type: 'boolean', description: '可标记无验收项 ID 的 assert_text 或 assert_count 为初始状态检查。' };
 actionProperties.comparison = { ...actionProperties.comparison, enum: ['min', 'max', 'equals'],
   description: 'min、max 或 equals。对齐指标可省略，默认 equals，limit 默认为 0。间距和 Inset 需要显式指定。' };
@@ -76,7 +77,7 @@ export const runCommandTool = {
           properties: {
             page: { ...page, description: '项目内的 HTML 文件，默认 index.html。' },
             viewport: { ...viewport, description: '验收视口，默认 1050 × 730。' },
-            actions: { ...actions, maxItems: maxAcceptanceActions, items: { ...actions.items, properties: actionProperties, additionalProperties: false } }
+            actions: { ...actions, maxItems: maxAcceptanceActions, items: browserActionSchema(actionProperties, true) }
           }
         }
       }

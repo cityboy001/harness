@@ -160,6 +160,36 @@ export function describeBrowserCheck(result, actions, launch) {
   return lines.join("\n");
 }
 
+const interactionFields = {
+  inspect: [[], ['selector']],
+  screenshot: [[], ['selector']],
+  click: [['selector'], []],
+  fill: [['selector', 'value'], []],
+  select: [['selector', 'value'], []],
+  press: [['value'], ['selector']],
+  scroll: [[], ['selector']],
+  scroll_until: [['selector'], []],
+};
+const assertionFields = {
+  assert_text: [['value'], ['selector', 'exact', 'acceptanceId', 'precondition']],
+  assert_value: [['selector', 'value'], ['acceptanceId']],
+  assert_count: [['selector'], ['minCount', 'maxCount', 'acceptanceId', 'precondition']],
+  assert_layout: [['selector', 'metric'], ['scope', 'reference', 'comparison', 'limit', 'tolerance', 'acceptanceId']],
+};
+
+export function browserActionSchema(fields, assertions = false) {
+  const variants = assertions ? { ...interactionFields, ...assertionFields } : interactionFields;
+  return { anyOf: Object.entries(variants).map(([action, [required, optional]]) => ({
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: [action] },
+      ...Object.fromEntries([...required, ...optional].map(key => [key, fields[key]]))
+    },
+    required: ['action', ...required],
+    additionalProperties: false
+  })) };
+}
+
 export const browserTool = {
   type: "function",
   function: {

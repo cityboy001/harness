@@ -114,13 +114,34 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
       const geometry = await target.evaluateAll((elements, limit) => elements.slice(0, limit).map(element => {
         const { x, y, width, height } = element.getBoundingClientRect();
         const style = getComputedStyle(element);
+        const describe = node => (node.tagName.toLowerCase() + (node.id ? '#' + node.id : '')).slice(0, 100);
+        let hiddenAncestor;
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const ancestor = getComputedStyle(node);
+          if (ancestor.opacity === '0' || ancestor.display === 'none' || ancestor.contentVisibility === 'hidden') {
+            hiddenAncestor = { element: describe(node), opacity: ancestor.opacity, display: ancestor.display,
+              contentVisibility: ancestor.contentVisibility,
+              ...(ancestor.transitionDuration !== '0s' && { transition: ancestor.transition }) };
+            break;
+          }
+        }
+        const left = Math.max(x, 0), right = Math.min(x + width, innerWidth);
+        const top = Math.max(y, 0), bottom = Math.min(y + height, innerHeight);
+        const hit = left < right && top < bottom && document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+        const coveredBy = hit && !element.contains(hit) ? describe(hit) : undefined;
+        const imageUrl = element instanceof HTMLImageElement && element.currentSrc && new URL(element.currentSrc);
         const image = element instanceof HTMLImageElement && {
-          source: element.getAttribute('data-preview-src') ?? (/^https:/i.test(element.currentSrc) ? element.currentSrc.slice(0, 2048) : null),
+          source: imageUrl && (imageUrl.origin === location.origin ? decodeURIComponent(imageUrl.pathname.slice(1))
+            : imageUrl.protocol === 'https:' ? imageUrl.href.slice(0, 2048) : null) || null,
           complete: element.complete,
           loaded: element.complete && element.naturalWidth > 0, naturalWidth: element.naturalWidth, naturalHeight: element.naturalHeight
         };
         return { tag: element.tagName.toLowerCase(), id: element.id.slice(0, 100), x, y, width, height,
-          display: style.display, visibility: style.visibility, writingMode: style.writingMode, whiteSpace: style.whiteSpace,
+          display: style.display, visibility: style.visibility, opacity: style.opacity, pointerEvents: style.pointerEvents,
+          ...(style.transitionDuration !== '0s' && { transition: style.transition }),
+          ...(style.animationName !== 'none' && { animation: style.animationName }),
+          ...(hiddenAncestor && { hiddenAncestor }), ...(coveredBy && { coveredBy }),
+          writingMode: style.writingMode, whiteSpace: style.whiteSpace,
           clientWidth: element.clientWidth, scrollWidth: element.scrollWidth, ...(image && { image }) };
       }), maxInspectSamples);
       return {
@@ -148,7 +169,7 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         await target.press(step.value, options);
         break;
       }
-      // An unfocused iframe otherwise sends page shortcuts to the parent document.
+      // Keep an already focused control active when sending page shortcuts.
       const body = await target.elementHandle(options);
       let temporaryTabIndex = false;
       try {
@@ -212,6 +233,39 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         }
         if (!clip) throw new Error('自动滚动后，截图目标仍在视口外。');
       }
+      const backgroundError = await frame.locator('html').evaluate(async (_, { selector, allowExternal, timeout }) => {
+        const target = selector && document.querySelector(selector);
+        const elements = target ? [target, ...target.querySelectorAll('*')] : document.querySelectorAll('*');
+        const urls = new Set();
+        for (const element of elements) {
+          const box = element.getBoundingClientRect();
+          if (!box.width || !box.height || box.bottom <= 0 || box.top >= innerHeight ||
+              box.right <= 0 || box.left >= innerWidth || getComputedStyle(element).visibility !== 'visible') continue;
+          for (const pseudo of [null, '::before', '::after']) {
+            const css = getComputedStyle(element, pseudo).backgroundImage;
+            for (const [, value] of css.matchAll(/url\("([^"]+)"\)/g)) {
+              const url = new URL(value, location.href);
+              if (url.origin === location.origin || ['data:', 'blob:'].includes(url.protocol) ||
+                  (allowExternal && url.protocol === 'https:')) urls.add(url.href);
+            }
+          }
+        }
+        if (!urls.size) return null;
+        let timer;
+        try {
+          return await Promise.race([
+            Promise.all([...urls].map(async url => {
+              const image = new Image();
+              image.src = url;
+              try { await image.decode(); }
+              catch { return '截图前无法解码背景图：' + (url.startsWith('data:') ? '内联图片' : url.slice(0, 300)); }
+              return null;
+            })).then(results => results.find(Boolean) ?? null),
+            new Promise(resolve => { timer = setTimeout(() => resolve('截图前等待背景图解码超时。'), timeout); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      }, { selector: step.selector, allowExternal: includeMarkup, timeout: 3500 });
+      if (backgroundError) throw new Error(backgroundError);
       const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip });
       if (image.length > maxScreenshotBytes) throw new Error('截图超过 1 MB 上限，请缩小视口或截取具体元素。');
       return {
@@ -332,8 +386,8 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
     page.on('pageerror', error => {
       if (workspace.errors.length < 5) workspace.errors.push(error.message.slice(0, 300));
     });
-    await page.goto(workspace.url + '/' + launch.page, { timeout: 5000 });
-    const frame = page.frameLocator('#preview');
+    await page.goto(workspace.url + '/' + launch.page, { waitUntil: 'domcontentloaded', timeout: 5000 });
+    const frame = page.mainFrame();
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
     return await run({ page, frame, errors: workspace.errors, api: workspace.api });
   } catch (error) {
@@ -352,8 +406,10 @@ async function runBrowserActions(page, frame, actions, errors, settleNavigation)
     let actionApplied = false;
     try {
       if (step.action === 'assert_layout') {
-        const frameElement = page.locator('#preview');
-        const location = () => frameElement.evaluate(({ dataset }) => ({ page: dataset.page, search: dataset.search }));
+        const location = () => frame.evaluate(() => ({
+          page: decodeURIComponent(window.location.pathname.slice(1)) || 'index.html',
+          search: window.location.search
+        }));
         const before = await location();
         const geometry = await measureLayout(frame, step);
         const after = await location();
@@ -435,7 +491,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       throw error;
     }
     const tabId = randomUUID();
-    const tab = { tabId, context, page, frame: page.frameLocator('#preview'), errors: [] };
+    const tab = { tabId, context, page, frame: page.mainFrame(), errors: [] };
     tabs.set(tabId, tab);
     page.once('close', () => {
       if (tabs.delete(tabId)) void context.close().catch(() => {});
@@ -459,12 +515,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
   }
 
   async function waitForDocument(tab) {
-    // Preview links cross a MessagePort before the parent starts navigating.
-    // Let that message arrive and wait for the destination frame to mount.
-    await tab.page.waitForFunction(async () => {
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return window.builderNavigating === false;
-    }, undefined, { timeout: 5000 });
+    await tab.page.waitForLoadState('domcontentloaded', { timeout: 5000 });
     await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
   }
 
@@ -520,7 +571,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       const settleNavigation = () => waitForDocument(tab);
       if (state !== 'reused') {
         const search = !navigating && targetPage === active?.page ? active.search : '';
-        await tab.page.goto(workspace.url + '/' + targetPage + search, { timeout: 5000 });
+        await tab.page.goto(workspace.url + '/' + targetPage + search, { waitUntil: 'domcontentloaded', timeout: 5000 });
         await settleNavigation();
         tab.loadedDigest = digest;
       }
@@ -528,7 +579,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
       result.errors.push(...tab.errors.splice(0));
       if (result.errors.length) result.status = 'failed';
-      return { ...result, browserPage: { state, reason, previous, start, current: tab.document } };
+      return { ...result, sourceDigest: digest, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
       const pageAvailable = tab && tabs.has(tab.tabId) && !tab.page.isClosed();
       return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
