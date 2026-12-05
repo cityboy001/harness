@@ -26,7 +26,7 @@ const properties = {
   documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
   page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
-  actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。断言用 run_command 的 checks。',
+  actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。请观察操作后的页面状态。',
     items: browserActionSchema(actionFields) }
 };
 
@@ -45,7 +45,7 @@ export const browserOperationTool = {
   type: 'function',
   function: {
     name: 'browser_operate',
-    description: '打开、列出、导航、关闭项目预览标签页，在同一 tabId 上逐步点击、填写、读 DOM 或截图。每次调用后根据结果决定下一步。正式断言和交付验收用 run_command 的 checks。',
+    description: '打开、列出、导航、关闭项目预览标签页，在同一 tabId 上逐步点击、填写、读 DOM 或截图。每次调用后根据结果决定下一步。',
     parameters: { type: 'object', properties, required: ['operation'], additionalProperties: false, anyOf: operationSchemas }
   }
 };
@@ -82,7 +82,7 @@ export function validateBrowserOperation(input) {
   if (Array.isArray(steps)) {
     for (const [index, step] of steps.entries()) {
       if (!actionNames.includes(step?.action)) {
-        throw new CommandArgumentError('第 ' + (index + 1) + ' 步只支持 ' + actionNames.join('、') + '。断言用 run_command 的 checks。');
+        throw new CommandArgumentError('第 ' + (index + 1) + ' 步只支持 ' + actionNames.join('、') + '。请观察操作后的页面状态。');
       }
       ensureObject(step, actionFields, '第 ' + (index + 1) + ' 步');
     }

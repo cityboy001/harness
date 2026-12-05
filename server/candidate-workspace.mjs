@@ -32,6 +32,7 @@ import {
 } from "./workspace-source.mjs";
 import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
   maxWorkspaceImagesPerCall, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
+import { describeProjectFiles, globWorkspaceFiles, grepWorkspaceFiles, measureWorkspaceFiles, readWorkspaceFile, readWorkspaceFiles, validateWorkspaceFileCall, workspaceFileChanges } from './workspace-file-tools.mjs';
 
 const maxBody = 80000;
 const exec = promisify(execFile);
@@ -89,11 +90,8 @@ async function readProjectFile(root, name) {
   }
 }
 
-async function publicFiles(root, { bounded = false } = {}) {
-  const files = Object.create(null);
-  let size = 0;
-  let count = 0;
-  async function walk(prefix, depth) {
+async function* projectPaths(root, { bounded = false, includeBackend = false } = {}) {
+  async function* walk(prefix, depth) {
     for (const entry of await readdir(join(root, prefix), {
       withFileTypes: true,
     })) {
@@ -105,27 +103,30 @@ async function publicFiles(root, { bounded = false } = {}) {
         depth < 3 &&
         /^[a-z0-9_-]{1,32}$/i.test(entry.name)
       )
-        await walk(name + "/", depth + 1);
+        yield* walk(name + "/", depth + 1);
       else if (
         entry.isFile() &&
-        name !== "server.js" &&
+        (includeBackend || name !== "server.js") &&
         projectPath.test(name)
       ) {
-        const source = await readProjectFile(root, name);
-        if (source !== null) {
-          if (
-            bounded &&
-            (++count > maxWorkspaceFiles ||
-              (size += projectFileSize(source)) > maxWorkspaceSourceBytes)
-          ) {
-            throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
-          }
-          files[name] = source;
-        }
+        yield name;
       }
     }
   }
-  await walk("", 0);
+  yield* walk("", 0);
+}
+
+async function publicFiles(root, { bounded = false } = {}) {
+  const files = Object.create(null);
+  let size = 0;
+  let count = 0;
+  for await (const name of projectPaths(root, { bounded })) {
+    const source = await readProjectFile(root, name);
+    if (source === null) continue;
+    if (bounded && (++count > maxWorkspaceFiles || (size += projectFileSize(source)) > maxWorkspaceSourceBytes))
+      throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
+    files[name] = source;
+  }
   return files;
 }
 
@@ -352,6 +353,37 @@ export async function createCandidateWorkspace(
       throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
     }
     return files;
+  }
+  function commitSource(inputForSnapshot, reportChanges = false) {
+    const job = queue.then(async () => {
+      const previous = await snapshotFiles();
+      const { input, downloads } = await inputForSnapshot(previous);
+      const diff = applySourceEdits(previous, input, downloads);
+      if (!setupBackend && typeof diff['server.js'] === 'string') {
+        await guest.send({ type: 'check', source: diff['server.js'] }, 7000);
+      }
+      const written = [];
+      try {
+        const entries = Object.entries(diff);
+        // Delete first so case-only moves work on both Windows and Linux.
+        for (const [name, value] of [...entries.filter(([, value]) => value === null), ...entries.filter(([, value]) => value !== null)]) {
+          await writeProjectFile(root, name, value);
+          written.push(name);
+        }
+        if (Object.hasOwn(diff, 'server.js')) await loadBackend();
+      } catch (error) {
+        for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
+        throw error;
+      }
+      return { status: 'passed', files: written, ...(reportChanges && {
+        changes: written.map(path => ({
+          path,
+          action: diff[path] === null ? 'deleted' : Object.hasOwn(previous, path) ? 'modified' : 'added'
+        }))
+      }) };
+    });
+    queue = job.catch(() => {});
+    return job;
   }
   async function close() {
     if (env) await stopChromium(env.CDP).catch(() => {});
@@ -619,26 +651,37 @@ export async function createCandidateWorkspace(
       },
       async applySource(input) {
         validateSourceEditShape(input);
-        const previous = await snapshotFiles();
-        const attempts = await Promise.allSettled((input.downloads ?? []).map(downloadProjectFile));
-        const errors = attempts.filter(result => result.status === "rejected");
-        if (errors.length) throw new Error(errors.map(result => result.reason.message).join("\n") + "\n本批未写入。");
-        const downloads = new Map(attempts.map(result => result.value));
-        const diff = applySourceEdits(previous, input, downloads);
-        const written = [];
-        try {
-          const entries = Object.entries(diff);
-          // Delete first so case-only moves work on both Windows and Linux.
-          for (const [name, value] of [...entries.filter(([, value]) => value === null), ...entries.filter(([, value]) => value !== null)]) {
-            await writeProjectFile(root, name, value);
-            written.push(name);
-          }
-          if (Object.hasOwn(diff, "server.js")) await loadBackend();
-        } catch (error) {
-          for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
-          throw error;
+        return commitSource(async () => {
+          const attempts = await Promise.allSettled((input.downloads ?? []).map(downloadProjectFile));
+          const errors = attempts.filter(result => result.status === 'rejected');
+          if (errors.length) throw new Error(errors.map(result => result.reason.message).join('\n') + '\n本批未写入。');
+          return { input, downloads: new Map(attempts.map(result => result.value)) };
+        });
+      },
+      async fileTool(name, args) {
+        if (name === 'read') {
+          const { paths, file_path, ...range } = validateWorkspaceFileCall(name, args);
+          return paths
+            ? readWorkspaceFiles(paths, path => readProjectFile(root, path), range)
+            : readWorkspaceFile(await readProjectFile(root, file_path), { file_path, ...range });
         }
-        return { status: "passed", files: written };
+        validateWorkspaceFileCall(name, args);
+        if (name === 'glob' || name === 'grep' || name === 'get_project_files') {
+          const paths = [];
+          for await (const path of projectPaths(root, { bounded: true, includeBackend: true })) {
+            if (paths.length >= maxWorkspaceFiles) throw new Error('项目文件超过 256 个。');
+            paths.push(path);
+          }
+          paths.sort();
+          if (name === 'grep') return grepWorkspaceFiles(paths, path => readProjectFile(root, path), args);
+          const overview = name === 'get_project_files';
+          const measured = await measureWorkspaceFiles(paths, args, path => readProjectFile(root, path), {
+            withLines: overview, limit: overview ? Infinity : 100
+          });
+          if (name === 'glob') return globWorkspaceFiles(paths, args, measured.sizes);
+          return describeProjectFiles(measured.files);
+        }
+        return commitSource(files => ({ input: { changes: workspaceFileChanges(name, args, files) } }), true);
       },
       async readFiles(paths) {
         if (!Array.isArray(paths) || !paths.length || paths.length > 256)

@@ -5,6 +5,7 @@ import AgentRunDetails from '../AgentRunDetails.vue';
 import ChatSwitcher from '../ChatSwitcher.vue';
 import QuoteReference from '../QuoteReference.vue';
 import ChatAttachmentChips from '../ChatAttachmentChips.vue';
+import ComposerContext from '../ComposerContext.vue';
 import {
   CircleAlert, FileCode, FilePenLine, FileSpreadsheet, FileText, Folder,
   Image as ImageIcon, LoaderCircle, MessageSquare, Plus, Presentation,
@@ -479,6 +480,7 @@ watch([
             </button>
           </div>
         </form>
+        <ComposerContext :model="activeModel" :history="history" />
       </div>
     </div>
   </div>

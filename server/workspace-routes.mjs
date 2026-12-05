@@ -44,7 +44,7 @@ export function registerWorkspaceRoutes(app, {
         ? []
         : store.all(
             `SELECT messages.id, prompt, model_id, model_name, state, response, created, result_type, agent_progress, agent_events,
-      agent_started_at, agent_elapsed_ms,
+      agent_started_at, agent_elapsed_ms, context_usage,
       (SELECT json_extract(context, '$.artifactSelection') FROM agent_run_context WHERE message_id = messages.id) AS artifact_selection,
       (SELECT json_extract(context, '$.selection') FROM agent_run_context WHERE message_id = messages.id) AS document_selection,
       message_reasoning.message_id IS NOT NULL AS has_reasoning,
@@ -89,6 +89,7 @@ export function registerWorkspaceRoutes(app, {
           agent_elapsed_ms,
           artifact_selection,
           document_selection,
+          context_usage,
           ...record
         }) => ({
           ...record,
@@ -96,6 +97,7 @@ export function registerWorkspaceRoutes(app, {
             record.state === "failed" &&
             legacyWebAgentReply(record.response)),
           agent_events: agent_events ? JSON.parse(agent_events) : [],
+          ...(context_usage ? { context_usage: JSON.parse(context_usage) } : {}),
           ...(artifact_selection
             ? { artifact_selection: JSON.parse(artifact_selection) }
             : {}),

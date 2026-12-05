@@ -5,8 +5,6 @@ import { browserOperationInstructions, validateBrowserOperation } from '../serve
 import { playwrightInstructions } from '../server/browser-tool-guide.mjs';
 import { playwrightTool, previewActionError } from '../server/generation-browser.mjs';
 import { buildWebsite, commandTool } from '../server/generation.mjs';
-import { validateCommand } from '../server/web-command.mjs';
-import { workspaceFileRequest } from '../server/workspace-source.mjs';
 
 const jsonExamples = guide => [...guide.matchAll(/```json\r?\n([\s\S]*?)\r?\n```/g)].map(match => JSON.parse(match[1]));
 const examples = jsonExamples(playwrightInstructions);
@@ -28,17 +26,14 @@ test('all browser manual examples match the actual tool schema and acceptance va
   }
 });
 
-test('the web agent guide examples validate against the browser operation and assertion tools', () => {
+test('the web agent guide examples validate against browser operations', () => {
   const examples = jsonExamples(browserOperationInstructions);
-  assert.deepEqual(examples.map(example => example.operation ?? example.verification), ['open', 'act', 'navigate', 'list', 'close', 'write', 'write', 'browser']);
+  assert.deepEqual(examples.map(example => example.operation ?? example.verification), ['open', 'act', 'navigate', 'list', 'close']);
   for (const example of examples) {
-    assert.doesNotThrow(() => {
-      if (example.operation === 'write') return workspaceFileRequest(example);
-      return example.checks ? validateCommand(example) : validateBrowserOperation(example);
-    });
+    assert.doesNotThrow(() => validateBrowserOperation(example));
   }
   assert.throws(() => validateBrowserOperation({ operation: 'open', actions: [{ action: 'assert_text', value: 'Ready' }] }),
-    /断言用 run_command/);
+    /观察操作后的页面状态/);
   assert.throws(() => validateBrowserOperation({ operation: 'act', actions: [{ action: 'inspect' }] }), /需要 tabId/);
 });
 

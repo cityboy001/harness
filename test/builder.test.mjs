@@ -6,13 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createApp } from '../server/app.mjs';
-import { browserTest } from '../server/browser-runner.mjs';
 import { demoCompletion } from '../server/demo.mjs';
 import { isPublicAddress, parseEndpoint } from '../server/models.mjs';
 import { inspectPreviewData } from '../server/preview-data.mjs';
 
 const origin = 'http://localhost:3000';
-const passed = (actions) => ({ status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) });
 const backend = 'function handle() { return {status: 200, body: {ok: true}}; }';
 const toolResult = messages => messages.findLast(({ role }) => role === 'tool');
 const modelAnswer = content => ({ message: { content } });
@@ -21,15 +19,15 @@ function modelCall(name, args = {}) {
     function: { name, arguments: JSON.stringify(args) } }] } };
 }
 const writeSource = files => modelCall('run_command', { command: 'fixture: ' + JSON.stringify(files) });
-const verifySource = value => modelCall('run_command', { verification: 'browser', checks: {
-  actions: [{ action: 'assert_text', value }]
-} });
-function deliverSource(result, summary = '已验证并发布') {
-  return modelCall('deliver_changes', { summary, evidenceCallIds: [JSON.parse(result.content).callId] });
+const browserTool = 'mcp__playwright-mcp__browser_navigate';
+const reviewPage = (url = 'index.html') => modelCall(browserTool, { url });
+const reviewedPage = result => result?.tool_call_id === 'call-' + browserTool;
+function deliverSource(_result, summary = '已验证并发布') {
+  return modelCall('deliver_changes', { summary });
 }
-function workspaceFixture(onCommand) {
+function workspaceFixture(onCommand, onBrowse) {
   const volumes = new Map();
-  return (taskId, files, database) => {
+  return (taskId, files, database, signal) => {
     if (!volumes.has(taskId)) volumes.set(taskId, { ...files });
     const source = volumes.get(taskId);
     return {
@@ -40,6 +38,10 @@ function workspaceFixture(onCommand) {
         Object.assign(source, JSON.parse(command.slice(9)));
         return { status: 'passed', exitCode: 0 };
       },
+      async browse(input) {
+        if (onBrowse) return onBrowse(source, input, signal, database);
+        return { status: 'passed', dom: source[input.page ?? 'index.html'] };
+      },
       async stop() {},
       async remove() { volumes.delete(taskId); }
     };
@@ -49,16 +51,13 @@ function workspaceFixture(onCommand) {
 test('generation timeouts report the interrupted stage and preserve any saved candidate', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-timeout-'));
   const app = await createApp({
-    data, origin, deepseekKey: 'fixture', generationTimeoutMs: 1000, openWebWorkspace: workspaceFixture(),
+    data, origin, deepseekKey: 'fixture', generationTimeoutMs: 1000, openWebWorkspace: workspaceFixture(undefined, (_files, _input, signal) => delay(10000, null, { signal })),
     async completion(_model, messages, _maxTokens, { signal }) {
       if (messages[1].content.startsWith('等待模型')) await delay(10000, null, { signal });
       const previous = toolResult(messages);
       if (!previous) return writeSource({ 'index.html': '<h1>可继续的候选</h1>', 'server.js': backend });
       if (messages.filter(({ role }) => role === 'tool').length === 1) return modelCall('open_preview');
-      return verifySource('可继续的候选');
-    },
-    async testBrowser(_files, _actions, signal) {
-      await delay(10000, null, { signal });
+      return reviewPage();
     }
   });
   t.after(async () => {
@@ -103,29 +102,26 @@ test('generation timeouts report the interrupted stage and preserve any saved ca
   assert.match((await app.inject(draftFrame.root + 'index.html')).body, /可继续的候选/);
 });
 
-test('a failed browser check preserves a private candidate and resumes the same run after reopening SQLite', async (t) => {
+test('a failed browser operation preserves a private candidate and resumes the same run after reopening SQLite', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-resume-'));
   let app;
   let writes = 0;
   let checks = 0;
   const config = {
-    data, origin, deepseekKey: 'fixture', dailyUser: 1, openWebWorkspace: workspaceFixture(),
+    data, origin, deepseekKey: 'fixture', dailyUser: 1, openWebWorkspace: workspaceFixture(undefined, files => {
+      assert.match(files['index.html'], /测试候选/);
+      return ++checks === 1 ? { status: 'failed', error: 'Chromium preview unavailable' } : { status: 'passed', dom: files['index.html'] };
+    }),
     async completion(_model, messages) {
       const previous = toolResult(messages);
-      if (previous?.tool_call_id === 'call-run_command' && checks > 0) {
+      if (reviewedPage(previous)) {
         return JSON.parse(previous.content).status === 'passed'
           ? deliverSource(previous, '继续使用已保存页面') : modelAnswer('等待复测。');
       }
-      if (previous?.tool_call_id === 'call-open_preview' || checks > 0) return verifySource('测试候选');
+      if (previous?.tool_call_id === 'call-open_preview' || checks > 0) return reviewPage();
       if (previous) return modelCall('open_preview');
       writes++;
       return writeSource({ 'index.html': '<button id="save">测试候选</button>', 'server.js': backend });
-    },
-    testBrowser(files, steps) {
-      assert.match(files['index.html'], /测试候选/);
-      if (++checks === 1) return { status: 'unavailable' };
-      const executablePath = process.env.BUILDER_TEST_CHROMIUM;
-      return executablePath ? browserTest({ files, actions: steps }, { executablePath }) : passed(steps);
     }
   };
   t.after(async () => {
@@ -150,7 +146,7 @@ test('a failed browser check preserves a private candidate and resumes the same 
     }
     assert.fail('Missing generation state ' + state);
   }
-  const failed = await waitFor('failed');
+  const failed = await waitFor('complete');
   assert.equal(failed.messages[0].has_checkpoint, 1);
   assert.ok(Number.isInteger(failed.messages[0].agent_elapsed_ms));
   assert.equal(failed.project.revision, null);
@@ -167,7 +163,7 @@ test('a failed browser check preserves a private candidate and resumes the same 
   assert.equal(resumed.json().id, id);
   const completed = await waitFor('complete');
   const trace = (await request('GET', project + '/messages/' + id + '/trace')).json();
-  assert.ok(trace.tools.some(tool => tool.name === 'run_command' && JSON.parse(tool.result ?? '{}').evidence?.kind === 'browser'));
+  assert.ok(trace.tools.some(tool => tool.name === browserTool && JSON.parse(tool.result ?? '{}').status === 'passed'));
   assert.ok(completed.project.revision);
   assert.equal(completed.project.hasSavedDraft, false);
   assert.equal(completed.messages[0].has_checkpoint, 0);
@@ -236,20 +232,22 @@ test('project chats isolate messages and planner context while sharing the curre
   assert.equal(original.project.revision, second.project.revision);
 });
 
-test('an unpublished first candidate can be privately previewed while browser acceptance runs', async (t) => {
+test('an unpublished first candidate can be privately previewed while a browser operation runs', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-draft-'));
   const release = Promise.withResolvers();
   const app = await createApp({
-    data, origin, deepseekKey: 'test', openWebWorkspace: workspaceFixture(),
+    data, origin, deepseekKey: 'test', openWebWorkspace: workspaceFixture(undefined, async () => {
+      await release.promise;
+      return { status: 'passed', dom: 'Draft' };
+    }),
     async completion(_model, messages) {
       const previous = toolResult(messages);
       if (!previous) return writeSource({ 'index.html': '<button>Draft</button>',
         'server.js': 'function handle(){return {status:200,body:{working:true}}}' });
-      if (JSON.parse(previous.content).evidence) return deliverSource(previous);
-      if (previous.tool_call_id === 'call-open_preview') return verifySource('Draft');
+      if (reviewedPage(previous)) return deliverSource(previous);
+      if (previous.tool_call_id === 'call-open_preview') return reviewPage();
       return modelCall('open_preview');
-    },
-    async testBrowser(_files, actions) { await release.promise; return passed(actions); }
+    }
   });
   t.after(async () => {
     release.resolve();
@@ -293,21 +291,19 @@ test('an unpublished first candidate can be privately previewed while browser ac
   assert.equal((await request('POST', path + '/preview/request', apiRequest, owner)).statusCode, 409);
 });
 
-test('the owner can stop an active browser acceptance without publishing its draft', async (t) => {
+test('the owner can stop an active browser operation without publishing its draft', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-stop-'));
   const browserStarted = Promise.withResolvers();
   const browserCancelled = Promise.withResolvers();
   const app = await createApp({
-    data, origin, demo: true, deepseekKey: 'test', openWebWorkspace: workspaceFixture(),
-    async completion(_model, messages) {
-      if (!toolResult(messages)) return writeSource({ 'notice.html': '<h1>Notice</h1>' });
-      return modelCall('run_command', { verification: 'browser', checks: { page: 'notice.html',
-        actions: [{ action: 'assert_text', value: 'Notice' }] } });
-    },
-    async testBrowser(_files, _actions, signal) {
+    data, origin, demo: true, deepseekKey: 'test', openWebWorkspace: workspaceFixture(undefined, async (_files, _input, signal) => {
       browserStarted.resolve();
       await delay(10000, null, { signal }).catch(() => browserCancelled.resolve());
       return { status: 'passed' };
+    }),
+    async completion(_model, messages) {
+      if (!toolResult(messages)) return writeSource({ 'notice.html': '<h1>Notice</h1>' });
+      return reviewPage('notice.html');
     }
   });
   t.after(async () => {
@@ -338,17 +334,17 @@ test('the owner can stop an active browser acceptance without publishing its dra
   const stop = path + '/messages/' + id + '/stop';
   assert.equal((await request('POST', stop, {}, outsider)).statusCode, 404);
   const active = (await get()).messages.find((entry) => entry.id === id);
-  assert.match(active.agent_progress, /验收网站快照/);
+  assert.equal(active.state, 'running');
   assert.ok(Number.isInteger(active.agent_elapsed_ms));
-  const earlierProgress = active.agent_events.filter((event) => event.kind === 'progress');
-  assert.equal(earlierProgress.at(-1).detail, active.agent_progress);
-  assert.ok(earlierProgress.every((event) => Number.isInteger(event.elapsedMs) && event.elapsedMs <= active.agent_elapsed_ms));
+  const browserActivity = active.agent_events.findLast(event => event.kind === 'activity' && event.detail.includes(browserTool));
+  assert.ok(browserActivity && Number.isInteger(browserActivity.elapsedMs));
+  assert.ok(browserActivity.elapsedMs <= active.agent_elapsed_ms);
   assert.equal((await request('POST', stop, {}, owner)).statusCode, 202);
   await browserCancelled.promise;
   const stopped = await finished(id);
   assert.equal(stopped.state, 'stopped');
-  assert.deepEqual(stopped.agent_events, active.agent_events);
-  assert.ok(stopped.agent_elapsed_ms >= earlierProgress.at(-1).elapsedMs);
+  assert.ok(stopped.agent_events.some(event => event.toolCallId === browserActivity.toolCallId));
+  assert.ok(stopped.agent_elapsed_ms >= browserActivity.elapsedMs);
   assert.equal((await get()).messages.find((entry) => entry.id === id).agent_elapsed_ms, stopped.agent_elapsed_ms);
   assert.deepEqual((await request('POST', stop, {}, owner)).json(), { state: 'stopped' });
   assert.equal((await get()).project.revision, baseline);
@@ -362,7 +358,10 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   const reasoningStarted = Promise.withResolvers();
   const finishFirstGeneration = Promise.withResolvers();
   const app = await createApp({
-    data, origin, deepseekKey: 'test-platform', demo: true, dailyUser: 1, openWebWorkspace: workspaceFixture(),
+    data, origin, deepseekKey: 'test-platform', demo: true, dailyUser: 1, openWebWorkspace: workspaceFixture(undefined, (files, input, _signal, database) => {
+      sandboxDatabases.push(database);
+      return { status: 'passed', dom: files[input.page] };
+    }),
     async completion(config, messages, limit, options) {
       wasCustom = config.key === 'example-secret';
       if (limit === 16) return 'OK';
@@ -372,8 +371,8 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
       if (previous) {
         const result = JSON.parse(previous.content);
         if (result.error) return modelAnswer(result.error);
-        if (result.evidence) return deliverSource(previous);
-        return verifySource('每日待办');
+        if (reviewedPage(previous)) return deliverSource(previous);
+        return reviewPage();
       }
       if (config.platform) {
         assert.equal(limit, 64000);
@@ -388,10 +387,6 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
       const revised = current === '按完成状态筛选';
       const fixture = JSON.parse(demoCompletion(config, [{ content: revised ? '清单列出当前不可变版本的文件。' : '' }]));
       return writeSource(revised ? fixture.changes : fixture.files);
-    },
-    testBrowser(_files, actions, _signal, context) {
-      sandboxDatabases.push(context?.database);
-      return passed(actions);
     }
   });
   t.after(async () => {
@@ -756,7 +751,7 @@ test('the agent opens and closes the workspace preview without changing the publ
   const data = await mkdtemp(join(tmpdir(), 'site-builder-preview-tool-'));
   const observed = [];
   const app = await createApp({
-    data, origin, deepseekKey: 'fixture', demo: true, openWebWorkspace: workspaceFixture(), testBrowser: (_files, actions) => passed(actions),
+    data, origin, deepseekKey: 'fixture', demo: true, openWebWorkspace: workspaceFixture(),
     async completion(_config, messages, _tokens, options) {
       const prompt = messages[1].content.split('\n')[0];
       const result = toolResult(messages);
@@ -769,9 +764,8 @@ test('the agent opens and closes the workspace preview without changing the publ
       if (result.tool_call_id !== 'call-run_command') observed.push(value);
       if (prompt !== '关闭预览并添加公告页') return modelAnswer('预览操作完成');
       if (result.tool_call_id === 'call-close_preview') return writeSource({ 'notice.html': '<h1>公告</h1>' });
-      if (value.evidence) return deliverSource(result);
-      return modelCall('run_command', { verification: 'browser', checks: { page: 'notice.html',
-        actions: [{ action: 'assert_text', value: '公告' }] } });
+      if (reviewedPage(result)) return deliverSource(result);
+      return reviewPage('notice.html');
     }
   });
   t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
@@ -836,8 +830,8 @@ test('an answer after editing unfinished source preserves the workspace and expo
     const data = (await request('GET', path)).json();
     const message = data.messages[0];
     if (message.state === 'running') { await delay(25); continue; }
-    assert.equal(message.state, 'failed');
-    assert.match(message.response, /源码变更已保留/);
+    assert.equal(message.state, 'complete');
+    assert.equal(message.result_type, 'answer');
     assert.equal(message.has_checkpoint, 1);
     assert.equal(data.project.hasSavedDraft, false);
     assert.equal(data.project.revision, null);

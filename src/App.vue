@@ -13,6 +13,7 @@ import AgentErrors from './AgentErrors.vue';
 import ChatSwitcher from './ChatSwitcher.vue';
 import QuoteReference from './QuoteReference.vue';
 import ChatAttachmentChips from './ChatAttachmentChips.vue';
+import ComposerContext from './ComposerContext.vue';
 import SaveGeneratedFile from './knowledge/SaveGeneratedFile.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
@@ -992,6 +993,7 @@ onUnmounted(() => {
               <button v-else class="primary send" type="submit" :disabled="(!prompt.trim() && !hasReadyImage) || !activeModel?.available || sending || loadingChat || hasPendingAttachments"><Send :size="15" /> 发送</button>
             </div>
           </form>
+          <ComposerContext :model="activeModel" :history="conversation" />
         </div>
       </aside>
       <div class="workspace-divider" role="separator" tabindex="0" aria-orientation="vertical"

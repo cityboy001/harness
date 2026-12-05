@@ -14,11 +14,11 @@ import { createApp } from '../server/app.mjs';
 import { browserTest, createBrowserOperations } from '../server/browser-runner.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
+import { readWorkspaceFile } from '../server/workspace-file-tools.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
-import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
 import { readCompletionStream } from '../server/models.mjs';
-import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection, workspaceSourceDigest } from '../server/workspace-source.mjs';
+import { applySourceEdits, parseSourceEditArguments, validateSourceInspection, workspaceSourceDigest } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
@@ -31,10 +31,113 @@ const checks = { page: 'index.html', actions: [
 const call = (name, input) => ({ message: { tool_calls: [
   { id: 'model-' + name, type: 'function', function: { name, arguments: JSON.stringify(input) } }
 ] } });
-const readFiles = input => call('workspace_files', { operation: 'read', ...input });
-const writeFiles = input => call('workspace_files', { operation: 'write', ...input });
+const read = (file_path, range = {}) => call('read', { file_path, ...range });
+const write = (file_path, content) => call('write', { file_path, content });
+const edit = (file_path, old_string, new_string) => call('edit', { file_path, old_string, new_string });
+const patch = (...lines) => call('apply_patch', { input: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') });
+const toolBatch = (...calls) => ({ message: { tool_calls: calls.flatMap(({ message }) => message.tool_calls)
+  .map((tool, index) => ({ ...tool, id: tool.id + '-' + index })) } });
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
+
+test('DSH tools navigate, use snapshot refs, capture the viewport and deliver after a preview check', {
+  skip: !chromium && 'Set BUILDER_TEST_CHROMIUM to run with Chromium'
+}, async t => {
+  const files = {
+    'index.html': '<button onclick="document.querySelector(\'input\').hidden=false">Open</button>' +
+      '<input hidden aria-label="Title" onkeydown="if(event.key===\'Enter\') document.querySelector(\'output\').textContent=this.value">' +
+      '<output>None</output><a href="details.html">Details</a>',
+    'details.html': '<h1>Other tab</h1>',
+    'server.js': backend
+  };
+  const workspace = await createCandidateWorkspace({ files });
+  const browser = createBrowserOperations(workspace, { executablePath: chromium });
+  t.after(async () => { await browser.close(); await workspace.close(); });
+  const prefix = 'mcp__playwright-mcp__browser_';
+  const invoke = (name, args) => call(prefix + name, args);
+  let openRef, turn = 0;
+  const turns = [
+    () => invoke('navigate', { url: 'http://project.local/index.html?mode=test' }),
+    result => {
+      assert.equal(result.url, 'http://project.local/index.html?mode=test');
+      return invoke('snapshot', { boxes: true });
+    },
+    result => {
+      openRef = result.snapshot.match(/button "Open" \[ref=(e\d+)\]/u)?.[1];
+      assert.ok(openRef);
+      assert.match(result.snapshot, /\[box=/);
+      return invoke('click', { target: openRef });
+    },
+    result => {
+      const input = result.snapshot.match(/textbox "Title" \[ref=(e\d+)\]/u)?.[1];
+      assert.ok(input);
+      return invoke('type', { target: input, text: 'Visible result', submit: true });
+    },
+    result => {
+      assert.match(result.snapshot, /Visible result/);
+      return invoke('resize', { width: 390, height: 844 });
+    },
+    result => {
+      assert.deepEqual(result.viewport, { width: 390, height: 844 });
+      return invoke('take_screenshot', {});
+    },
+    result => {
+      assert.equal(result.artifacts[0].mime, 'image/jpeg');
+      assert.equal(result.evidenceCallIds, undefined);
+      return invoke('tabs', { action: 'new', url: 'details.html' });
+    },
+    result => {
+      assert.match(result.snapshot, /Other tab/);
+      return invoke('tabs', { action: 'list' });
+    },
+    result => {
+      assert.deepEqual(result.pages.map(({ index, current }) => [index, current]), [[0, false], [1, true]]);
+      return invoke('tabs', { action: 'select', index: 0 });
+    },
+    () => invoke('snapshot', {}),
+    result => {
+      assert.match(result.snapshot, /Visible result/);
+      return invoke('navigate', { url: 'details.html' });
+    },
+    () => invoke('click', { target: openRef }),
+    result => {
+      assert.match(result.error, /引用已失效/);
+      return invoke('navigate', { url: 'https://example.org/index.html' });
+    },
+    result => {
+      assert.equal(result.errorCode, 'INVALID_COMMAND_ARGUMENTS');
+      return edit('index.html', '<output>None</output>', '<output>Initial</output>');
+    },
+    result => {
+      assert.equal(result.status, 'passed');
+      return invoke('navigate', { url: 'index.html' });
+    },
+    result => {
+      assert.equal(result.status, 'passed');
+      assert.match(result.snapshot, /Initial/);
+      return call('deliver_changes', { summary: '浏览器检查完成。' });
+    }
+  ];
+  const result = await runWebAgent({
+    taskId: 'dsh-browser-journey', baseRevision: null, files, prompt: '查看预览流程', signal: t.signal,
+    saveCheckpoint() {},
+    openWorkspace: () => ({ ...workspace, browse: browser.browse, async stop() {}, async remove() {} }),
+    publish: (files, summary) => {
+      assert.match(files['index.html'], /Initial/);
+      assert.equal(summary, '浏览器检查完成。');
+      return 'published';
+    },
+    saveArtifacts: artifacts => artifacts.map(artifact => ({ ...artifact, mime: 'image/jpeg' })),
+    complete(messages, _maxTokens, { tools }) {
+      assert.ok(tools.some(tool => tool.function.name === prefix + 'snapshot'));
+      assert.ok(!tools.some(tool => tool.function.name === 'browser_operate'));
+      const index = turn++;
+      return turns[index](index ? lastTool(messages) : undefined);
+    }
+  });
+  assert.equal(turn, turns.length);
+  assert.equal(result.revision, 'published');
+});
 
 test('public progress appears between tool batches, with a factual fallback when the model stays silent', async t => {
   const events = [];
@@ -58,7 +161,7 @@ test('public progress appears between tool batches, with a factual fallback when
   assert.equal(result.summary, '检查完成。');
 });
 
-test('plan completion batches contiguous steps atomically and reuses browser evidence for delivery', async t => {
+test('plan completion batches contiguous steps atomically using successful browser operations', async t => {
   const files = { 'index.html': '<button>Save</button>', 'server.js': backend };
   const workspace = await createCandidateWorkspace({ files });
   t.after(() => workspace.close());
@@ -69,8 +172,7 @@ test('plan completion batches contiguous steps atomically and reuses browser evi
   const result = await runWebAgent({
     taskId: 'batch-plan', baseRevision: null, prompt: 'Update the save button', files,
     signal: t.signal, saveCheckpoint() {},
-    openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {} }),
-    verifyBrowser: (_files, actions) => ({ status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) }),
+    openWorkspace: () => ({ ...workspace, browse: () => ({ status: 'passed', dom: 'Saved' }), async stop() {}, async remove() {} }),
     publish: () => 'updated',
     complete(messages, _maxTokens, { tools }) {
       const plan = tools.find(tool => tool.function.name === 'complete_plan_step');
@@ -86,12 +188,11 @@ test('plan completion batches contiguous steps atomically and reuses browser evi
         case 0: return call('update_plan', { steps });
         case 1:
           assert.match(messages[0].content, /当前计划节点 edit.*checked edit/);
-          return writeFiles({ edits: [{ path: 'index.html', before: 'Save', after: 'Saved' }] });
-        case 2: return call('run_command', { checks });
+          return edit('index.html', 'Save', 'Saved');
+        case 2: return call('mcp__playwright-mcp__browser_navigate', { url: 'index.html' });
         case 3: {
-          evidence = lastTool(messages).evidenceCallIds;
-          assert.equal(evidence.length, 1);
-          assert.match(lastTool(messages).nextAction, /complete_plan_step/);
+          assert.match(lastTool(messages).snapshot, /Saved/);
+          evidence = [lastTool(messages).callId];
           const proposed = completed();
           proposed[1].evidenceCallIds = ['missing'];
           return call('complete_plan_step', { steps: proposed });
@@ -102,7 +203,7 @@ test('plan completion batches contiguous steps atomically and reuses browser evi
           return call('complete_plan_step', { steps: completed() });
         case 5:
           assert.deepEqual(lastTool(messages).plan.map(({ status }) => status), ['completed', 'completed']);
-          return call('deliver_changes', { summary: 'Updated', evidenceCallIds: evidence });
+          return call('deliver_changes', { summary: 'Updated' });
         default: assert.fail('Unexpected model turn');
       }
     }
@@ -130,7 +231,7 @@ test('browser acceptance identifies what intercepts a visible button click', { s
   assert.match(result.steps[0].error, /#save 点击超时.*scrim.*intercepts pointer events/);
 });
 
-test('the agent reuses source searches and runs the same backend regression before and after a fix', async () => {
+test('the agent reuses source reads and runs the same backend regression before and after a fix', async () => {
   const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend };
   const workspace = await createCandidateWorkspace({ files });
   const fixed = backend.replace('true', 'false');
@@ -146,7 +247,7 @@ test('the agent reuses source searches and runs the same backend regression befo
       signal: new AbortController().signal,
       saveCheckpoint(value) { checkpoint = structuredClone(value); },
       openWorkspace: () => ({ ...workspace, async stop() {}, async remove() {},
-        inspectSource(input) { inspections++; return workspace.inspectSource(input); },
+        fileTool(name, input) { inspections++; return workspace.fileTool(name, input); },
         async runCommand(command) {
           if (command === 'write fix') {
             await writeFile(join(workspace.ready().cwd, 'server.js'), fixed);
@@ -159,15 +260,14 @@ test('the agent reuses source searches and runs the same backend regression befo
             : { status: 'passed', exitCode: 0, output: 'passed after fix' };
         }
       }),
-      verifyBrowser: (_files, steps) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })) }),
       publish(next) { assert.equal(next['server.js'], fixed); return 'fixed-revision'; },
       complete(messages) {
         switch (turn++) {
-          case 0: return readFiles({});
-          case 1: return readFiles({ search: { terms: ['handle'], contextLines: 1 } });
+          case 0: return read('server.js');
+          case 1: return read('server.js');
           case 2:
             assert.equal(lastTool(messages).redundantSourceRead, true);
-            assert.deepEqual(lastTool(messages).matches[0].locations, [{ path: 'server.js', line: 1 }]);
+            assert.equal(lastTool(messages).files[0].path, 'server.js');
             return call('run_command', { ...regression, regression: { script } });
           case 3:
             assert.match(lastTool(messages).error, /reproduced/);
@@ -185,7 +285,7 @@ test('the agent reuses source searches and runs the same backend regression befo
           case 6:
             assert.equal(lastTool(messages).status, 'passed');
             assert.match(lastTool(messages).nextAction, /已通过/);
-            return call('run_command', { checks, deliverSummary: '已修复' });
+            return call('deliver_changes', { summary: '已修复' });
           default: assert.fail('Unexpected model turn');
         }
       }
@@ -198,79 +298,11 @@ test('the agent reuses source searches and runs the same backend regression befo
   }
 });
 
-test('browser acceptance normalizes unambiguous top-level launch options and rejects conflicting options', () => {
-  const viewport = { width: 1280, height: 900 };
-  const actions = [{ action: 'assert_value', selector: '#qaDate', value: '' }];
-  const input = { verification: 'browser', page: 'calendar.html', viewport, checks: { actions } };
-  assert.ok(runCommandTool.function.parameters.properties.page);
-  assert.ok(runCommandTool.function.parameters.properties.viewport);
-  assert.deepEqual(validateCommand(input).launch, { page: 'calendar.html', viewport });
-  assert.deepEqual(validateCommand({ page: input.page, viewport, checks: input.checks }).launch,
-    { page: 'calendar.html', viewport });
-  assert.deepEqual(validateCommand({ ...input, checks: { page: 'calendar.html', viewport, actions } }).launch,
-    { page: 'calendar.html', viewport });
-  assert.throws(() => validateCommand({ ...input, checks: { page: 'other.html', actions } }), /page.*不一致/);
-  assert.throws(() => validateCommand({ ...input, checks: { viewport: { width: 375, height: 812 }, actions } }), /viewport.*不一致/);
-  const delivered = validateCommand({ checks: { actions, deliverSummary: '已调整' } });
-  assert.equal(delivered.deliverSummary, '已调整');
-  assert.equal(delivered.steps[0].action, 'assert_value');
-  const visible = validateCommand({ checks: { actions: [
-    { action: 'assert_visible', selector: '.nav' },
-    { action: 'assert_visible', selector: '.title', value: '备忘录' }
-  ] } });
-  assert.equal(visible.steps[0].action, 'assert_count');
-  assert.equal(visible.steps[0].minCount, 1);
-  assert.equal(visible.steps[1].action, 'assert_text');
-  assert.equal(visible.steps[1].value, '备忘录');
-  const opened = validateCommand({ checks: { page: 'index.html', actions: [
-    { action: 'open', page: 'index.html' },
-    { action: 'assert_text', selector: 'h1', value: '备忘录' }
-  ] } });
-  assert.deepEqual(opened.steps.map(step => step.action), ['assert_text']);
-});
-
-test('browser layout errors explain missing selectors and exact zero counts pass validation', () => {
-  const command = { checks: { actions: [
-    { action: 'assert_count', selector: '.card', minCount: 0, maxCount: 0 },
-    { action: 'assert_layout', scope: '#workspace', metric: 'rightInset', comparison: 'max', limit: 1 }
-  ] } };
-  assert.throws(() => validateCommand(command), /缺少 selector.*"#editor".*"#workspace"/);
-  command.checks.actions[1].selector = '#editor';
-  assert.doesNotThrow(() => validateCommand(command));
-});
-
-test('an unambiguous Inset container alias from the model is normalized', () => {
-  const inset = { action: 'assert_layout', selector: '.search', reference: '.sidebar',
-    metric: 'bottomInset', comparison: 'min', limit: 0 };
-  const spacing = { ...inset, metric: 'verticalSpacing' };
-  const submitted = { checks: { actions: [inset, spacing] } };
-  const { steps } = validateCommand(submitted);
-  assert.equal(steps[0].scope, '.sidebar');
-  assert.equal(steps[0].reference, undefined);
-  assert.equal(steps[1].reference, '.sidebar');
-  assert.equal(steps[1].scope, undefined);
-  assert.equal(submitted.checks.actions[0].scope, undefined);
-  assert.throws(() => validateCommand({ checks: { actions: [{ ...inset, scope: '.other' }] } }), /省略 reference/);
-});
-
-test('alignment defaults to equality without guessing a comparison for distances', () => {
-  const alignment = { action: 'assert_layout', selector: '.trash-link', reference: '.nav',
-    metric: 'topAlignment', tolerance: 2 };
-  const { steps } = validateCommand({ checks: { actions: [alignment] } });
-  assert.equal(steps[0].comparison, 'equals');
-  assert.equal(steps[0].limit, 0);
-  assert.equal(steps[0].tolerance, 2);
-  assert.throws(() => validateCommand({ checks: { actions: [{ ...alignment, metric: 'horizontalSpacing' }] } }),
-    /horizontalSpacing.*comparison/);
-  assert.throws(() => validateCommand({ checks: { actions: [{ action: 'screenshot' }] }, deliverSummary: '准备交付' }),
-    /交付需要通过/);
-});
-
 test('browser explains why an Inset cannot measure an element outside its scope', {
   skip: !chromium, timeout: 15000
 }, async () => {
-  const { steps } = validateCommand({ checks: { actions: [{ action: 'assert_layout', selector: '.search',
-    reference: '.sidebar', metric: 'bottomInset', comparison: 'min', limit: 0 }] } });
+  const steps = [{ action: 'assert_layout', selector: '.search',
+    scope: '.sidebar', metric: 'bottomInset', comparison: 'min', limit: 0 }];
   const result = await browserTest({
     files: { 'index.html': '<aside class="sidebar">分类</aside><main class="search">搜索</main>', 'server.js': backend },
     actions: steps
@@ -345,31 +377,29 @@ test('web agent batches source lookups and keeps older source out of model histo
       let response;
       switch (turn++) {
         case 0:
-          assert.match(messages[0].content, /workspace_files/);
-          assert.ok(tools.find(tool => tool.function.name === 'workspace_files').function.description.includes(sourceSearchExample));
-          response = readFiles({
-            search: { terms: ['brand', '@media'] },
-            contextLines: 1,
-            reads: [{ path: 'css/app.css', startLine: 2, endLine: 4 }, { path: 'css/app.css', startLine: 3, endLine: 5 }]
-          });
+          assert.match(messages[0].content, /用 glob 找路径/);
+          assert.deepEqual(tools.slice(0, 7).map(tool => tool.function.name), ['glob', 'get_project_files', 'grep', 'read', 'edit', 'write', 'apply_patch']);
+          assert.ok(!tools.some(tool => tool.function.name === 'workspace_files'));
+          response = toolBatch(call('grep', { pattern: '@media', path: 'css' }), read('css/app.css'));
           break;
         case 1: {
           const result = lastTool(messages);
-          assert.deepEqual(result.matches[1].locations, [{ path: 'css/app.css', line: 5 }]);
+          const search = messages.find(message => message.tool_call_id === 'model-grep-0');
+          assert.deepEqual(JSON.parse(search.content).matches, [{ path: 'css/app.css', line: 5, text: '@media (max-width: 400px) {' }]);
           const css = result.files.find(file => file.path === 'css/app.css');
           assert.equal(css.complete, true);
           assert.equal(css.snippets.length, 1);
           assert.equal(css.snippets[0].startLine, 1);
           assert.equal(css.snippets[0].endLine, 7);
           assert.match(messages[0].content, /CURRENT_SOURCE_/);
-          response = readFiles({ reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
+          response = read('css/app.css');
           break;
         }
         case 2:
           assert.equal(lastTool(messages).reusedSource, true);
           assert.match(text, /CURRENT_SOURCE_/);
           assert.match(text, /color: blue/);
-          response = readFiles({ reads: [{ path: 'css/app.css', startLine: 5, endLine: 6 }] });
+          response = read('css/app.css');
           break;
         case 3:
           assert.match(messages[0].content, /正在从重复读取循环恢复/);
@@ -393,13 +423,13 @@ test('web agent batches source lookups and keeps older source out of model histo
   assert.equal(totals.modelTurnsWithUsage, 4);
   assert.equal(totals.inputTokens, 400);
   assert.equal(totals.outputTokens, 80);
-  assert.equal(totals.toolCalls, 4);
-  assert.equal(totals.sourceLines, 8);
+  assert.equal(totals.toolCalls, 5);
+  assert.equal(totals.sourceLines, 7);
   assert.equal(totals.repeatedSourceLines, 0);
   assert.equal(totals.avoidedSourceLines, 14);
   assert.ok(totals.historyBytesOmitted > 4000);
   assert.ok(totals.toolOutputBytes > 2300);
-  assert.match(trace.find(event => event.name === 'workspace_files' && event.state === 'complete').result, /CURRENT_SOURCE_/);
+  assert.match(trace.find(event => event.name === 'read' && event.state === 'complete').result, /CURRENT_SOURCE_/);
   assert.match(trace.find(event => event.name === 'run_command').arguments, /COMMAND_BODY_MARKER/);
   const longFile = await workspace.inspectSource({ reads: [{ path: 'long.js' }] });
   assert.equal(longFile.files[0].snippets[0].content, files['long.js']);
@@ -421,20 +451,24 @@ test('full project reads stay available after browser operations and refresh aft
   const workspace = await createCandidateWorkspace({ files });
   t.after(() => workspace.close());
   let turn = 0;
-  let pinnedRead;
+  const pinnedReads = new Map();
   const result = await runWebAgent({
     taskId: 'full-source', baseRevision: null, prompt: '修改手机标题', files,
     signal: new AbortController().signal, saveCheckpoint() {},
     openWorkspace: () => ({ ...workspace, browse: () => ({ status: 'passed' }), async stop() {}, async remove() {} }),
-    verifyBrowser: (_files, steps) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })) }),
     publish: async next => { assert.equal(next['app.css'], 'h1{color:red}'); return 'test-revision'; },
-    onToolEvent(event) { if (event.name === 'workspace_files' && event.state === 'complete') pinnedRead = JSON.parse(event.result); },
+    onToolEvent(event) {
+      if (event.name === 'read' && event.state === 'complete') {
+        const [file] = JSON.parse(event.result).files;
+        if (file.snippets[0].content !== undefined) pinnedReads.set(file.path, file.snippets[0].content);
+      }
+    },
     complete(messages) {
       const system = messages[0].content;
       switch (turn++) {
-        case 0: return readFiles({});
+        case 0: return toolBatch(...Object.keys(files).map(path => read(path)));
         case 1:
-          assert.deepEqual(Object.fromEntries(pinnedRead.files.map(file => [file.path, file.snippets[0].content])), files);
+          assert.deepEqual(Object.fromEntries(pinnedReads), files);
           assert.match(system, /甲{12000}/);
           return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'h1' }] });
         case 2:
@@ -444,17 +478,16 @@ test('full project reads stay available after browser operations and refresh aft
         case 3:
           assert.match(system, /h1\{color:red\}/);
           assert.deepEqual(lastTool(messages).updatedSources, ['app.css']);
-          return readFiles({ reads: [{ path: 'app.css', endLine: 1 }] });
+          return read('app.css');
         case 4:
           assert.equal(lastTool(messages).reusedSource, true);
           assert.equal(lastTool(messages).reusedSourceLines, 1);
-          assert.match(lastTool(messages).nextAction, /样式尚未验收/);
-          return readFiles({ paths: ['app.css'] });
+          return read('app.css');
         case 5:
           assert.match(system, /正在从重复读取循环恢复/);
           assert.match(system, /h1\{color:red\}/);
-          return answer(JSON.stringify({ checks: { actions: [{ action: 'assert_text', value: 'Notes' }] },
-            deliverSummary: '手机标题已修改' }));
+          return call('mcp__playwright-mcp__browser_snapshot', {});
+        case 6: return call('deliver_changes', { summary: '手机标题已修改' });
         default: assert.fail('Unexpected model turn');
       }
     }
@@ -462,7 +495,7 @@ test('full project reads stay available after browser operations and refresh aft
   assert.deepEqual(result, { revision: 'test-revision' });
 });
 
-test('a prolonged workspace_files reread loop preserves the candidate', async () => {
+test('a prolonged reread loop preserves the candidate', async () => {
   const files = { 'index.html': '<h1>Notes</h1>', 'app.css': '.sidebar{}', 'server.js': backend };
   let turn = 0;
   let checkpoint;
@@ -474,22 +507,21 @@ test('a prolonged workspace_files reread loop preserves the candidate', async ()
     onUsage(delta) { skips += delta.redundantReadsSkipped ?? 0; },
     openWorkspace: () => ({
       ready: () => ({ status: 'passed' }),
-      inspectSource: async () => ({ status: 'passed', files: [{ path: 'app.css', complete: true,
-        snippets: [{ startLine: 1, endLine: 1, content: files['app.css'] }] }] }),
+      fileTool: (_name, input) => readWorkspaceFile(files[input.file_path], input),
       async stop() {}, remove: () => assert.fail('Checkpoint workspace should be kept')
     }),
     complete(messages) {
       switch (turn++) {
-        case 0: return readFiles({ paths: ['app.css'] });
-        case 1: return readFiles({ paths: ['app.css'] });
+        case 0: return read('app.css');
+        case 1: return read('app.css');
         case 2:
           assert.equal(lastTool(messages).redundantSourceRead, true);
           assert.match(messages[0].content, /上一轮只重复读取/);
-          return readFiles({ paths: ['app.css'] });
+          return read('app.css');
         case 3:
           assert.match(messages[0].content, /正在从重复读取循环恢复/);
           assert.ok(!messages.some(message => message.role === 'tool'));
-          return readFiles({ paths: ['app.css'] });
+          return read('app.css');
         default: assert.fail('Should stop after a corrective turn repeats the same read');
       }
     }
@@ -510,7 +542,6 @@ test('browser operations export screenshots in one call and exclude them from de
       browse: ({ actions: steps }) => ({ status: 'passed', steps: steps.map(step => ({ action: step.action, ok: true })),
         screenshots: [{ step: 2, data: 'image' }] }),
       async stop() {}, async remove() {} }),
-    verifyBrowser: () => assert.fail('Browser operation must not call the acceptance runner'),
     saveArtifacts([artifact]) {
       assert.match(artifact.path, /^screenshots\/browser-.+-2\.jpg$/);
       return [{ ...artifact, id: 'shot', mime: 'image/jpeg' }];
@@ -548,31 +579,30 @@ test('workspace text edits batch the page reference and can replace an asset bef
     taskId: 'asset-workflow', baseRevision: null, prompt: '更换页面背景', files, signal: t.signal,
     saveCheckpoint() {},
     openWorkspace: () => ({ ...workspace,
-      async applySource(input) { edits++; return workspace.applySource(input); },
+      async fileTool(name, input) { edits++; return workspace.fileTool(name, input); },
       browse: operations ? operations.browse : ({ actions }) => ({ status: 'passed', steps: actions.map(step => ({ action: step.action, ok: true })) }),
       async stop() {}, async remove() {}
     }),
-    verifyBrowser: (_files, actions) => ({ status: 'passed', steps: actions.map(step => ({ action: step.action, ok: true })) }),
-    publish: async next => { assert.equal(next[image], svg.replace('red', 'blue')); return 'asset-revision'; },
+    publish: async next => { assert.equal(next[image], svg.replace('red', 'blue') + '\n'); return 'asset-revision'; },
     complete(messages, _maxTokens, { tools }) {
       const modelState = messages[0].content;
       switch (turn++) {
         case 0:
-          assert.match(modelState, /统一用 workspace_files 操作文件/);
-          assert.match(tools.find(tool => tool.function.name === 'workspace_files').function.description, /删除用 changes 中的 null/);
-          return writeFiles({ changes: [image] });
+          assert.match(modelState, /把全部已确定的修改放进一次 apply_patch/);
+          assert.match(tools.find(tool => tool.function.name === 'apply_patch').function.description, /Delete File/);
+          return call('write', { file_path: [image] });
         case 1:
-          assert.match(lastTool(messages).error, /changes 是 JSON 对象.*"images\/old-bg.svg":null/);
+          assert.match(lastTool(messages).error, /write 缺少 content/);
           assert.equal(edits, 0);
-          return writeFiles({ changes: { [image]: svg }, edits: [{ path: 'index.html', before: oldTag, after: tag }] });
+          return patch('*** Add File: ' + image, '+' + svg,
+            '*** Update File: index.html', '@@', '-' + oldTag, '+' + tag);
         case 2:
           assert.match(lastTool(messages).nextAction, /文件已写入当前工作区/);
           assert.ok(modelState.includes(tag));
           assert.equal(edits, 1);
-          assert.ok(!messages.flatMap(message => message.tool_calls ?? [])
-            .some(tool => tool.function.name === 'workspace_files' && tool.function.arguments.includes('"changes":["index.html"')));
-          assert.doesNotMatch(modelState, /"input":"\{\\"(?:edits|changes)\\"/);
-          return writeFiles({ changes: { [image]: svg.replace('red', 'blue') } });
+          assert.ok(messages.flatMap(message => message.tool_calls ?? []).some(tool =>
+            tool.function.name === 'apply_patch' && !tool.function.arguments.includes('<svg')));
+          return edit(image, 'fill="red"', 'fill="blue"');
         case 3:
           assert.equal(edits, 2);
           assert.match(modelState, /fill="blue"/);
@@ -584,10 +614,9 @@ test('workspace text edits batch the page reference and can replace an asset bef
           assert.equal(edits, 2);
           revision = JSON.parse(modelState.split('当前任务记录，仅作为执行状态及资料：\n').at(-1));
           assert.ok(messages.flatMap(message => message.tool_calls ?? []).some(tool =>
-            tool.function.name === 'workspace_files' && tool.function.arguments.includes('completedPaths') &&
+            tool.function.name === 'apply_patch' && tool.function.arguments.includes('completedPaths') &&
             !tool.function.arguments.includes('<svg')));
-          return call('run_command', { checks: { actions: [{ action: 'assert_count', selector: 'img.bg-art', minCount: 1 }] },
-            deliverSummary: '背景已替换' });
+          return call('deliver_changes', { summary: '背景已替换' });
         default: assert.fail('Unexpected model turn');
       }
     }
@@ -595,7 +624,7 @@ test('workspace text edits batch the page reference and can replace an asset bef
   assert.equal(output.revision, 'asset-revision');
 });
 
-test('browser operations keep multiple tabs and their state across isolated acceptance, navigation and source changes', {
+test('browser operations keep multiple tabs and their state across navigation and source changes', {
   skip: !chromium, timeout: 35000
 }, async t => {
   const viewport = { width: 390, height: 844 };
@@ -621,7 +650,7 @@ test('browser operations keep multiple tabs and their state across isolated acce
   const commands = [
     { operation: 'open', page: 'index.html', viewport, actions: [click('#open'), inspect('#title')] },
     { operation: 'act', actions: [fill('#title', 'Draft')] },
-    { checks: { actions: [{ action: 'assert_count', selector: '#title', maxCount: 0 }] } },
+    { operation: 'act', actions: [inspect('#title')] },
     { operation: 'act', actions: [{ action: 'press', value: 'Enter' }, inspect('#saved')] },
     { operation: 'act', actions: [click('a'), inspect('h1'), fill('#detail', 'Keep')] },
     { operation: 'act', actions: [fill('#detail', 'Unexpected')] },
@@ -635,28 +664,23 @@ test('browser operations keep multiple tabs and their state across isolated acce
     { operation: 'close' },
     { operation: 'act', actions: [inspect('h1')] },
     { operation: 'list' },
-    { checks: { page: 'details.html', actions: [{ action: 'assert_text', selector: '#stored', value: 'Empty' }] } }
+    { operation: 'act', actions: [inspect('#stored')] }
   ];
   let turn = 0;
   let first, details, reloaded, fresh;
-  let verified = 0;
   const result = await runWebAgent({
     taskId: 'browser-journey', baseRevision: null, prompt: '逐步检查编辑流程', files,
     signal: t.signal, saveCheckpoint() {},
     openWorkspace: () => ({ ...workspace, browse: operations.browse, async stop() {}, async remove() {} }),
-    verifyBrowser(files, actions, _signal, context) {
-      verified++;
-      return browserTest({ files, actions, ...context }, { executablePath: chromium });
-    },
     async complete(messages, _maxTokens, { tools }) {
       const index = turn++;
-      assert.ok(tools.some(tool => tool.function.name === 'browser_operate'));
-      assert.match(messages[0].content, /browserPage.current.tabId/);
+      assert.ok(tools.some(tool => tool.function.name === 'mcp__playwright-mcp__browser_navigate'));
+      assert.match(messages[0].content, /mcp__playwright-mcp__browser_/);
       if (index) {
         const result = lastTool(messages);
         const { browserPage: page, steps } = result;
         assert.equal(result.status, [6, 7, 9, 15].includes(index) ? 'failed' : 'passed', JSON.stringify(result));
-        if (![3, 17].includes(index)) assert.equal(result.evidence, undefined);
+        assert.equal(result.evidence, undefined);
         switch (index) {
           case 1:
             assert.equal(page.reason, 'open_requested');
@@ -672,8 +696,8 @@ test('browser operations keep multiple tabs and their state across isolated acce
             assert.deepEqual(result.viewport, viewport);
             break;
           case 3:
-            assert.equal(page.reason, 'acceptance');
-            assert.equal(result.evidence.kind, 'browser');
+            assert.equal(page.state, 'reused');
+            assert.ok(steps[0].ok);
             break;
           case 4:
             assert.deepEqual(page.start, first);
@@ -746,23 +770,21 @@ test('browser operations keep multiple tabs and their state across isolated acce
             assert.deepEqual(result.pages, [reloaded]);
             break;
           case 17:
-            assert.equal(page.reason, 'acceptance');
-            assert.equal(result.evidence.kind, 'browser');
+            assert.equal(page.reason, 'source_changed');
+            assert.match(steps[0].dom, /Keep/);
             break;
         }
       }
       const command = commands[index];
       if (!command) return answer('逐步调试完成。');
-      if (command.checks) return call('run_command', command);
-      if (['act', 'navigate', 'close'].includes(command.operation)) command.tabId = (index >= 12 ? fresh : first).tabId;
+      if (['act', 'navigate', 'close'].includes(command.operation)) command.tabId = (index >= 12 && index !== 16 ? fresh : first).tabId;
       return call('browser_operate', command);
     }
   });
   assert.equal(result.summary, '逐步调试完成。');
-  assert.equal(verified, 2);
 });
 
-test('Shell and workspace_files share native files and delivery checks missing image references', async t => {
+test('Shell and the file tools share native files and delivery checks missing image references', async t => {
   const files = { 'index.html': '<link rel="stylesheet" href="app.css"><h1>Notes</h1>', 'app.css': 'body{}', 'server.js': backend };
   const broken = 'body{background-image:url("images/missing.jpg")}';
   const css = 'body{background-image:url("images/background.jpg")}';
@@ -770,68 +792,68 @@ test('Shell and workspace_files share native files and delivery checks missing i
   const workspace = await createCandidateWorkspace({ files });
   t.after(() => workspace.close());
   const command = "node -e \"const fs=require('node:fs');fs.mkdirSync('images',{recursive:true});" +
-    "fs.writeFileSync('images/candidate.jpg',Buffer.from([" + [...image].join(',') + "]));" +
+    "fs.writeFileSync('images/candidate-source.jpg',Buffer.from([" + [...image].join(',') + "]));" +
     "fs.writeFileSync('images/discard.bin',Buffer.from([0,10,255]));\"";
   let turn = 0;
   let publications = 0;
-  let editResult;
-  const acceptance = { checks: { actions: [{ action: 'assert_text', value: 'Notes' }] }, deliverSummary: '已更换背景' };
+  let publishedFiles;
+  let patchResult;
+  const delivery = { summary: '已更换背景' };
   const result = await runWebAgent({
     taskId: 'download-delivery', prompt: '更换背景', files, signal: t.signal, vision: true,
     saveCheckpoint() {}, openWorkspace: () => ({ ...workspace, stop: workspace.close, remove: workspace.close }),
     onToolEvent(event) {
-      if (event.name === 'workspace_files' && event.result) {
-        editResult = JSON.parse(event.result);
-        assert.ok(!event.result.includes('data:image/'));
-      }
+      if (event.name === 'apply_patch' && event.result) patchResult = JSON.parse(event.result);
+      if (event.name === 'read' && event.result) assert.ok(!event.result.includes('data:image/'));
     },
-    verifyBrowser(_files, actions) { return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) }; },
     publish(next) {
       publications++;
-      assert.deepEqual(next['images/background.jpg'], image);
-      assert.equal(next['app.css'], css);
-      assert.ok(!Object.hasOwn(next, 'images/candidate.jpg'));
-      assert.ok(!Object.hasOwn(next, 'images/discard.bin'));
+      publishedFiles = next;
       return 'published';
     },
     complete(messages, _maxTokens, { tools }) {
       assert.equal(publications, 0);
       switch (turn++) {
         case 0:
-          assert.ok(tools.find(tool => tool.function.name === 'workspace_files').function.parameters.properties.transfers);
-          return writeFiles({ changes: { 'app.css': broken } });
-        case 1: return call('run_command', acceptance);
+          assert.ok(tools.some(tool => tool.function.name === 'apply_patch'));
+          return write('app.css', broken);
+        case 1: return call('deliver_changes', delivery);
         case 2:
-          assert.match(lastTool(messages).nextAction, /未写入项目的图片 images\/missing\.jpg/);
+          assert.match(lastTool(messages).error, /未写入项目的图片 images\/missing\.jpg/);
           return call('run_command', { command });
         case 3:
           assert.equal(lastTool(messages).status, 'passed');
-          return readFiles({ paths: ['images/candidate.jpg', 'images/discard.bin'] });
+          return read('images/discard.bin');
         case 4:
           assert.deepEqual(lastTool(messages).files.map(({ path, kind, size }) => ({ path, kind, size })), [
-            { path: 'images/candidate.jpg', kind: 'image', size: image.length }, { path: 'images/discard.bin', kind: 'binary', size: 3 },
+            { path: 'images/discard.bin', kind: 'binary', size: 3 }
           ]);
-          return call('workspace_files', { operation: 'view', paths: ['images/candidate.jpg'] });
+          return read('images/candidate-source.jpg');
         case 5:
           assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
-          return writeFiles({ transfers: [{ from: 'images/candidate.jpg', to: 'images/background.jpg', move: true }],
-            changes: { 'images/discard.bin': null, 'notes.txt': 'Background selected' },
-            edits: [{ path: 'app.css', before: broken, after: css }, { path: 'index.html', before: '<h1>Notes</h1>', after: '<h1>Notes</h1><p>Ready</p>' }],
-            read: { paths: ['app.css', 'notes.txt'] }, view: ['images/background.jpg'] });
+          return call('run_command', { command: 'node -e "require(\'node:fs\').renameSync(\'images/candidate-source.jpg\',\'images/background.jpg\')"' });
         case 6:
-          assert.deepEqual(editResult.files.sort(), ['app.css', 'images/background.jpg', 'images/candidate.jpg', 'images/discard.bin', 'index.html', 'notes.txt']);
-          assert.deepEqual(editResult.inspection.files.map(file => file.path), ['app.css', 'notes.txt']);
-          assert.deepEqual(editResult.viewedFiles.map(file => file.path), ['images/background.jpg']);
+          return patch('*** Delete File: images/discard.bin', '*** Add File: notes.txt', '+Background selected',
+            '*** Update File: app.css', '@@', '-' + broken, '+' + css,
+            '*** Update File: index.html', '@@', '-' + files['index.html'], '+' + files['index.html'] + '<p>Ready</p>');
+        case 7:
+          assert.deepEqual(patchResult.files.sort(), ['app.css', 'images/discard.bin', 'index.html', 'notes.txt']);
+          return read('images/background.jpg');
+        case 8:
           assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
-          assert.match(messages[0].content, /<file path="images\/background\.jpg" mime="image\/jpeg" bytes="\d+" \/>/);
           assert.ok(!messages[0].content.includes(image.toString('base64')));
-          return call('run_command', acceptance);
+          return call('deliver_changes', delivery);
         default: assert.fail('Unexpected Agent turn');
       }
     }
   });
   assert.equal(publications, 1);
   assert.deepEqual(result, { revision: 'published' });
+  assert.equal(turn, 9, Object.keys(publishedFiles).join(', '));
+  assert.deepEqual(publishedFiles['images/background.jpg'], image);
+  assert.equal(publishedFiles['app.css'], css);
+  assert.ok(!Object.hasOwn(publishedFiles, 'images/candidate-source.jpg'));
+  assert.ok(!Object.hasOwn(publishedFiles, 'images/discard.bin'));
 });
 
 test('resuming a draft exposes bitmap metadata and sends screenshots only through image input', async t => {
@@ -842,7 +864,8 @@ test('resuming a draft exposes bitmap metadata and sends screenshots only throug
   const workspace = {
     ready: async () => ({ status: 'passed' }),
     snapshot: async () => ({ status: 'passed', files: { ...files, [path]: bytes } }),
-    inspectSource: input => inspectWorkspaceSource(input, { readFile: async name => name === path ? bytes : files[name] ?? null }),
+    fileTool: (_name, input) => readWorkspaceFile(input.file_path === path ? bytes : files[input.file_path], input),
+    imageFiles: async () => ({ status: 'passed', files: { [path]: bytes } }),
     browse: async () => ({ status: 'passed', steps: [{ action: 'screenshot', ok: true }], screenshots: [{ step: 1, data: bitmap }] }),
     async stop() {}, async remove() {}
   };
@@ -854,16 +877,22 @@ test('resuming a draft exposes bitmap metadata and sends screenshots only throug
     saveCheckpoint() {},
     openWorkspace(_signal, { reopen }) { assert.equal(reopen, true); return workspace; },
     reviewScreenshot(messages) {
-      assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,' + bitmap);
+      const image = messages.at(-1).content.find(part => part.type === 'image_url').image_url.url;
+      if (messages[0].content.includes('候选图')) {
+        assert.match(image, /^data:image\/jpeg;base64,/);
+        return answer(JSON.stringify({ selected: path, reason: '已查看候选图。' }));
+      }
+      assert.equal(image, 'data:image/jpeg;base64,' + bitmap);
       return answer(JSON.stringify({ status: 'passed', reason: '已查看背景。' }));
     },
     complete(messages) {
       assert.ok(!JSON.stringify(messages).includes(bitmap));
       assert.ok(messages[0].content.includes(`<file path="${path}" mime="image/jpeg" bytes="${bytes.length}" />`));
       switch (turn++) {
-        case 0: return readFiles({ paths: [path], refresh: true });
+        case 0: return read(path);
         case 1:
           assert.deepEqual(lastTool(messages).files, [{ path, kind: 'image', mime: 'image/jpeg', size: bytes.length, snippets: [] }], JSON.stringify(lastTool(messages)));
+          assert.equal(lastTool(messages).imageReview.selected, path);
           return call('browser_operate', { operation: 'open', actions: [{ action: 'screenshot' }] });
         case 2:
           assert.equal(lastTool(messages).visualReview.passed, true);
@@ -881,17 +910,18 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
   let turn = 0;
   let reviews = 0;
   let publications = 0;
-  const assertion = { action: 'assert_count', selector: 'button', minCount: 1 };
-  const browserRequest = { checks: { actions: [assertion, { action: 'screenshot' }] }, deliverSummary: '背景已更换' };
+  const screenshot = () => call('mcp__playwright-mcp__browser_take_screenshot', {});
 
   const result = await runWebAgent({
     taskId: 'visual-review', prompt: '把背景换成动漫插画，用外部图片', files, signal: t.signal,
-    saveCheckpoint() {}, openWorkspace: () => ({ ...workspace, stop: workspace.close, remove: workspace.close }),
-    async verifyBrowser(_files, actions) {
-      const hasScreenshot = actions.at(-1).action === 'screenshot';
-      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })),
-        ...(hasScreenshot && { screenshots: [{ step: actions.length, data: 'dGVzdA==' }] }) };
-    },
+    saveCheckpoint() {}, openWorkspace: () => ({
+      ...workspace, stop: workspace.close, remove: workspace.close,
+      async browse({ dsh }) {
+        const { files } = await workspace.snapshot();
+        return { status: 'passed', sourceDigest: workspaceSourceDigest(files),
+          ...(dsh === 'take_screenshot' && { screenshots: [{ step: 1, data: 'dGVzdA==' }] }) };
+      }
+    }),
     async reviewScreenshot(messages) {
       assert.match(messages[0].content, /没拍到目标场景或无法判断/);
       assert.match(messages[0].content, /图片来源.*都不在截图验收范围内/);
@@ -906,10 +936,10 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
     complete(messages) {
       assert.equal(publications, 0);
       switch (turn++) {
-        case 0: return writeFiles({ changes: { 'index.html': '<button>First attempt</button>' } });
+        case 0: return write('index.html', '<button>First attempt</button>');
         case 1: {
-          const batch = call('run_command', browserRequest);
-          batch.message.tool_calls.push(...writeFiles({ changes: { 'index.html': '<button>Queued edit</button>' } }).message.tool_calls);
+          const batch = screenshot();
+          batch.message.tool_calls.push(...write('index.html', '<button>Queued edit</button>').message.tool_calls);
           return batch;
         }
         case 2:
@@ -917,16 +947,16 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
           assert.equal(lastTool(messages).visualReview.passed, false);
           assert.equal(lastTool(messages).visualEvidence.phase, 'candidate');
           assert.equal(messages.findLast(message => message.role === 'assistant').tool_calls.length, 1);
-          return writeFiles({ changes: { 'index.html': '<button>Second attempt</button>' } });
-        case 3: return call('run_command', { checks: { actions: [assertion] } });
+          return write('index.html', '<button>Second attempt</button>');
+        case 3: return call('mcp__playwright-mcp__browser_snapshot', {});
         case 4:
           assert.equal(lastTool(messages).status, 'passed');
           assert.equal(lastTool(messages).visualReview, undefined);
-          return call('run_command', browserRequest);
+          return screenshot();
         case 5:
           assert.equal(lastTool(messages).visualReview.passed, true);
           assert.match(lastTool(messages).nextAction, /画面符合需求且项目文件和引用齐全/);
-          return call('deliver_changes', { summary: '背景已更换', evidenceCallIds: lastTool(messages).evidenceCallIds });
+          return call('deliver_changes', { summary: '背景已更换' });
         default: assert.fail('Unexpected Agent turn');
       }
     },
@@ -934,38 +964,6 @@ test('screenshots are read before the Agent decides to edit or deliver, without 
   assert.equal(reviews, 2);
   assert.equal(publications, 1);
   assert.deepEqual(result, { revision: 'published' });
-});
-
-test('the Agent repairs an extra browser-check brace and rejects ambiguous JSON before running checks', async t => {
-  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': backend };
-  const checks = { checks: { actions: [{ action: 'assert_text', selector: 'h1', value: 'Ready' }] } };
-  let attempts = 0, runs = 0;
-  const result = await runWebAgent({
-    taskId: 'repair-browser-json', prompt: '核对页面标题', files, signal: t.signal, saveCheckpoint() {},
-    openWorkspace: () => ({ ready: async () => ({ status: 'passed' }),
-      snapshot: async () => ({ status: 'passed', files }), async stop() {}, async remove() {} }),
-    async verifyBrowser(_files, actions) {
-      runs++;
-      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })) };
-    },
-    complete(messages) {
-      const attempt = attempts++;
-      if (attempt === 1) {
-        assert.equal(lastTool(messages).status, 'failed');
-        assert.equal(lastTool(messages).errorCode, 'INVALID_COMMAND_ARGUMENTS');
-      }
-      if (attempt === 2) {
-        assert.equal(lastTool(messages).status, 'passed');
-        assert.equal(lastTool(messages).argumentRepair, 'extra_closing_brace');
-        return answer('页面标题已确认。');
-      }
-      const command = call('run_command', checks);
-      command.message.tool_calls[0].function.arguments += attempt === 0 ? '}}' : '}';
-      return command;
-    }
-  });
-  assert.equal(runs, 1);
-  assert.equal(result.summary, '页面标题已确认。');
 });
 
 test('ambiguous screenshots stay unverified and repeated failed captures reuse available evidence', async t => {
@@ -1024,7 +1022,7 @@ test('ambiguous screenshots stay unverified and repeated failed captures reuse a
   assert.equal(screenshots, 3);
 });
 
-test('new website route continues a stopped workspace, reconciles writes, and publishes only current browser evidence', { timeout: 75000 }, async t => {
+test('new website route continues a stopped workspace, reconciles writes, and publishes after browser operations', { timeout: 75000 }, async t => {
   const data = await mkdtemp(join(tmpdir(), 'web-agent-app-'));
   const volumes = await mkdtemp(join(tmpdir(), 'web-agent-volumes-'));
   let app;
@@ -1036,10 +1034,6 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   let visualReviews = 0;
   const screenshot = createCanvas(8, 8).toBuffer('image/jpeg').toString('base64');
   const background = createCanvas(12, 13).toBuffer('image/png');
-  const screenshotChecks = { ...checks, actions: [
-    { action: 'assert_text', selector: '#wallpaper', value: 'Background loaded' }, ...checks.actions,
-    { action: 'inspect', selector: '#background' }, { action: 'screenshot' }
-  ] };
   const writeStarted = Promise.withResolvers();
   const page = '<link rel="stylesheet" href="styles/site.css"><button>Save</button><img id="background" width="12" height="13" src="images/bg.png"><output id="wallpaper"></output>' +
     '<script>const button=document.querySelector("button");button.addEventListener("click",()=>button.textContent="Saved");' +
@@ -1060,6 +1054,7 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       const directory = join(volumes, taskId);
       await mkdir(directory, { recursive: true });
       const workspace = await createCandidateWorkspace({ files, database, reopen }, { persistentDirectory: directory });
+      const browser = chromium ? createBrowserOperations(workspace, { executablePath: chromium }) : undefined;
       return {
         ready: workspace.ready,
         snapshot: workspace.snapshot,
@@ -1072,30 +1067,20 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
           }
           return result;
         },
-        inspectSource: workspace.inspectSource,
-        applySource: workspace.applySource,
-        stop: workspace.close,
+        fileTool: workspace.fileTool,
+        imageFiles: workspace.imageFiles,
+        async browse(input) {
+          verified = (await workspace.snapshot()).files;
+          if (browser) return browser.browse(input);
+          return { status: 'passed', dom: '- button "Saved"', sourceDigest: workspaceSourceDigest(verified),
+            ...(input.dsh === 'take_screenshot' && { screenshots: [{ step: 1, data: screenshot }] }) };
+        },
+        async stop() { await browser?.close(); await workspace.close(); },
         async remove() {
           await rm(directory, { recursive: true, force: true, maxRetries: 3 });
           removed = true;
         }
       };
-    },
-    async testBrowser(files, actions, _signal, context) {
-      verified = files;
-      if (chromium) {
-        const result = await browserTest({ ...context, files, actions }, { executablePath: chromium });
-        if (result.status === 'passed' && actions.at(-1).action === 'screenshot') {
-          const image = result.steps.find(step => step.action === 'inspect').geometry[0].image;
-          assert.deepEqual(image, { source: 'images/bg.png', loaded: true, complete: true, naturalWidth: 12, naturalHeight: 13 });
-        }
-        return result;
-      }
-      if (actions[0].selector === '#missing') {
-        return { status: 'failed', steps: [{ action: 'click', ok: false, error: '当前预览页找不到 #missing。' }] };
-      }
-      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })),
-        screenshots: [{ step: actions.length, data: screenshot }] };
     },
     async completion(_model, messages, _maxTokens, { tools }) {
       if (!tools) {
@@ -1105,9 +1090,7 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       }
       assert.ok(tools.some(tool => tool.function.name === 'deliver_changes'));
       const command = tools.find(tool => tool.function.name === 'run_command').function.parameters;
-      const actionSchema = command.properties.checks.properties.actions.items;
-      const assertText = actionSchema.anyOf.find(item => item.properties.action.enum[0] === 'assert_text');
-      assert.ok(assertText.required.includes('action') && assertText.required.includes('value'));
+      assert.equal(command.properties.checks, undefined);
       assert.ok(!tools.some(tool => ['stage_changes', 'run_playwright'].includes(tool.function.name)));
       const respond = (name, input, content) => ({ message: { ...call(name, input).message, content },
         usage: { prompt_tokens: 50, completion_tokens: 10 } });
@@ -1122,39 +1105,25 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
           assert.equal(lastTool(messages).status, 'passed');
           assert.match(lastTool(messages).output, /42/);
           return respond('confirm_recovery', { result: '测试库写入已生效', evidenceCallId: lastTool(messages).callId });
-        case 4: return respond('workspace_files', { operation: 'read', paths: ['images/bg.png'] });
+        case 4: return respond('read', { file_path: 'images/bg.png' });
         case 5:
           assert.equal(lastTool(messages).files[0].size, background.length);
           assert.doesNotMatch(messages[0].content, /iVBORw0KGgo/);
-          return respond('workspace_files', { operation: 'write', changes: { 'notes.txt': 'verification notes' } });
-        case 6:
-          return respond('run_command', { verification: 'browser', command: 'echo passed',
-            checks: { actions: [{ type: 'assert_text', selector: '#count', text: '0' }] } });
-        case 7:
-          assert.match(lastTool(messages).error, /第 1 步.*"type".*action/);
-          assert.equal(lastTool(messages).errorCode, 'INVALID_COMMAND_ARGUMENTS');
-          return respond('run_command', { verification: 'browser', checks: { ...checks, actions: [
-            { action: 'click', selector: '#missing' }, checks.actions[1]
-          ] } });
-        case 8:
-          assert.equal(lastTool(messages).errorCode, 'BROWSER_CHECK_FAILED');
-          assert.match(lastTool(messages).error, /第 1 步 click.*#missing/);
-          return respond('run_command', { verification: 'browser', checks: screenshotChecks });
+          return respond('write', { file_path: 'notes.txt', content: 'verification notes' });
+        case 6: return respond('run_command', { command: update });
+        case 7: return respond('mcp__playwright-mcp__browser_navigate', { url: 'index.html' });
+        case 8: return respond('mcp__playwright-mcp__browser_click', { target: 'button' });
         case 9:
+          assert.match(lastTool(messages).snapshot, /button "Saved"/);
+          return respond('mcp__playwright-mcp__browser_take_screenshot', {});
+        case 10:
           assert.equal(lastTool(messages).status, 'passed', JSON.stringify(lastTool(messages)));
           [artifact] = lastTool(messages).artifacts;
           assert.match(artifact.path, /^screenshots\/browser-.+\.jpg$/);
           assert.equal(artifact.data, undefined);
           originalEvidence = lastTool(messages).callId;
           return respond('complete_plan_step', { stepId: 'build', result: '保存操作通过', evidenceCallIds: [originalEvidence] });
-        case 10: return respond('run_command', { command: update });
-        case 11: return respond('deliver_changes', { summary: '保存功能已完成', evidenceCallIds: [originalEvidence] });
-        case 12:
-          assert.match(lastTool(messages).error, /当前源码一致/);
-          return respond('run_command', { verification: 'browser', checks: screenshotChecks });
-        case 13:
-          assert.equal(lastTool(messages).status, 'passed', JSON.stringify(lastTool(messages)));
-          return respond('deliver_changes', { summary: '保存功能已完成', evidenceCallIds: [lastTool(messages).callId] });
+        case 11: return respond('deliver_changes', { summary: '保存功能已完成' });
         default: return answer('Unexpected turn');
       }
     }
@@ -1237,14 +1206,14 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   const followUp = record.agent_events[commentaryIndex + 1];
   assert.equal(run.tools.find(tool => tool.id === followUp.toolCallId).name, 'run_command');
   assert.deepEqual(run.events, record.agent_events);
-  assert.equal(run.context.webAgentUsage.modelTurns, 14);
-  assert.equal(run.context.webAgentUsage.modelTurnsWithUsage, 14);
-  assert.equal(run.context.webAgentUsage.inputTokens, 700);
-  assert.equal(run.context.webAgentUsage.outputTokens, 140);
-  assert.equal(run.context.webAgentUsage.toolCalls, 14);
-  assert.equal(run.context.webAgentUsage.browserChecks, 3);
-  assert.equal(run.context.webAgentUsage.browserRetries, 1);
-  assert.equal(visualReviews, 2);
+  assert.equal(run.context.webAgentUsage.modelTurns, 12);
+  assert.equal(run.context.webAgentUsage.modelTurnsWithUsage, 12);
+  assert.equal(run.context.webAgentUsage.inputTokens, 600);
+  assert.equal(run.context.webAgentUsage.outputTokens, 120);
+  assert.equal(run.context.webAgentUsage.toolCalls, 12);
+  assert.equal(run.context.webAgentUsage.browserChecks, undefined);
+  assert.equal(run.context.webAgentUsage.browserRetries, undefined);
+  assert.equal(visualReviews, 1);
   assert.ok(run.tools.some(tool => tool.name === 'run_command' && tool.state === 'stopped'));
   assert.ok(run.tools.some(tool => tool.name === 'confirm_recovery' && tool.state === 'complete'));
   const download = await request('GET', project + '/messages/' + id + '/artifacts/' + artifact.id);
@@ -1264,15 +1233,9 @@ test('invalid commands explain the correction without opening the workspace or r
     [{ command: '' }, /非空 shell 字符串/],
     [{ command: 'pwd', timeoutMs: 20 }, /毫秒.*20000/],
     [{ command: 'pwd', verification: 'shell' }, /普通 shell 命令省略/],
-    [{ command: 'pwd', checks }, /checks 只用于/],
-    [{ verification: 'browser', checks, timeoutMs: 3000 }, /省略 timeoutMs/],
-    [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, page: '/' } }, /HTML 文件名.*index\.html/],
-    [{ verification: 'browser', command: 'touch side-effect', checks: { ...checks, viewport: { width: 100, height: 800 } } }, /视口宽度/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'assert_text', text: 'Saved' }] } }, /"text".*value/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'assert_count', selector: 'button', count: 1 }] } }, /"count".*minCount\/maxCount/],
-    [{ verification: 'browser', checks: { actions: [{ action: 'wait_for', selector: 'button' }] } }, /用 checks\.page.*assert_text/],
-    [{ checks: { page: 'index.html', viewport: { width: 390, height: 844 },
-      actions: [{ action: 'click', selector: 'button' }, { action: 'inspect' }] } }, /至少需要.*browser_operate/]
+    [{ command: 'pwd', checks }, /browser_navigate/],
+    [{ verification: 'browser', command: 'touch side-effect', checks }, /browser_navigate/],
+    [{ verification: 'backend', regression: { script: '' } }, /非空 Node.js 脚本/]
   ];
   let turn = 0;
   let checkpoint;
@@ -1280,7 +1243,6 @@ test('invalid commands explain the correction without opening the workspace or r
     taskId: 'bad-arguments', baseRevision: null, prompt: '检查命令参数',
     signal: new AbortController().signal, saveCheckpoint: value => { checkpoint = structuredClone(value); },
     openWorkspace: () => assert.fail('Invalid arguments opened a workspace'),
-    verifyBrowser: () => assert.fail('Invalid arguments started a browser'),
     complete(messages) {
       if (turn) {
         const result = lastTool(messages);
@@ -1331,13 +1293,10 @@ test('shell instructions and syntax errors guide the web agent back to POSIX sh'
   assert.equal(result.summary, '已定位 Shell 语法错误。');
 });
 
-test('command failures report the actual failed step and reuse matching delivery evidence', async () => {
+test('command failures report actual errors and browser observations support delivery', async () => {
   const base = { 'index.html': '<button>Save</button>', 'server.js': backend };
   let files = base;
   let turn = 0;
-  let checked = 0;
-  let lastBrowserCall;
-  let plainCall;
   const edit = "cat > index.html <<'HTML'\n<button>Saved</button><!--" + '备'.repeat(11000) + '-->\nHTML';
   const result = await runWebAgent({
     taskId: 'failure-feedback', baseRevision: null, prompt: '修改并验证按钮', files: base,
@@ -1345,7 +1304,9 @@ test('command failures report the actual failed step and reuse matching delivery
     openWorkspace: () => ({
       ready: async () => ({ status: 'passed' }),
       snapshot: async () => ({ status: 'passed', files }),
-      browse: async () => ({ status: 'passed', dom: '- button "Saved"', steps: [{ action: 'inspect', ok: true }] }),
+      browse: async ({ dsh }) => dsh === 'click'
+        ? { status: 'failed', error: '当前预览页找不到 #save。' }
+        : { status: 'passed', dom: '- button "Saved"' },
       async runCommand(command) {
         if (command === 'missing-tool') return { status: 'failed', exitCode: 127, output: 'missing-tool: not found' };
         assert.equal(command, edit);
@@ -1354,12 +1315,6 @@ test('command failures report the actual failed step and reuse matching delivery
       },
       async stop() {}, async remove() {}
     }),
-    async verifyBrowser(_files, actions) {
-      if (++checked === 1) {
-        return { status: 'failed', steps: [{ action: 'click', ok: false, error: '当前预览页找不到 #save。' }], dom: '- button "Saved"' };
-      }
-      return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })), dom: '- button "Saved"' };
-    },
     publish: async () => 'test-revision',
     complete(messages) {
       switch (turn++) {
@@ -1369,39 +1324,22 @@ test('command failures report the actual failed step and reuse matching delivery
           assert.match(lastTool(messages).retryHint, /node:sqlite.*\$DATABASE/);
           return call('run_command', { command: edit });
         case 2:
-          return call('run_command', { verification: 'browser', checks: { ...checks, page: 'missing.html' } });
+          return call('mcp__playwright-mcp__browser_click', { target: '#save' });
         case 3:
-          assert.match(lastTool(messages).error, /找不到 missing\.html.*index\.html/);
-          assert.equal(checked, 0);
-          return call('run_command', { verification: 'browser', checks });
+          assert.match(lastTool(messages).error, /找不到 #save/);
+          return call('mcp__playwright-mcp__browser_snapshot', {});
         case 4:
-          assert.match(lastTool(messages).error, /第 1 步 click.*找不到 #save/);
-          assert.equal(lastTool(messages).dom, '- button "Saved"');
-          return call('browser_operate', { operation: 'open', actions: [{ action: 'inspect', selector: 'button' }] });
-        case 5:
           assert.equal(lastTool(messages).status, 'passed');
-          assert.equal(lastTool(messages).dom, '- button "Saved"');
-          assert.equal(lastTool(messages).evidence, undefined);
-          plainCall = lastTool(messages).callId;
-          return call('run_command', { verification: 'browser', checks });
-        case 6:
-          lastBrowserCall = lastTool(messages).callId;
-          return call('deliver_changes', { summary: '已保存', evidenceCallIds: [lastBrowserCall, plainCall] });
-        case 7: {
-          const failure = lastTool(messages);
-          assert.equal(failure.errorCode, 'INVALID_DELIVERY_EVIDENCE');
-          assert.deepEqual(failure.evidenceCallIds, [lastBrowserCall]);
-          return call('deliver_changes', { summary: '已保存', evidenceCallIds: failure.evidenceCallIds });
-        }
+          assert.equal(lastTool(messages).snapshot, '- button "Saved"');
+          return call('deliver_changes', { summary: '已保存' });
         default: assert.fail('Unexpected extra model turn');
       }
     }
   });
   assert.deepEqual(result, { revision: 'test-revision' });
-  assert.equal(checked, 2);
 });
 
-test('backend verification reports the source edit and the browser identifies QuickJS startup failure', { timeout: 30000 }, async t => {
+test('backend verification reports source edits and QuickJS startup failure', { timeout: 30000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'web-agent-backend-'));
   const source = backend + '\nfunction setup() { db.insert("checks", { value: 1 }); }';
   const files = { 'index.html': '<h1>Ready</h1>', 'server.js': source };
@@ -1434,7 +1372,6 @@ test('backend verification reports the source edit and the browser identifies Qu
       shellCalls++;
       return workspace.runCommand(...args);
     } }),
-    verifyBrowser: (files, actions, _signal, launch) => browserTest({ files, actions, ...launch }),
     complete(messages) {
       switch (turn++) {
         case 0: return call('run_command', { command: changeAndTest, verification: 'backend' });
@@ -1447,16 +1384,10 @@ test('backend verification reports the source edit and the browser identifies Qu
           assert.equal(shellCalls, 1);
           assert.equal(lastTool(messages).errorCode, 'BACKEND_START_FAILED');
           assert.match(lastTool(messages).error, /server\.js 第 3 行.*module.*not defined/);
-          return call('run_command', { verification: 'browser', checks: { actions: [{ action: 'assert_text', value: 'Ready' }] } });
-        case 3:
-          assert.equal(lastTool(messages).errorCode, 'BACKEND_START_FAILED');
-          assert.deepEqual(lastTool(messages).steps, []);
-          assert.match(lastTool(messages).retryHint, /尚未执行/);
           return call('run_command', { command: restore });
-        case 4: return call('run_command', { verification: 'backend', command: apiCheck });
+        case 3: return call('run_command', { verification: 'backend', command: apiCheck });
         default:
           assert.equal(lastTool(messages).status, 'passed');
-          assert.equal(Object.values(checkpoint.evidence).filter(item => item.kind === 'backend').length, 1);
           return answer('已验证实际 API。');
       }
     }

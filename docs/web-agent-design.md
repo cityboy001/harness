@@ -79,8 +79,8 @@ flowchart TD
 | 类型 | 工具与输入 | 行为与输出 |
 | --- | --- | --- |
 | 文件操作 | `workspace_files({ operation, ... })` | `read` 列出、读取和搜索；`write` 下载、写文本、批量替换、复制、移动或删除；`view` 按路径看图片。查询二进制返回路径、类型和字节数。 |
-| 命令执行 | `run_command({ command?, timeoutMs?, verification?, checks? })` | Shell 从项目根目录开始，可直接读写文本和二进制。后端检查用 `regression`，正式浏览器验收用 `checks`。 |
-| 页面操作 | `browser_operate({ operation, page?, viewport?, tabId?, actions? })` | 打开和操作任务 Chromium 来检查实际页面，截图交给读图能力。 |
+| 命令执行 | `run_command({ command?, timeoutMs?, verification?, regression? })` | Shell 从项目根目录开始，可直接读写文本和二进制。后端检查用 `regression`。 |
+| 页面操作 | `mcp__playwright-mcp__browser_*` | 打开和操作任务 Chromium，使用页面快照里的元素引用。 |
 | 正式交付 | `deliver_changes({ summary, evidenceCallIds })` | 引用本任务的验证调用，请求交付当前工作区的净改动。服务端核对证据、冻结写入并应用增删改，返回新项目版本、变更路径或冲突原因。 |
 | 联网搜索 | `search_web({ query })` | 通过工作台的搜索服务查询公开网页，返回标题、链接和摘要。用于查找官方文档、技术资料和公开数据。 |
 | 网页读取 | `read_web_page({ url })` | 通过工作台读取搜索结果或用户提供的公开网页正文。 |
@@ -123,65 +123,29 @@ DeepSeek 严格模式将参数包在 `request` 中。写入模式的 `changes` �
 {"request":{"operation":"write","changes":null,"transfers":null,"downloads":[{"url":"https://example.com/photo.jpg","path":"images/background.jpg"}],"edits":[{"path":"app.css","before":"url(images/old.jpg)","after":"url(images/background.jpg)"}]}}
 ```
 
-普通 Shell 每次从项目根目录启动。`timeoutMs` 只限制 Shell。后端检查使用 `verification: "backend"` 和 `regression.script`。正式浏览器验收传 `verification: "browser"` 和 `checks`，默认验收 `index.html`。
+普通 Shell 每次从项目根目录启动。后端检查使用 `verification: "backend"` 和 `regression.script`。
 
-正式验收包含至少一项页面断言。工作台把当前源码和工作区测试 SQLite 的一致性副本交给独立的 Playwright 验收容器，浏览器从新页面和空的浏览器存储开始。需要特定页面状态时，在验收步骤里重做准备操作。每次调用都有 `callId`，验收通过后才会登记可交付的浏览器证据。
+页面复查在任务浏览器里完成。用快照里的引用模拟用户操作，然后读取新快照或截图确认结果。交付提交 `deliver_changes({ summary })`，已有计划须先登记完成。交付会检查源码和图片引用。
 
-服务端记录验证开始和结束时的源码指纹。正式证据要求执行器成功完成至少一条页面断言，且验证前后指纹一致。交付时核对证据属于当前任务，且对应即将同步的源码。后端测试可标记为 `backend`，作为补充证据。交付时引用成功验收结果顶层的 `callId`。普通读写命令的 ID 无法作为交付证据。如果误带此类 ID，且当前源码已有匹配的浏览器验收，错误结果会列出可重试交付的证据 ID。重复提交同一任务时返回已有交付结果。
-
-### Node.js 与 Playwright 断言
-
-涉及页面显示、布局或交互的源码改动，交付前必须用 Playwright 连接 Chromium，验证用户关心的实际页面行为。`deliver_changes` 对这类任务要求至少引用一条与待交付源码匹配的 Playwright 浏览器验证记录。语法检查、接口测试和源码检查可补充其他验证证据。
-
-镜像预装 Node.js、`playwright-core` 和 Chromium，容器通过 `NODE_PATH` 提供 CommonJS 模块解析。Agent 通过 `run_command` 执行 Node.js 脚本，每轮验证连接一次 CDP，在同一脚本中完成刷新、定位、交互、断言和必要截图。Playwright 负责连接和操作真实页面，`node:assert/strict` 可用于比较页面观察值。短检查可以直接用 heredoc，多步骤验证可以写成脚本复用。
-
-```sh
-node "$BROWSER_CTL" start && node <<'NODE'
-const assert = require('node:assert/strict');
-const { chromium } = require('playwright-core');
-
-async function verify() {
-  const browser = await chromium.connectOverCDP(process.env.CDP, { timeout: 5000 });
-  try {
-    const origin = new URL(process.env.PROJECT_URL).origin;
-    const page = browser.contexts().flatMap(context => context.pages())
-      .find(tab => tab.url().startsWith(origin + '/'));
-    assert.ok(page, '找不到项目标签页');
-    await page.reload({ timeout: 8000 });
-    await page.getByRole('button', { name: '保存' }).click({ timeout: 3000 });
-    const status = page.getByRole('status').getByText('保存成功', { exact: true });
-    await status.waitFor({ state: 'visible', timeout: 3000 });
-    assert.equal((await status.innerText()).trim(), '保存成功');
-    console.log('保存后显示成功提示');
-  } finally {
-    await browser.close();
-  }
-}
-
-verify().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
-NODE
-```
-
-这个脚本演示诊断用的 CDP 连接和断言方式。正式验收由工作台在独立容器中执行声明式检查并记录结果。`$BROWSER_CTL` 的启动操作可重复调用，已运行的 Chromium 会被复用。通过 CDP 接入的脚本在结束时断开客户端，Chromium 保持后台运行。
-
-正式验证脚本为每次运行准备明确的初始状态，并断言本次操作产生的结果。例如验证新增记录时，先生成本次运行独有的名称，确认列表中没有该名称，再创建记录并断言列表显示它。复测可以沿用同一个标签页和测试库。脚本通过设置路由、准备数据或清理自身创建的记录，让结果可重复。
-
-`search_web` 和 `read_web_page` 复用工作台的联网能力。任务容器可访问公网以下载文件，正式浏览器验收容器保持离线。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
+`search_web` 和 `read_web_page` 复用工作台的联网能力。任务容器可访问公网以下载文件。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
 
 辅助工具保留各自职责。`update_plan` 和 `complete_plan_step` 管理计划，`ask_user` 收集必要决定，`search_project_history` 和 `read_attachment` 读取需求资料。多个 Agent 参与时，调查可以并行，主 Agent 负责工作区写入和交付。
+
+## 浏览器工具
+
+工具名沿用 DSH Playwright MCP 的 `mcp__playwright-mcp__browser_` 前缀。用 `navigate({ url: "http://project.local/index.html" })` 打开项目，用 `snapshot({})` 获取可访问性树，再把类似 `e4` 的引用传给 `click({ target })` 或 `type({ target, text })`。跳转、切换标签页或更新源码后，重新获取快照。
+
+`tabs({ action, index?, url? })` 管理标签页，`resize({ width, height })` 调整视口，`take_screenshot({ target?, fullPage?, scale? })` 将 JPEG 截图保存为任务附件。根据快照和截图确认改动后，使用 `deliver_changes` 交付。
 
 ## 图片输入
 
 - 项目图片通过 `workspace_files.view` 从工作区读取，在模型的图片输入中查看。普通文件查询和恢复任务的上下文只携带二进制文件元数据。
-- `browser_operate` 或正式验收执行截图时，平台调用读图能力并返回结果，Agent 再决定修改或交付。截图证据保留在任务记录里。
+- DSH 浏览器截图时，平台调用读图能力并返回结果，Agent 再决定修改或交付。截图证据保留在任务记录里。
 - 发布读取项目目录中的真实字节。版本和浏览器预览之间按权限传输原始文件；已发布图片无需通过任务记录加载。
 
 ## Checkpoint 与继续
 
-Checkpoint 按任务 ID 持久化。它保存起始版本、工作区标识、任务状态、执行模式、任务列表及节点状态、当前节点 ID、近期工具结果、未确认的调用，以及最近一次验证的源码指纹和证据。原始请求与完整工具日志可按任务 ID 查阅。持久卷保存源码、Git 基线和测试库，任务 checkpoint 保存执行进度。
+Checkpoint 按任务 ID 持久化。它保存起始版本、工作区标识、任务状态、执行模式、任务列表及节点状态、当前节点 ID、近期工具结果、未确认的调用，以及近期调用。原始请求与完整工具日志可按任务 ID 查阅。持久卷保存源码、Git 基线和测试库，任务 checkpoint 保存执行进度。
 
 ```mermaid
 sequenceDiagram

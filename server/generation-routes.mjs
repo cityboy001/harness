@@ -43,13 +43,13 @@ export function registerGenerationRoutes({
   attachmentParser, modelConfig, completeText, knowledgeBlobRoot, loadKnowledgeImage,
   knowledgeVectorStore, knowledgeEmbedder, knowledgeReranker, quota, ownedProject,
   projectChat, documentExists, savedDraft,
-  config, log, store, preview, completion, testBrowser, openPlaywright,
-  openWebWorkspace, prefix, id, project, revision, activeDraft,
+  config, log, store, preview, completion,
+  openWebWorkspace, prefix, id, project, revision,
   openProjectPreview, closeProjectPreview, startDraft,
 }) {
   const generateWebsite = createWebsiteGenerator({
-    config, log, store, preview, completion, testBrowser, openPlaywright,
-    openWebWorkspace, prefix, id, project, revision, activeDraft,
+    config, log, store, preview, completion,
+    openWebWorkspace, prefix, id, project, revision,
     openProjectPreview, closeProjectPreview, startDraft,
   });
   route("POST", "/projects/:id/generate", async (request, reply) => {
@@ -489,6 +489,16 @@ export function registerGenerationRoutes({
           attachments: knowledgeDocumentId ? attachments : [],
         };
         let ocrFallback;
+        async function completeWithUsage(selected, messages, maxTokens, options) {
+          const result = await completion(selected, addUserContext(messages, userContext), maxTokens, options);
+          const inputTokens = result?.usage?.prompt_tokens;
+          if (!signal.aborted && Number.isSafeInteger(inputTokens) && inputTokens >= 0) {
+            store.run("UPDATE messages SET context_usage = ? WHERE id = ? AND state = 'running'",
+              JSON.stringify({ model: selected.model, inputTokens }), messageId);
+            notify();
+          }
+          return result;
+        }
         const turnCompletion = async (
           selected,
           messages,
@@ -497,12 +507,7 @@ export function registerGenerationRoutes({
         ) => {
           if (ocrFallback) await ocrFallback;
           try {
-            return await completion(
-              selected,
-              addUserContext(messages, userContext),
-              maxTokens,
-              options,
-            );
+            return await completeWithUsage(selected, messages, maxTokens, options);
           } catch (error) {
             if (
               !(error instanceof UnsupportedImageInputError) ||
@@ -524,12 +529,7 @@ export function registerGenerationRoutes({
               ];
             });
             await ocrFallback;
-            return completion(
-              selected,
-              addUserContext(messages, userContext),
-              maxTokens,
-              options,
-            );
+            return completeWithUsage(selected, messages, maxTokens, options);
           }
         };
         if (!quickReply && modelId !== "demo") {

@@ -98,7 +98,7 @@ ln -s "$app/node_modules" "$stage/node_modules"
 sudo -n docker image tag "$browser_image" "$previous_browser_image"
 sudo -n docker build --network=none --pull=false -t "$next_browser_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_browser_image
-COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/tool-json.mjs server/workspace-source.mjs server/workspace-wire.mjs server/project-files.mjs server/native-preview.mjs /runner/server/
+COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/tool-json.mjs server/workspace-source.mjs server/workspace-file-tools.mjs server/workspace-grep.mjs server/workspace-patch.mjs server/workspace-wire.mjs server/project-files.mjs server/native-preview.mjs /runner/server/
 COPY src/preview-document.js /runner/src/
 RUN command -v git && command -v curl && install -d -o pwuser -g pwuser -m 0700 /task && touch /task/.volume
 DOCKERFILE

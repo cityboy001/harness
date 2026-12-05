@@ -323,13 +323,14 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         } finally { clearTimeout(timer); }
       }, { allowExternal: includeMarkup, timeout: 3500 });
       if (backgroundError) throw new Error(backgroundError);
-      const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip });
+      const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip,
+        fullPage: step.fullPage, scale: step.scale });
       if (image.length > maxScreenshotBytes) throw new Error('截图超过 1 MB 上限，请缩小视口或截取具体元素。');
       return {
         screenshot: {
           data: image.toString('base64'), mimeType: 'image/jpeg',
-          width: (clip ?? viewport).width,
-          height: (clip ?? viewport).height,
+          width: !step.fullPage && step.scale !== 'device' ? (clip ?? viewport).width : undefined,
+          height: !step.fullPage && step.scale !== 'device' ? (clip ?? viewport).height : undefined,
           page: framePage(frame),
           ...(step.selector ? { selector: step.selector } : {})
         }
@@ -530,6 +531,104 @@ export async function browserTest(input, options = {}) {
   return { steps: [], ...result };
 }
 
+const dshRef = /^e\d+$/u;
+const snapshotRef = /\[ref=((?:f\d+)?e\d+)\]/u;
+
+function dshTarget(tab, target) {
+  if (!target || !dshRef.test(target)) return target;
+  const selector = tab.refs && tab.refs.documentId === tab.document?.id && tab.refs.targets.get(target);
+  if (!selector) throw new Error('元素引用已失效。请先调用 browser_snapshot，再使用最新的 target。');
+  return selector;
+}
+
+async function dshSnapshot(tab, nextRef, { target, depth, boxes } = {}) {
+  // The pinned Playwright version provides the same native element refs used by Playwright MCP.
+  const { full } = await tab.page._snapshotForAI({ timeout: actionTimeout });
+  const lines = full.split('\n').map(text => ({ text, indent: text.search(/\S/u), ref: text.match(snapshotRef)?.[1] }));
+  const frames = [];
+  for (const line of lines) {
+    while (frames.length && line.indent <= frames.at(-1).indent) frames.pop();
+    if (!line.ref) continue;
+    line.selector = (frames.at(-1)?.selector ?? '') + 'aria-ref=' + line.ref;
+    if (/^\s*- iframe\b/u.test(line.text)) {
+      frames.push({ indent: line.indent, selector: line.selector + ' >> internal:control=enter-frame >> ' });
+    }
+  }
+  let start = 0, end = lines.length, indent = 0;
+  if (target) {
+    const selector = dshTarget(tab, target);
+    if (dshRef.test(target)) {
+      start = lines.findIndex(line => line.selector === selector);
+    } else if (target !== 'body') {
+      const locator = tab.frame.locator(selector);
+      if (await locator.count() !== 1) throw new Error('快照 target 必须唯一匹配。');
+      const candidates = lines.filter(line => line.selector?.startsWith('aria-ref=') && !line.selector.includes(' >> '));
+      const matches = await Promise.all(candidates.slice(0, 150).map(line => locator.and(tab.frame.locator(line.selector)).count()));
+      start = lines.indexOf(candidates[matches.indexOf(1)]);
+      if (start === -1) {
+        const plain = (await locator.ariaSnapshot({ timeout: actionTimeout })).slice(0, 12000);
+        return plain;
+      }
+    }
+    if (start === -1) throw new Error('元素已不在页面中，请重新获取快照。');
+    if (target !== 'body') {
+      indent = lines[start].indent;
+      end = lines.findIndex((line, index) => index > start && line.indent <= indent);
+      if (end === -1) end = lines.length;
+    }
+  }
+  const selected = lines.slice(start, end).filter(line => depth === undefined || line.indent <= indent + depth * 2);
+  const existing = tab.refs?.documentId === tab.document?.id ? tab.refs?.targets : undefined;
+  const targets = target && existing ? new Map(existing) : new Map();
+  const refsBySelector = new Map([...(existing ?? [])].map(([ref, selector]) => [selector, ref]));
+  const boxLines = boxes ? selected.filter(line => line.selector).slice(0, 40) : [];
+  const bounds = new Map(await Promise.all(boxLines.map(async line => [
+    line, await tab.frame.locator(line.selector).boundingBox({ timeout: 500 }).catch(() => null)
+  ])));
+  const output = [];
+  let length = 0;
+  for (const line of selected) {
+    const box = bounds.get(line);
+    const label = box ? ' [box=' + [box.x, box.y, box.width, box.height].map(Math.round).join(',') + ']' : '';
+    const ref = line.selector && (refsBySelector.get(line.selector) ?? nextRef());
+    const rendered = (ref ? line.text.replace(snapshotRef, '[ref=' + ref + ']') : line.text).slice(indent) + label;
+    length += rendered.length + 1;
+    if (length > 12000) { output.push('…'); break; }
+    if (ref) targets.set(ref, line.selector);
+    output.push(rendered);
+  }
+  tab.refs = { documentId: tab.document?.id, targets };
+  return output.join('\n');
+}
+
+async function runDshAction(tab, input, settleNavigation, nextRef) {
+  const { dsh, target } = input;
+  const { page, frame } = tab;
+  if (dsh === 'take_screenshot') {
+    return runBrowserActions(page, frame, [{ action: 'screenshot', selector: dshTarget(tab, target),
+      fullPage: input.fullPage, scale: input.scale }], [], settleNavigation);
+  }
+  if (dsh === 'click' || dsh === 'type') {
+    const locator = frame.locator(dshTarget(tab, target));
+    const options = { timeout: actionTimeout };
+    if (dsh === 'click') {
+      const click = input.doubleClick ? 'dblclick' : 'click';
+      await locator[click]({ ...options, button: input.button, modifiers: input.modifiers });
+    } else {
+      await locator.fill(input.slowly ? '' : input.text, options);
+      if (input.slowly) await locator.pressSequentially(input.text, { ...options, delay: 25 });
+      if (input.submit) await locator.press('Enter', options);
+    }
+    await settleNavigation();
+  }
+  if (dsh === 'resize') {
+    const viewport = { width: input.width, height: input.height };
+    await page.setViewportSize(viewport);
+    tab.document = { ...tab.document, viewport };
+  }
+  return { status: 'passed', dom: await dshSnapshot(tab, nextRef, dsh === 'snapshot' ? input : undefined) };
+}
+
 export function createBrowserOperations(workspace, { executablePath } = {}) {
   const tabs = new Map();
   const crashedTabs = new Map();
@@ -550,13 +649,16 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     return { ...details, status: 'failed', errorCode: 'BROWSER_TAB_CRASHED', error: crashError,
       browserPage: { state: 'closed', reason: 'page_crashed', previous } };
   }
-  let browser;
+  let browser, activeTabId;
+  let lastRef = 0;
+  const nextRef = () => 'e' + ++lastRef;
 
   async function close() {
     await browser?.close().catch(() => {});
     browser = undefined;
     tabs.clear();
     crashedTabs.clear();
+    activeTabId = undefined;
   }
 
   async function newTab(viewport) {
@@ -586,7 +688,8 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       if (frame !== page.mainFrame()) return;
       const url = new URL(frame.url());
       tab.document = url.origin === workspace.url ? {
-        tabId, id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search, viewport
+        tabId, id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search,
+        ...(url.hash && { hash: url.hash }), viewport: page.viewportSize()
       } : undefined;
     });
     return tab;
@@ -602,7 +705,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
   }
 
-  async function browse({ operation, tabId, documentId, actions = [], page, viewport }) {
+  async function operate({ operation, tabId, documentId, actions = [], page, viewport, search, hash, dshInput }) {
     if (operation === 'list') {
       return { status: 'passed', pages: [...tabs.values()].map(tab => tab.document).filter(Boolean) };
     }
@@ -624,7 +727,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       error: '最多同时打开 ' + maxTabs + ' 个标签页。用 list 查看，再用 close 关闭一个页面。' };
     const validated = actions.length ? previewActions(actions) : [];
     if (!validated || validated.some(step => step.action.startsWith('assert_'))) {
-      return { status: 'failed', error: '浏览器操作只接受交互和观察。断言用 run_command 的 checks。', steps: [] };
+      return { status: 'failed', error: '浏览器操作只接受交互和观察。请观察操作后的页面状态。', steps: [] };
     }
     const snap = await workspace.snapshot();
     if (snap.status !== 'passed') return snap;
@@ -654,16 +757,23 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       if (opening) tab = await newTab(launch.viewport);
       const settleNavigation = () => waitForDocument(tab);
       if (state !== 'reused') {
-        const search = !navigating && targetPage === active?.page ? active.search : '';
-        await tab.page.goto(workspace.url + '/' + targetPage + search, { waitUntil: 'domcontentloaded', timeout: 5000 });
+        const query = search ?? (!navigating && targetPage === active?.page ? active.search : '');
+        const fragment = hash ?? (!navigating && targetPage === active?.page ? active.hash ?? '' : '');
+        await tab.page.goto(workspace.url + '/' + targetPage + query + fragment, { waitUntil: 'domcontentloaded', timeout: 5000 });
         await settleNavigation();
         tab.loadedDigest = digest;
       }
       start = tab.document;
-      const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
+      const result = dshInput ? await runDshAction(tab, dshInput, settleNavigation, nextRef)
+        : await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
       if (tab.crashed) return crashedResult(tab.document ?? start ?? previous, result);
-      result.errors.push(...tab.errors.splice(0));
-      if (result.errors.length) result.status = 'failed';
+      const pageErrors = tab.errors.splice(0);
+      if (dshInput) {
+        if (pageErrors.length) result.consoleErrors = pageErrors;
+      } else {
+        result.errors.push(...pageErrors);
+        if (result.errors.length) result.status = 'failed';
+      }
       return { ...result, sourceDigest: digest, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
       if (tab && (tab.crashed || /target crashed|page crashed/i.test(String(error?.message)))) {
@@ -671,10 +781,50 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
         return crashedResult(tab.document ?? start ?? previous);
       }
       const pageAvailable = tab && tabs.has(tab.tabId) && !tab.page.isClosed();
+      if (opening && tab && !start) await closeTab(tab);
       return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
         browserPage: { state: pageAvailable ? 'unchanged' : 'closed', reason: 'browser_error', previous, start,
           ...(pageAvailable && { current: tab.document }) } };
     }
+  }
+  const projectUrl = ({ page, search, hash }) => 'http://project.local/' + page.split('/').map(encodeURIComponent).join('/') + search + (hash ?? '');
+  function listedTabs() {
+    return [...tabs.values()].filter(tab => tab.document);
+  }
+  async function browse(input) {
+    const { dsh, action, index, page, search, hash } = input;
+    if (!dsh) return operate(input);
+    const available = listedTabs();
+    const current = tabs.get(activeTabId);
+    const select = tab => { activeTabId = tab?.tabId; };
+    const listed = () => ({ status: 'passed', pages: listedTabs().map(({ document, tabId }, index) => ({
+      index, url: projectUrl(document), current: tabId === activeTabId
+    })) });
+    if (dsh === 'tabs' && action === 'list') return listed();
+    if (dsh === 'tabs' && (action === 'select' || action === 'close')) {
+      const tab = index === undefined && action === 'close' ? current : available[index];
+      if (!tab) return { status: 'failed', error: '标签页不存在。请先用 browser_tabs 的 list 查看。' };
+      if (action === 'close') {
+        await closeTab(tab);
+        if (tab === current) select(listedTabs().at(-1));
+      } else select(tab);
+      return listed();
+    }
+    const navigating = dsh === 'navigate';
+    const opening = (navigating && !current) || (dsh === 'tabs' && action === 'new');
+    if (!opening && !current) {
+      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND', error: '当前没有活动标签页。请先用 browser_navigate 打开项目预览。' };
+    }
+    const result = await operate({ operation: opening ? 'open' : navigating ? 'navigate' : 'act',
+      tabId: current?.tabId, page, search, hash, dshInput: input });
+    const active = result.browserPage?.current;
+    if (active && opening) activeTabId = active.tabId;
+    if (result.errorCode === 'BROWSER_TAB_CRASHED') {
+      if (result.browserPage.previous?.tabId === activeTabId) select(undefined);
+      result.error = '浏览器标签页已崩溃。请用 browser_navigate 重开并检查实际页面。';
+    }
+    if (active) result.url = projectUrl(active);
+    return result;
   }
   return { browse, close };
 }
@@ -705,6 +855,7 @@ if (import.meta.main) {
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
             else if (persistent && message.op === 'inspect_source') await respond(await workspace.inspectSource(message.input));
             else if (persistent && message.op === 'apply_source') await respond(await workspace.applySource(message.input));
+            else if (persistent && message.op === 'file_tool') await respond(await workspace.fileTool(message.name, message.args));
             else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'image_files') await respond(await workspace.imageFiles(message.paths));

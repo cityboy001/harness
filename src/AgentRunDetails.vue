@@ -155,7 +155,9 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
               <template v-if="usage.redundantBackendChecksSkipped">
                 <dt>跳过的同版本回归</dt><dd>{{ formatCount(usage.redundantBackendChecksSkipped) }} 次</dd>
               </template>
-              <dt>浏览器验收</dt><dd>{{ formatCount(usage.browserChecks ?? 0) }} 次，失败后重试 {{ formatCount(usage.browserRetries ?? 0) }} 次</dd>
+              <template v-if="usage.browserChecks !== undefined">
+                <dt>浏览器验收</dt><dd>{{ formatCount(usage.browserChecks) }} 次，失败后重试 {{ formatCount(usage.browserRetries ?? 0) }} 次</dd>
+              </template>
             </dl>
           </details>
           <details v-if="!webTimeline" class="agent-reasoning"><summary>模型思考</summary>

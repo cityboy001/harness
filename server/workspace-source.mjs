@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
 import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxTextFileBytes, maxWorkspaceFileBytes, maxWorkspaceFiles,
-  maxWorkspaceImagesPerCall, projectFileMime, projectFilePath, projectFileSize, sameProjectFile, textProjectFile, workspaceSnapshotFits } from './project-files.mjs';
+  projectFileMime, projectFilePath, projectFileSize, sameProjectFile, textProjectFile, workspaceSnapshotFits } from './project-files.mjs';
 
 export const webSourcePath = projectFilePath;
 export const maxWorkspaceSourceFiles = maxWorkspaceFiles;
@@ -15,33 +15,8 @@ export function workspaceSourceDigest(files) {
 }
 
 const maxMatchesPerTerm = 10;
-const path = { type: 'string', description: '项目根目录下的相对文件路径，例如 css/app.css、images/bg.jpg 或 docs/guide.pdf。' };
-const line = { type: 'integer', minimum: 1 };
-
 export const sourceSearchExample = JSON.stringify({ search: { terms: ['.grid{'], paths: ['app.css'], contextLines: 1 } });
 
-const readProperties = {
-  paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '一次读取所列文件的全文，例如 ["index.html","app.css"]。' },
-  search: {
-    type: 'object', additionalProperties: false, required: ['terms'],
-    description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
-    properties: {
-      terms: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 120 },
-        description: '区分大小写的字面字符串。返回每个关键词最多 10 个匹配位置。' },
-      paths: { type: 'array', minItems: 1, maxItems: 12, items: path, description: '省略时查整个项目。' },
-      contextLines: { type: 'integer', minimum: 0, maximum: 8, description: '命中行前后的行数，默认 2。设为 0 时只返回匹配位置。' }
-    }
-  },
-  refresh: { type: 'boolean', description: '源码未变但确实需要重新查看同一批片段时设为 true。' },
-  reads: {
-    type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
-    items: { type: 'object', additionalProperties: false, required: ['path'],
-      properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
-        endLine: { ...line, description: '含结束行。不超过 3MB 的文件会忽略行号并返回全文。' } } }
-  }
-};
-
-const editPath = { ...path, description: path.description + ' 局部替换用于文本。' };
 export const imageSourcePath = /\.(?:svg|avif|bmp|ico|png|jpe?g|webp|gif)$/i;
 
 export function omitEncodedImages(text) {
@@ -115,78 +90,7 @@ export function parseSourceEditArguments(raw) {
   return parse(parts.join(''));
 }
 
-const writeProperties = {
-  edits: {
-    type: 'array', minItems: 1,
-    description: batchEditFormat,
-    items: {
-      type: 'object', additionalProperties: false, required: ['path', 'before', 'after'],
-      properties: {
-        path: editPath,
-        before: { type: 'string', minLength: 1, description: '从 path 对应的最新源码复制唯一原文。' + jsonSourceText },
-        after: { type: 'string', description: '替换后的正文。用空字符串删除这段原文。' + jsonSourceText }
-      }
-    }
-  },
-  changes: {
-    type: 'object', minProperties: 1,
-    additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    description: changesFormat + '可以和 edits 一起提交，例如 ' + replaceImageExample,
-  }
-};
-const imagePaths = { type: 'array', minItems: 1, maxItems: maxWorkspaceImagesPerCall, items: path };
-
-export const workspaceFilesTool = {
-  type: 'function',
-  function: {
-    name: 'workspace_files',
-    description: '操作项目工作区的文本和二进制文件。read 列出、读取或搜索，例如 ' + sourceSearchExample +
-      '。用 read 查询源码，优先一次查多个文件或关键词。view 按项目路径看图。write 可同时新增、修改、移动、删除不同文件，并用 read 查询或 view 看写入后的文件。删除用 changes 中的 null。' +
-      '先下载到候选路径并看图：' + candidateExample + '。选定后原子更新引用并清理：' + commitImageExample +
-      '。transfers 可直接覆盖已有目标，每个目标只能写一次，不要先用 changes 删除它。原样移动保持扩展名类型。edits 可对同一文件顺序提交多条。读写示例：{"operation":"write","changes":{"notes.txt":"新内容","unused.svg":null},"read":{"paths":["index.html","notes.txt"]}}。',
-    parameters: {
-      type: 'object', additionalProperties: false, required: ['operation'],
-      properties: {
-        operation: { type: 'string', enum: ['read', 'write', 'view'] },
-        ...readProperties,
-        ...writeProperties,
-        read: { type: 'object', additionalProperties: false, properties: readProperties,
-          description: 'write 成功后查询。使用与独立 read 相同的 paths、reads、search；优先指定所需文件。' },
-        view: { ...imagePaths, description: 'write 成功后看 1 至 3 张图。下载候选时填入它们的路径，一次取得图片内容。' },
-        downloads: { type: 'array', minItems: 1, maxItems: 3,
-          description: '从任务容器下载文件并原样写到项目路径。可和 edits 一起更新引用，例如 [{"url":"https://example.com/background.jpg","path":"images/bg.jpg"}]。',
-          items: { type: 'object', additionalProperties: false, required: ['url', 'path'],
-            properties: { url: { type: 'string', description: '实际文件的 HTTP 或 HTTPS 地址。' }, path } } },
-        transfers: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
-          description: '复制或移动实际文件。例 [{"from":"images/candidate.jpg","to":"images/background.jpg","move":true}]。move 为 false 时保留原文件。',
-          items: { type: 'object', additionalProperties: false, required: ['from', 'to', 'move'],
-            properties: { from: path, to: path, move: { type: 'boolean' } } } },
-      },
-    },
-  },
-};
-
-export function workspaceFileRequest(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError(422, 'workspace_files 参数必须是对象。');
-  const { operation, ...options } = input;
-  if (operation === 'read') validateSourceInspection(options);
-  else if (operation === 'write') {
-    const { read, view, ...write } = options;
-    validateSourceEditShape(write);
-    if (read !== undefined) validateSourceInspection(read);
-    if (view !== undefined && !validImagePaths(view)) throw new PublicError(422, 'write.view 需要 1 至 3 个不同的项目图片路径。');
-    return { operation, options: write, read, view };
-  }
-  else if (operation !== 'view' || Object.keys(options).length !== 1 || !Array.isArray(options.paths) ||
-      !validImagePaths(options.paths)) {
-    throw new PublicError(422, 'workspace_files 使用 read、write 或 view；view 需要 1 至 3 个项目图片路径。');
-  }
-  return { operation, options };
-}
-
 const validPath = value => typeof value === 'string' && webSourcePath.test(value);
-const validImagePaths = paths => Array.isArray(paths) && paths.length >= 1 && paths.length <= maxWorkspaceImagesPerCall &&
-  new Set(paths).size === paths.length && paths.every(name => validPath(name) && imageSourcePath.test(name));
 const validLine = value => Number.isSafeInteger(value) && value >= 1;
 const hasOnly = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).every(key => keys.includes(key));
@@ -339,7 +243,7 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
           return path !== name && typeof content === 'string' && content.includes(before);
         }).slice(0, 3) : [];
       const hint = matchingPaths.length ? '这段原文出现在 ' + matchingPaths.join('、') + '。请核对 path。'
-        : '请使用 workspace_files 的 read 和 search 查找当前原文，再从目标文件复制唯一片段。';
+        : '请使用 read 或 grep 查找当前原文，再从目标文件复制唯一片段。';
       bad(location + (start < 0 ? '，找不到这段原文。' : '，这段原文出现多次。') + 'before 需要唯一匹配。' + hint + '本批替换尚未写入。');
     }
     changes[name] = source.slice(0, start) + after + source.slice(start + before.length);

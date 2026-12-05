@@ -5,7 +5,7 @@ import { join } from "node:path";
 import Fastify, { LogController } from "fastify";
 import { registerAgentTraceRoutes } from "./agent-trace-routes.mjs";
 import { registerAttachmentRoutes } from "./attachments.mjs";
-import { makeBrowserSession, makeBrowserTester, makeWebWorkspace } from "./browser-tester.mjs";
+import { makeWebWorkspace } from "./browser-tester.mjs";
 import { makeDocumentParser } from "./document-parser.mjs";
 import { registerGeneratedFileRoutes } from "./generated-file-routes.mjs";
 import { registerGenerationRoutes } from "./generation-routes.mjs";
@@ -129,10 +129,6 @@ export async function createApp(config) {
     model: config.rerankModel,
     request: config.rerankFetch,
   });
-  const testBrowser =
-    config.testBrowser ?? makeBrowserTester(config.browserLauncher);
-  const openPlaywright =
-    config.openPlaywright ?? makeBrowserSession(config.browserLauncher);
   const openWebWorkspace =
     config.openWebWorkspace ?? makeWebWorkspace(config.browserLauncher);
   const prefix = config.basePath ?? "";
@@ -745,8 +741,8 @@ export async function createApp(config) {
     draftPreviews, attachmentParser, modelConfig, completeText, knowledgeBlobRoot,
     loadKnowledgeImage, knowledgeVectorStore, knowledgeEmbedder, knowledgeReranker,
     quota, ownedProject, projectChat, documentExists, savedDraft,
-    config, log: app.log, store, preview, completion, testBrowser, openPlaywright,
-    openWebWorkspace, prefix, id, project, revision, activeDraft,
+    config, log: app.log, store, preview, completion,
+    openWebWorkspace, prefix, id, project, revision,
     openProjectPreview, closeProjectPreview, startDraft,
   });
   route("POST", "/projects/:id/preview/start", async (request) =>
