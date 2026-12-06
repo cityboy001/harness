@@ -15,6 +15,7 @@ import { browserTest, createBrowserOperations } from '../server/browser-runner.m
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { openBrowserSession } from '../server/browser-tester.mjs';
 import { runWebAgent } from '../server/web-agent.mjs';
+import { recordToolLoop } from '../server/web-agent-progress.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
 import { readCompletionStream } from '../server/models.mjs';
@@ -36,7 +37,7 @@ const writeFiles = input => call('workspace_files', { operation: 'write', ...inp
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
 
-test('public progress appears between tool batches, with a factual fallback when the model stays silent', async t => {
+test('the timeline gets model commentary and tool events without synthetic tool count updates', async t => {
   const events = [];
   const previewCall = name => call(name, {}).message.tool_calls[0];
   const turns = [
@@ -53,8 +54,7 @@ test('public progress appears between tool batches, with a factual fallback when
     onCommentary: detail => events.push(detail),
     onToolEvent: ({ state, name }) => { if (state === 'running') events.push(name); }
   });
-  assert.deepEqual(events, ['先打开预览。', 'open_preview', 'close_preview', 'open_preview',
-    '上一阶段执行了 3 次工具调用，其中 1 次未成功。正在继续处理任务。', 'close_preview']);
+  assert.deepEqual(events, ['先打开预览。', 'open_preview', 'close_preview', 'open_preview', 'close_preview']);
   assert.equal(result.summary, '检查完成。');
 });
 
@@ -131,7 +131,7 @@ test('browser acceptance identifies what intercepts a visible button click', { s
 });
 
 test('the agent reuses source searches and runs the same backend regression before and after a fix', async () => {
-  const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend };
+  const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend, 'data.txt': 'x'.repeat(128 * 1024) };
   const workspace = await createCandidateWorkspace({ files });
   const fixed = backend.replace('true', 'false');
   const script = 'require("node:assert/strict").equal(process.env.FIXTURE, "fixed");';
@@ -321,10 +321,40 @@ test('source inspection accepts misplaced context lines only with a valid search
   assert.throws(() => validateSourceInspection({ search: { ...search, contextLines: 2 }, contextLines: 1 }), /不一致.*search\.contextLines/);
 });
 
+test('small projects provide all source before the first call and reuse it without opening the workspace', async () => {
+  const files = { 'index.html': '<h1>Notes</h1>', 'server.js': backend,
+    'js/app.js': 'const NotesService = {};', 'images/hero.png': Buffer.alloc(80 * 1024) };
+  let turn = 0;
+  const result = await runWebAgent({
+    taskId: 'small-source', baseRevision: null, prompt: '定位 NotesService', files,
+    signal: new AbortController().signal, saveCheckpoint() {},
+    openWorkspace: () => assert.fail('Startup and cached source lookup should use the supplied files'),
+    complete(messages) {
+      const system = messages[0].content;
+      assert.match(system, /已提供项目全部文本源码/);
+      assert.match(system, /<source path="index.html">\n<h1>Notes<\/h1>/);
+      assert.match(system, /<source path="server.js">/);
+      assert.match(system, /<source path="js\/app.js">\nconst NotesService/);
+      assert.match(system, /<file path="images\/hero.png" mime="image\/png" bytes="81920"/);
+      if (turn++ === 0) {
+        const first = readFiles({ search: { terms: ['NotesService'] } });
+        return { ...first, message: { ...first.message, reasoning_content: '保留工具调用对应的上下文。' } };
+      }
+      assert.equal(messages.findLast(message => message.role === 'assistant').reasoning_content, '保留工具调用对应的上下文。');
+      const lookup = lastTool(messages);
+      assert.equal(lookup.reusedSource, true);
+      assert.deepEqual(lookup.matches[0].locations, [{ path: 'js/app.js', line: 1 }]);
+      assert.equal(lookup.files[0].snippets[0].content, undefined);
+      return answer('NotesService 位于 js/app.js。');
+    },
+  });
+  assert.deepEqual(result, { summary: 'NotesService 位于 js/app.js。' });
+});
+
 test('web agent batches source lookups and keeps older source out of model history', async (t) => {
   const title = 'CURRENT_SOURCE_' + 'x'.repeat(2300);
   const command = 'node -e "/*' + 'x'.repeat(2200) + 'COMMAND_BODY_MARKER*/"';
-  const files = { 'index.html': '<h1 class="brand">Notes</h1>', 'server.js': backend, 'long.js': '汉'.repeat(5000),
+  const files = { 'index.html': '<h1 class="brand">Notes</h1>', 'server.js': backend, 'long.js': '汉'.repeat(45000),
     'css/app.css': ['.brand {', '  color: red;', '  /* ' + title + ' */', '}', '@media (max-width: 400px) {',
       '  .brand { color: blue; }', '}'].join('\n') };
   const workspace = await createCandidateWorkspace({ files });
@@ -345,6 +375,7 @@ test('web agent batches source lookups and keeps older source out of model histo
       let response;
       switch (turn++) {
         case 0:
+          assert.doesNotMatch(messages[0].content, /\n已提供项目全部文本源码。/);
           assert.match(messages[0].content, /workspace_files/);
           assert.ok(tools.find(tool => tool.function.name === 'workspace_files').function.description.includes(sourceSearchExample));
           response = readFiles({
@@ -417,7 +448,7 @@ test('web agent batches source lookups and keeps older source out of model histo
 
 test('full project reads stay available after browser operations and refresh after a write', async t => {
   const files = { 'index.html': '<h1>Notes</h1>\r\n', 'app.css': '/* ' + '甲'.repeat(12000) + ' */\n',
-    'app.js': '/* ' + '乙'.repeat(12000) + ' */\n', 'server.js': backend };
+    'app.js': '/* ' + '乙'.repeat(12000) + ' */\n', 'server.js': backend, 'data.txt': 'x'.repeat(128 * 1024) };
   const workspace = await createCandidateWorkspace({ files });
   t.after(() => workspace.close());
   let turn = 0;
@@ -462,8 +493,8 @@ test('full project reads stay available after browser operations and refresh aft
   assert.deepEqual(result, { revision: 'test-revision' });
 });
 
-test('a prolonged workspace_files reread loop preserves the candidate', async () => {
-  const files = { 'index.html': '<h1>Notes</h1>', 'app.css': '.sidebar{}', 'server.js': backend };
+test('a prolonged workspace_files reread loop prompts a change of tool at the eleventh identical result', async () => {
+  const files = { 'index.html': '<h1>Notes</h1>', 'app.css': '.sidebar{}', 'server.js': backend, 'data.txt': 'x'.repeat(128 * 1024) };
   let turn = 0;
   let checkpoint;
   let skips = 0;
@@ -474,29 +505,155 @@ test('a prolonged workspace_files reread loop preserves the candidate', async ()
     onUsage(delta) { skips += delta.redundantReadsSkipped ?? 0; },
     openWorkspace: () => ({
       ready: () => ({ status: 'passed' }),
+      snapshot: () => ({ status: 'passed', files }),
       inspectSource: async () => ({ status: 'passed', files: [{ path: 'app.css', complete: true,
         snippets: [{ startLine: 1, endLine: 1, content: files['app.css'] }] }] }),
-      async stop() {}, remove: () => assert.fail('Checkpoint workspace should be kept')
+      async stop() {}, async remove() {}
     }),
     complete(messages) {
-      switch (turn++) {
-        case 0: return readFiles({ paths: ['app.css'] });
-        case 1: return readFiles({ paths: ['app.css'] });
-        case 2:
-          assert.equal(lastTool(messages).redundantSourceRead, true);
-          assert.match(messages[0].content, /上一轮只重复读取/);
-          return readFiles({ paths: ['app.css'] });
-        case 3:
-          assert.match(messages[0].content, /正在从重复读取循环恢复/);
-          assert.ok(!messages.some(message => message.role === 'tool'));
-          return readFiles({ paths: ['app.css'] });
-        default: assert.fail('Should stop after a corrective turn repeats the same read');
+      if (++turn <= 12) {
+        assert.doesNotMatch(messages[0].content, /连续 11 次相同/);
+        return readFiles({ paths: ['app.css'] });
       }
+      assert.equal(turn, 13);
+      assert.match(messages[0].content, /连续 11 次相同.*更换参数或工具/);
+      return answer('已定位样式。');
     }
   });
-  await assert.rejects(run, /已停止重复读取.*工作区已保留/);
-  assert.equal(skips, 3);
+  assert.equal((await run).summary, '已定位样式。');
+  assert.equal(skips, 11);
   assert.deepEqual(checkpoint.sourcePaths, ['app.css']);
+});
+
+test('tool loop detection compares complete contiguous groups and ignores per-call metadata', () => {
+  for (let size = 2; size <= 10; size++) {
+    const calls = [];
+    for (let index = 0; index < size * 7; index++) {
+      const args = index % 2 ? { a: 1, b: 2 } : { b: 2, a: 1 };
+      const result = { status: 'passed', text: index % size, callId: String(index), elapsedMs: index };
+      const notice = recordToolLoop(calls, { name: index % size ? 'inspect' : 'open', args, result });
+      if (index === size * 6 - 1) assert.match(notice, new RegExp(`${size} 个工具调用.*重复了 6 组`));
+      else assert.equal(notice, undefined);
+    }
+  }
+  const calls = [];
+  for (let i = 0; i < 72; i++) {
+    const notice = recordToolLoop(calls, { name: 'inspect', args: {}, result: { response: { elapsedMs: i } } });
+    assert.equal(notice, undefined);
+  }
+});
+
+test('full tool history preserves original arguments, results and the request prefix beyond three rounds', async t => {
+  const history = [];
+  const saved = [];
+  const output = 'result-'.repeat(600) + 'full-result-end';
+  const providerArguments = '{ "provider_field": null }';
+  let turn = 0;
+  let previous;
+  await runWebAgent({
+    taskId: 'full-history', baseRevision: null, prompt: '检查项目预览', signal: t.signal,
+    fullHistory: history, appendHistory: messages => saved.push(...structuredClone(messages)),
+    saveCheckpoint() {}, controlPreview: () => ({ status: 'passed', output }),
+    complete(messages) {
+      if (previous) assert.deepEqual(messages.slice(0, previous.length), previous);
+      previous = structuredClone(messages);
+      assert.equal(messages.filter(message => message.role === 'tool').length, turn);
+      for (const entry of messages.filter(message => message.role === 'tool')) {
+        assert.equal(JSON.parse(entry.content).output, output);
+      }
+      if (++turn === 6) return answer('核对完成。');
+      const result = call('close_preview', {});
+      result.message.tool_calls[0].id += '-' + turn;
+      result.message.tool_calls[0].providerArguments = providerArguments;
+      return result;
+    },
+  });
+  assert.deepEqual(history, saved);
+  const assistants = history.filter(message => message.role === 'assistant');
+  assert.equal(assistants.length, 5);
+  assert.ok(assistants.every(message => message.tool_calls[0].function.arguments === providerArguments));
+});
+
+test('a website progress review at 250 turns can continue, then stop and resume the same task', { timeout: 30000 }, async t => {
+  const data = await mkdtemp(join(tmpdir(), 'builder-progress-review-'));
+  let turns = 0;
+  let resumes = false;
+  let reopened = false;
+  let files = {};
+  const reviews = [];
+  const app = await createApp({
+    data, origin, deepseekKey: 'fixture', dailyUser: 1, generationTimeoutMs: 0,
+    openWebWorkspace(_taskId, _files, _database, _signal, { reopen }) {
+      reopened ||= reopen;
+      return {
+        ready: () => ({ status: 'passed' }),
+        async applySource({ changes }) {
+          files = { ...files, ...changes };
+          return { status: 'passed', files: Object.keys(changes) };
+        },
+        snapshot: () => ({ status: 'passed', files }),
+        async stop() {},
+        remove: () => assert.fail('Resumable work must keep the workspace'),
+      };
+    },
+    completion(_model, messages, _maxTokens, { tools }) {
+      if (!tools) {
+        const { turns } = JSON.parse(messages[1].content);
+        reviews.push(turns);
+        return answer(JSON.stringify(turns === 250
+          ? { decision: 'continue', reason: '还有明确的验收目标。', nextGoal: '确认搜索结果。' }
+          : { decision: 'stop', reason: '验收条件仍不明确。' }));
+      }
+      if (resumes) {
+        assert.ok(messages.some(message => typeof message.content === 'string' && message.content.includes('<h1>已保存的候选页</h1>')));
+        assert.equal(messages.filter(message => message.role === 'tool').length, 300);
+        return answer('已经核对原任务。');
+      }
+      if (turns === 0) {
+        turns++;
+        return writeFiles({ changes: { 'index.html': '<h1>已保存的候选页</h1>' } });
+      }
+      if (++turns === 251) assert.ok(messages.some(message => typeof message.content === 'string' && message.content.includes('确认搜索结果。')));
+      return call('close_preview', {});
+    },
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(data, { recursive: true, force: true, maxRetries: 3 });
+  });
+  let cookie;
+  const request = (method, path, payload) => app.inject({
+    method, url: '/api/' + path, payload, headers: { origin, ...(cookie && { cookie }) },
+  });
+  const registration = await request('POST', 'register', { name: 'progress-review-owner', password: 'fixture-password' });
+  cookie = registration.headers['set-cookie'].split(';')[0];
+  const project = 'projects/' + (await request('POST', 'projects', { name: 'Progress review' })).json().id;
+  const started = await request('POST', project + '/generate', { prompt: '验收搜索结果' });
+  assert.equal(started.statusCode, 202, started.body);
+  const { id } = started.json();
+  async function waitFor(state) {
+    for (let i = 0; i < 200; i++) {
+      const item = (await request('GET', project)).json().messages.find(item => item.id === id);
+      assert.notEqual(item?.state, 'failed', item?.response);
+      if (item?.state === state) return item;
+      await delay(30, undefined, { signal: t.signal });
+    }
+    assert.fail('Did not reach ' + state);
+  }
+  const stopped = await waitFor('stopped');
+  assert.equal(stopped.has_checkpoint, 1);
+  assert.match(stopped.response, /300 轮后暂停.*验收条件仍不明确/);
+  assert.deepEqual(reviews, [250, 300]);
+  const trace = (await request('GET', project + '/messages/' + id + '/trace')).json();
+  assert.equal(trace.context.webAgentUsage.modelTurns, 300);
+  assert.equal(trace.context.webAgentUsage.progressReviews, 2);
+  assert.equal(trace.context.webAgentUsage.toolLoopWarnings, 1);
+  resumes = true;
+  const resumed = await request('POST', project + '/generate', { resumeMessageId: id });
+  assert.equal(resumed.statusCode, 202, resumed.body);
+  assert.equal(resumed.json().id, id);
+  assert.equal((await waitFor('complete')).response, '已经核对原任务。');
+  assert.equal(reopened, true);
 });
 
 test('browser operations export screenshots in one call and exclude them from delivery evidence', async () => {
@@ -519,8 +676,13 @@ test('browser operations export screenshots in one call and exclude them from de
       assert.equal(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, 'data:image/jpeg;base64,image');
       return answer(JSON.stringify({ status: 'passed', reason: '截图中显示 Notes 标题。' }));
     },
-    complete(messages) {
-      if (!turn++) return call('browser_operate', { operation: 'open', actions });
+    complete(messages, _maxTokens, { tools }) {
+      if (!turn++) {
+        assert.ok(tools.some(tool => tool.function.name === 'browser_operate'));
+        assert.match(messages[0].content, /已有证据.*仅补未覆盖的断言/);
+        assert.match(messages[0].content, /直接使用 navigate 返回的快照/);
+        return call('browser_operate', { operation: 'open', actions });
+      }
       const result = lastTool(messages);
       assert.equal(result.visualReview.reason, '截图中显示 Notes 标题。');
       assert.equal(result.artifacts[0].id, 'shot');
@@ -1097,12 +1259,14 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       return { status: 'passed', steps: actions.map(({ action }) => ({ action, ok: true })),
         screenshots: [{ step: actions.length, data: screenshot }] };
     },
-    async completion(_model, messages, _maxTokens, { tools }) {
+    async completion(_model, messages, _maxTokens, { tools, thinking, reasoningEffort }) {
       if (!tools) {
         assert.match(messages.at(-1).content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
         visualReviews++;
         return answer(JSON.stringify({ status: 'passed', reason: '截图中按钮显示 Saved。' }));
       }
+      assert.equal(thinking, true);
+      assert.equal(reasoningEffort, turn < 2 ? 'low' : 'max');
       assert.ok(tools.some(tool => tool.function.name === 'deliver_changes'));
       const command = tools.find(tool => tool.function.name === 'run_command').function.parameters;
       const actionSchema = command.properties.checks.properties.actions.items;
@@ -1114,10 +1278,13 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
       switch (turn++) {
         case 0: return respond('update_plan', { steps: [{ id: 'build', task: '保存操作', condition: '点击后显示 Saved' }] });
         case 1: return respond('run_command', { command: prepare });
-        case 2:
-          assert.match(messages[0].content, /recovery.*run_command/);
-          assert.match(messages[0].content, /补充需求/);
+        case 2: {
+          const update = messages.findLast(message => message.role === 'user' &&
+            typeof message.content === 'string' && message.content.startsWith('工作台状态更新：'));
+          assert.match(update?.content, /recovery.*run_command/);
+          assert.match(update?.content, /补充需求/);
           return respond('run_command', { command: inspect }, '我会先核对上次写入的结果。');
+        }
         case 3:
           assert.equal(lastTool(messages).status, 'passed');
           assert.match(lastTool(messages).output, /42/);
@@ -1169,6 +1336,8 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   const signup = await request('POST', 'register', { name: 'web-agent-owner', password: 'web-agent-owner-password' });
   cookie = signup.headers['set-cookie'].split(';')[0];
   const project = 'projects/' + (await request('POST', 'projects', { name: 'Web Agent' })).json().id;
+  const invalidThinking = await request('POST', project + '/generate', { prompt: '实现保存操作', thinking: true, reasoningEffort: 'invalid' });
+  assert.equal(invalidThinking.statusCode, 422, invalidThinking.body);
   const start = await request('POST', project + '/generate', { prompt: '实现保存操作' });
   assert.equal(start.statusCode, 202, start.body);
   const { id } = start.json();
@@ -1192,8 +1361,18 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.equal(stopped.statusCode, 202);
   assert.equal((await waitFor('stopped')).record.has_checkpoint, 1);
   await app.close();
+  const priorRun = new DatabaseSync(join(data, 'platform.sqlite'));
+  try {
+    priorRun.prepare("UPDATE messages SET state = 'failed' WHERE id = ?").run(id);
+    priorRun.prepare("UPDATE agent_run_context SET context = json_set(context, '$.failure', json(?)) WHERE message_id = ?")
+      .run(JSON.stringify({ at: Date.now(), message: '建站任务达到模型调用次数上限' }), id);
+  } finally {
+    priorRun.close();
+  }
   app = await createApp(config);
-  const resume = await request('POST', project + '/generate', { resumeMessageId: id, prompt: '补充需求' });
+  const tracePath = project + '/messages/' + id + '/trace';
+  assert.match((await request('GET', tracePath)).json().context.failure.message, /模型调用次数上限/);
+  const resume = await request('POST', project + '/generate', { resumeMessageId: id, prompt: '补充需求', thinking: true, reasoningEffort: 'max' });
   assert.equal(resume.statusCode, 202, resume.body);
   assert.equal(resume.json().id, id);
   const duplicate = await request('POST', project + '/generate', { resumeMessageId: id });
@@ -1204,6 +1383,7 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.equal(record.result_type, 'revision');
   assert.equal(record.response, '保存功能已完成');
   assert.ok(view.project.revision);
+  assert.equal((await request('GET', tracePath)).json().context.failure, undefined);
   const source = await request('GET', project + '/source');
   assert.equal(source.statusCode, 200);
   const { 'images/bg.png': verifiedImage, ...verifiedText } = verified;
@@ -1212,6 +1392,7 @@ test('new website route continues a stopped workspace, reconciles writes, and pu
   assert.deepEqual(source.json().binaryFiles, { 'images/bg.png': { bytes: background.length, mime: 'image/png' } });
   const persisted = new DatabaseSync(join(data, 'platform.sqlite'), { readOnly: true });
   try {
+    assert.equal(JSON.parse(persisted.prepare('SELECT context FROM agent_run_context WHERE message_id = ?').get(id).context).failure, undefined);
     const row = persisted.prepare('SELECT data FROM revision_binary_files WHERE revision_id = ? AND path = ?').get(view.project.revision, 'images/bg.png');
     assert.equal(row, undefined);
     const { files } = persisted.prepare('SELECT files FROM revisions WHERE id = ?').get(view.project.revision);

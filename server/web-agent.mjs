@@ -3,16 +3,19 @@ import { DomUtils, parseDocument } from 'htmlparser2';
 import { createAttachmentContext } from './attachments.mjs';
 import { askUserDefinition, makeAskUserHandler } from './agent-questions.mjs';
 import { browserOperationInstructions, browserOperationTool, validateBrowserOperation } from './browser-operation.mjs';
+import { dshBrowserInstructions, dshBrowserTools, validateDshBrowserCall } from './dsh-browser-tools.mjs';
 import { commandInstructions, CommandArgumentError, isBrowserAssertion, runCommandTool, shellFailure, validateCommand } from './web-command.mjs';
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { prepareKnowledgeImage as prepareImageInput } from './knowledge-image.mjs';
 import { historyTool } from './project-memory.mjs';
 import { parseToolJson } from './tool-json.mjs';
-import { isBinaryFile, projectFileMime, sameProjectFile } from './project-files.mjs';
+import { isBackendPath, isBinaryFile, legacyBitmapBytes, projectFileMime, sameProjectFile } from './project-files.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
+import { additionalProgressTurns, firstProgressReviewTurn, parseProgressReview, progressReviewInput, recordToolLoop } from './web-agent-progress.mjs';
 import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, omitEncodedImages, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, validateSourceInspection, webSourcePath, workspaceFileRequest, workspaceFilesTool, workspaceSourceDigest } from './workspace-source.mjs';
 
 const version = 1;
+const maxAutomaticSourceBytes = 128 * 1024;
 const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮已改为已保存。', evidenceCallIds: ['browser-call-id'] })
   + '。browser-call-id 替换成该次通过的 run_command 结果里的 evidenceCallIds，原样复制，不要增删。'
   + '不要把 workspace_files、普通 shell、后端检查或失败调用的 callId 追加进数组；多一个无效 ID 整次交付失败。';
@@ -21,16 +24,19 @@ const instructions = [
   '首次调用工具前，以及取得关键结果、遇到阻碍或改变方向时，在调用工具的同一条助理消息的正文（content）中写 1 至 2 句给用户看的进展。简述将做什么，或说明已确认的结果和下一步。连续的同类调用可以合成一次更新。只写适合直接发给用户的内容，避免内部推理、敏感值和重复的状态提示。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan。每达成一个节点的条件就用 complete_plan_step 提交结果和证据。一次改动或验收覆盖多个连续节点时，用 complete_plan_step 的 steps 一次登记。所有节点标记 completed 后才能交付；如果最后一个节点依赖浏览器验收，先运行 checks，再完成节点并交付。只有需要调整计划时才再次调用 update_plan。',
   '项目工作区是实际目录。统一用 workspace_files 操作文件：read 可列出、读取或搜索，文本可返回正文，二进制返回路径、类型和字节数。write 用 changes 新增或重写文本，null 删除文件；用 downloads 把实际文件网址下载到项目路径；用 edits 替换文本；用 transfers 复制或移动。可以在同一调用写入文件并更新页面引用。' + sourceEditExampleText,
-  '优先在一次 workspace_files read 中批量查询相关文件或关键词；已经提供的正文直接使用。局部编辑、移动、删除、写后查询合成一次 write。grep、sed、cat 和 ls 不用于查看 workspace_files 已能读取的项目文件。Shell 用于程序运行、诊断和工具无法完成的转换；必须用 Shell 下载时，使用 curl --fail --show-error，下载失败立即结束命令。',
+  '看到“已提供项目全部文本源码”时，直接使用下面的正文定位、修改或验收，跳过读取和搜索。否则一次用 workspace_files read 的 paths 读取所有相关文件全文，路径未知时合并关键词查询，避免逐文件或逐段读取。局部编辑、移动、删除、写后查询合成一次 write。必要时搜索可用 rg，列目录可用 ls。Shell 用于程序运行、诊断和转换；必须用 Shell 下载时，使用 curl --fail --show-error，下载失败立即结束命令。',
   '找图按批次推进。优先使用用户提供的图；自主找图时一次搜索可直接下载的素材。每轮最多下载三张到不同的候选路径，并立即用同一次 workspace_files write 的 view 看图；已有候选用一次 view。下载成功、扩展名和素材标题都不代表画面匹配。根据实际画面选择，画面不符则清理本轮候选，再根据不符之处发起下一轮。连续两轮没有合适素材时，停止重复搜索，说明缺口或请用户提供素材。看图不可用时，创建临时候选页，用 browser_operate 截图并读取视觉结论；仍无法判断时说明原因。',
   '选定图片后停止搜索。用同一次 workspace_files write 的 transfers 移到正式路径、edits 更新所有引用、changes 删除未选素材和临时页。已有目标可覆盖；目标不要同时出现在删除和传送中。用 write.read 获取确实需要的写后信息。换背景后先在目标视口 inspect 图片是否解码并截图看构图，然后跑独立正式验收。临时文件不要交付。项目发布使用当前工作区中的文件。',
   '动手前先定位相关文件。已出现在“当前工作区源码”中的文本可直接使用。修改后复查实际页面，在相关视口完成正式验收；还有计划节点时先登记，再交付。项目须包含 index.html 和 server.js，项目 API 使用相对 /api/ 路径。',
   '布局验收针对用户描述的现象。先确认目标在小屏可见、分类交互可用；只有明确要求贴边时才断言贴边。CSS 本身已有的留白、内边距和正常滚动应按实际设计验收。用户实际会点击的按钮超时时，检查遮挡、层级和可用状态，修复后保留原点击和结果断言。例如点击保存后，断言新记录出现在列表；按钮数量、输入框的值或一次按键成功只说明对应检查通过。',
   '用户要求或计划承诺覆盖多个页面时，用链接切页后逐页断言，或为各页分别运行 checks。以每个断言记录的实际 page 为准；只汇报有证据的页面，跨页面验收交付时引用覆盖这些页面且对应当前源码的正式验收 ID。',
-  '后端 server.js 在 QuickJS 沙箱运行。直接声明同步 function handle({method,path,query,body}) 并返回 {status,body}。沙箱没有 module、exports、require 或 Node.js API。可选 setup() 由平台初始化时调用，别在文件顶层调用它；顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
+  '验收范围与本次改动一致。一个小功能优先用一条主流程覆盖改动，合并填写、点击和结果检查。只在改动涉及的边界或用户明确要求时补独立用例。计划节点完成时引用当前版本已有证据，交付前仅补未覆盖的断言或修改后失效的证据。布局或视觉外观无关时，用文字、值或数量断言核对结果；只有需要判断实际画面时才截图。',
+  '项目后端在 QuickJS 沙箱运行，server.js 始终是入口。单文件可以继续直接声明同步 function handle({method,path,query,body})。需要分文件时，用静态 ESM import 从 backend/ 导入 .js 或 .mjs，入口命名导出同步 handle()，并返回 {status,body}。例如 server.js 写 import { list } from "./backend/transactions.js"; export function handle(request) { return list(request); }，在 backend/transactions.js 中写 export function list(request) { return {status: 200, body: db.list("transactions")}; }。一次写入入口和它引用的模块。预览和测试自动打包，模块只能导入 backend/ 内的相对路径，没有 npm 包、动态 import、require 或 Node.js API。',
+  '可选 setup() 由平台初始化时调用，分文件入口用命名导出，别在文件顶层调用它。顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
   '容器中的 $PROJECT_URL 直接打开项目 HTML。通过 CDP 连接 Chromium 后，在页面主文档里使用普通 Playwright 选择器和点击操作。可直接请求项目的 HTML、CSS、JS 和 /api/，用浏览器的控制台和网络事件排查问题。',
   ...commandInstructions,
   browserOperationInstructions,
+  dshBrowserInstructions,
   '修改源码后用 deliver_changes 提交摘要和正式浏览器验收的 callId。' + deliverExampleText + '交付前检查所有改动并复核用户流程。未改源码时直接回答。',
   '需要确认画面时，主动截取目标页面和视口。visualReview 只判断画面。使用项目内图片时，通过 workspace_files 或 Shell 的实际写入结果及当前源码确认文件已写入且页面引用正确。画面符合要求、项目文件和引用齐全后，就进入正式验收或交付。用户只要求换背景时，保留原有页面内容和功能。截图调用请单独提交；只有未截图的浏览器验收才可同次使用 deliverSummary。',
   '遇到 recovery 记录时，先用 workspace_files 的 read 或 run_command 核对工作区和测试数据，用 confirm_recovery 引用检查调用后继续。有尚待确认的用户问题时，只有补充明确回答了该问题才继续相关操作，否则再次询问。',
@@ -128,8 +134,8 @@ function localImageReferences(path, source) {
   return names;
 }
 function pendingShell(call) {
+  if (call?.shellStarted !== undefined) return call.shellStarted;
   if (call?.name !== 'run_command') return false;
-  if (call.shellStarted !== undefined) return call.shellStarted;
   // Older checkpoints did not distinguish browser-only checks from shell execution.
   try { return Boolean(JSON.parse(call.arguments)?.command); } catch { return false; }
 }
@@ -184,7 +190,8 @@ export async function runWebAgent({
   taskId, baseRevision, prompt, supplement, files = {}, checkpoint,
   signal, timeoutMs = 0, maxTokens = 10000, complete, openWorkspace, verifyBrowser, publish,
   saveCheckpoint, onPlan, onToolEvent, onReasoning, onCommentary, onUsage, controlPreview, askUser,
-  search, readWebPage, webPages, attachments, memory, saveArtifacts, vision, reviewScreenshot
+  search, readWebPage, webPages, attachments, memory, saveArtifacts, vision, reviewScreenshot, reviewProgress,
+  fullHistory, appendHistory
 }) {
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
   const deadline = timeout ? AbortSignal.any([signal, timeout]) : signal;
@@ -199,6 +206,7 @@ export async function runWebAgent({
   }
   delete state.unreviewedImages;
   delete state.artifactIdsByPath;
+  state.toolLoop ??= [];
   if (supplement) state.supplement = [state.supplement, supplement].filter(Boolean).join('\n').slice(-12000);
   if (state.pending) {
     if (pendingShell(state.pending)) state.recovery = state.pending;
@@ -217,10 +225,21 @@ export async function runWebAgent({
   const visualReviews = new Map();
   let attemptedBrowserDigest;
   let knownWorkspacePaths;
+  let allSourceProvided = false;
   let lastRegression;
   let backendProbeCount = 0;
   let backendProbeDigest;
   const knownSources = new Map((state.sourcePaths ?? []).map(path => [path, undefined]));
+  function includeSmallProject(projectFiles) {
+    const entries = Object.entries(projectFiles).map(([path, content]) =>
+      [path, legacyBitmapBytes(path, content) ?? content]);
+    const textBytes = entries.reduce((total, [path, content]) =>
+      total + Buffer.byteLength(path) + 64 + (typeof content === 'string' ? Buffer.byteLength(content) : 0), 0);
+    allSourceProvided = entries.length > 0 && textBytes <= maxAutomaticSourceBytes;
+    if (!allSourceProvided) return;
+    knownWorkspacePaths = Object.keys(projectFiles);
+    for (const [path, content] of entries) knownSources.set(path, content);
+  }
   const persist = () => saveCheckpoint(state);
   const reportPlan = () => onPlan?.(state.mode, state.plan);
   function activateStep() {
@@ -259,10 +278,11 @@ export async function runWebAgent({
     state.changed = changesFrom(files, result.files).map(change => change.path);
     const updatedSources = [];
     for (const [path, content] of knownSources) {
-      const current = Object.hasOwn(result.files, path) ? result.files[path] : null;
+      const current = Object.hasOwn(result.files, path) ? legacyBitmapBytes(path, result.files[path]) ?? result.files[path] : null;
       if (content !== undefined && !sameProjectFile(current, content)) updatedSources.push(path);
       knownSources.set(path, current);
     }
+    includeSmallProject(result.files);
     return { files: result.files, digest, changed: state.changed.length > 0, updatedSources };
   }
   async function stopWorkspace() {
@@ -484,9 +504,9 @@ export async function runWebAgent({
         nextAction: '这个版本已执行过同一个回归脚本。请根据上次的结果修改，或进入正式验收。' };
     }
     if (before) {
-      const backend = await session.checkBackend(before.files['server.js']);
+      const backend = await session.checkBackend();
       if (backend.status !== 'passed') return { ...backend, errorCode: 'BACKEND_START_FAILED',
-        retryHint: '先修复 server.js，再验收。使用 $PROJECT_URL 请求真实的后端沙箱。' };
+        retryHint: '先修复报错的后端文件，再验收。使用 $PROJECT_URL 请求真实的后端沙箱。' };
     }
     let run = { status: 'passed' };
     if (command) {
@@ -504,6 +524,7 @@ export async function runWebAgent({
         } catch (error) {
           deadline.throwIfAborted();
           knownWorkspacePaths = undefined;
+          allSourceProvided = false;
           for (const path of knownSources.keys()) knownSources.set(path, undefined);
           run = { ...run, workspaceWarning: error.message };
         }
@@ -558,7 +579,7 @@ export async function runWebAgent({
       if (current.digest !== verified.digest) return { status: 'failed', errorCode: 'SOURCE_CHANGED',
         error: '浏览器检查期间源码发生变化。请在当前版本重新运行。', page, viewport, browserPage, steps, ...screenshotResult };
       const failure = steps[failed];
-      const retryHint = browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复 server.js，再运行验收。'
+      const retryHint = browser.errorCode === 'BACKEND_START_FAILED' ? '浏览器尚未执行点击或断言。先修复报错的后端文件，再运行验收。'
         : browser.status === 'unavailable' ? '浏览器验收服务未能完成本次检查，可在当前源码上重试。'
         : failure?.action === 'assert_layout' ? '先看失败步骤的候选选择器。布局目标与参照各填一个唯一 CSS 选择器，仅在需求涉及尺寸与位置时使用布局断言。'
         : failure?.action === 'click' ? '用控件样本提供的唯一选择器或 {role,name}；有动画时先 wait_for 再执行点击，保留结果断言。'
@@ -595,8 +616,7 @@ export async function runWebAgent({
         evidenceCallIds: [callId]
       }) };
   });
-  handlers.set('browser_operate', async (args, callId) => {
-    const input = validateBrowserOperation(args);
+  async function operateBrowser(input, callId) {
     const recovered = await recoverBrowserWorkspace();
     if (recovered) return recovered;
     const session = await getWorkspace();
@@ -617,9 +637,16 @@ export async function runWebAgent({
           nextAction: screenshotDiagnosis };
       }
     }
-    const { status, steps, browserPage, pages, dom, errors, error, errorCode, screenshots, sourceDigest = workspaceDigest } = await session.browse(input);
+    const scripted = input.dsh === 'run_code_unsafe';
+    if (scripted) {
+      state.pending.shellStarted = true;
+      persist();
+    }
+    const { status, steps, browserPage, pages, dom, errors, error, errorCode, screenshots, output, timedOut,
+      url, consoleErrors, snapshotMode, changed, removed, truncated, sourceDigest = workspaceDigest } = await session.browse(input);
+    if (scripted && status !== 'unavailable' && !timedOut) state.pending.shellStarted = false;
     if (status === 'unavailable' && session.closed && !screenshots?.length) {
-      const reopened = await recoverBrowserWorkspace();
+      const reopened = scripted ? undefined : await recoverBrowserWorkspace();
       if (reopened) return reopened;
     }
     const screenshotTaken = Boolean(screenshots?.length || steps?.some(step => step.action === 'screenshot' && step.ok));
@@ -634,7 +661,9 @@ export async function runWebAgent({
       lastFailedCapture = { current, digest: sourceDigest, selectors, review: visualReview, visualEvidence, callId,
         expires: Date.now() + 15000 };
     }
-    const details = { browserPage, pages, ...(current && { page: current.page, viewport: current.viewport }), steps, dom, errors, artifacts,
+    const details = { ...(input.dsh ? { url, snapshot: dom, consoleErrors, snapshotMode, changed, removed, truncated } : { browserPage, dom }),
+      pages, ...(current && { page: current.page, viewport: current.viewport }), steps, errors, artifacts,
+      ...(scripted && { output, timedOut, ...(timedOut && { nextAction: '脚本已超时。先检查页面和数据的实际状态，再决定下一步。' }) }),
       ...(screenshotTaken && { screenshotTaken, visualReview, visualEvidence, nextAction: screenshotNextAction(visualReview, visualEvidence) }) };
     if (status === 'passed') return { status, ...details };
     if (errorCode === 'BROWSER_TAB_CRASHED') return { ...details, status: 'failed', errorCode, error, nextAction: error };
@@ -643,7 +672,11 @@ export async function runWebAgent({
     return { status: 'failed', errorCode: errorCode ?? (status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_OPERATION_FAILED'),
       error: failure ? '第 ' + (failed + 1) + ' 步 ' + failure.action + '：' + (failure.error ?? '失败。')
         : error ?? errors?.[0] ?? '浏览器没有完成这次操作。', ...details };
-  });
+  }
+  handlers.set('browser_operate', (args, callId) => operateBrowser(validateBrowserOperation(args), callId));
+  for (const { function: { name } } of dshBrowserTools) {
+    handlers.set(name, (args, callId) => operateBrowser(validateDshBrowserCall(name, args), callId));
+  }
   handlers.set('deliver_changes', async ({ summary, evidenceCallIds }) => {
     summary = clean(summary, 3000);
     if (!summary || !Array.isArray(evidenceCallIds) || !evidenceCallIds.length || evidenceCallIds.length > 16) throw invalid('请提供交付摘要和验证调用 ID。');
@@ -748,7 +781,7 @@ export async function runWebAgent({
   const attachment = createAttachmentContext(attachments);
   const web = createWebResearchTools({ search, read: readWebPage, webPages, signal: deadline, askUser,
     searchLimit: Infinity });
-  const definitions = [workspaceFilesTool, browserOperationTool, runCommandTool, deliverTool, planTool, completeTool, recoveryTool];
+  const definitions = [workspaceFilesTool, browserOperationTool, ...dshBrowserTools, runCommandTool, deliverTool, planTool, completeTool, recoveryTool];
   if (controlPreview) {
     definitions.push(...previewTools);
     handlers.set('open_preview', async () => controlPreview('open', workspace ? await snapshot() : { files, changed: false }, deadline));
@@ -768,6 +801,13 @@ export async function runWebAgent({
     '起始源码路径：' + Object.keys(files).join('、')
   ].filter(Boolean).join('\n\n'), webPages ?? []);
   const history = [];
+  let priorGuidance;
+  let priorSource;
+  function addFullHistory(messages) {
+    if (!messages.length || published) return;
+    appendHistory?.(messages);
+    fullHistory.push(...messages);
+  }
   async function execute(call) {
     const callId = randomUUID();
     const name = call.function?.name;
@@ -834,6 +874,16 @@ export async function runWebAgent({
     const images = result.images ?? (vision ? (artifacts ?? []).filter(artifact => artifact.data).map(artifact => ({
       path: artifact.path, url: 'data:' + artifact.mime + ';base64,' + (isBinaryFile(artifact.data) ? artifact.data.toString('base64') : artifact.data),
     })) : []);
+    const loopNotice = recordToolLoop(state.toolLoop, { name: entry.name, args: args ?? String(raw), result: {
+      ...result,
+      ...(artifacts && { artifacts: artifacts.map(({ data, mime, path }) => data
+        ? { mime, digest: createHash('sha256').update(data).digest('hex') } : { mime, path }) }),
+    } });
+    if (loopNotice) {
+      state.lastLoop = { callId, notice: loopNotice };
+      state.loopNotice = loopNotice;
+      onUsage?.({ toolLoopWarnings: 1 });
+    }
     delete result.images;
     const ok = !result.error && !['failed', 'unavailable', 'error'].includes(result.status);
     const sourceWrite = name === 'workspace_files' && args?.operation === 'write';
@@ -850,7 +900,7 @@ export async function runWebAgent({
     readStreak = sourceRead ? readStreak + 1 : 0;
     const rereadKnown = sourceRead && result.files?.length && result.files.every(file => previouslyKnown.has(file.path));
     const shouldVerify = rereadKnown && ok && state.mode === 'direct' && state.changed?.some(path => path.endsWith('.css')) &&
-      !state.changed.includes('server.js') && workspaceDigest && workspaceDigest !== attemptedBrowserDigest &&
+      !state.changed.some(isBackendPath) && workspaceDigest && workspaceDigest !== attemptedBrowserDigest &&
       !result.updatedSources?.length && !state.recovery && verifyBrowser;
     const backendProbe = name === 'run_command' && result.errorCode !== 'INVALID_COMMAND_ARGUMENTS' &&
       args?.verification !== 'browser' && !result.updatedSources?.length &&
@@ -882,7 +932,8 @@ export async function runWebAgent({
       recoveryChecks.add(callId);
     }
     state.pending = null;
-    const fullResult = omitEncodedImages(encode(eventResult));
+    const modelResult = encode(eventResult);
+    const fullResult = omitEncodedImages(modelResult);
     const fullResultBytes = Buffer.byteLength(fullResult);
     const currentResult = (sourceRead ? result.files : result.inspection?.files)?.some(file => file.complete)
       ? omitEncodedImages(encode(compactToolResult(name, eventResult, { sourceRead, onlyComplete: true }))) : fullResult;
@@ -904,18 +955,40 @@ export async function runWebAgent({
     onToolEvent?.(event);
     if (unanswered) throw invalid('等待用户确认已超时。' + clean(args.question, 400) + '\n可继续原任务重新确认。');
     if (name === 'update_plan' || name === 'complete_plan_step') reportPlan();
-    return { result: eventResult, fullResult, currentResult, compactResult, historyArguments, images };
+    return { result: eventResult, modelResult, fullResult, currentResult, compactResult, historyArguments, images };
   }
 
   let redirectRead = false;
   let freshReadRecovery = false;
   let resumeAfterBadArguments = false;
-  let callsSinceUpdate = 0;
-  let failedSinceUpdate = 0;
   const remember = exchange => {
+    if (fullHistory) return addFullHistory(exchange.messages);
     history.push(exchange);
     if (history.length > 3) history.shift();
   };
+  async function assessProgress(turns) {
+    let review;
+    onUsage?.({ progressReviews: 1 });
+    try {
+      const messages = progressReviewInput({ prompt, turns, state });
+      const response = await (reviewProgress
+        ? reviewProgress(messages, deadline)
+        : complete(messages, 800, { signal: deadline, thinking: false }));
+      deadline.throwIfAborted();
+      const input = response.usage?.prompt_tokens;
+      const output = response.usage?.completion_tokens;
+      if (Number.isSafeInteger(input) && Number.isSafeInteger(output)) {
+        onUsage?.({ progressReviewInputTokens: input, progressReviewOutputTokens: output });
+      }
+      review = parseProgressReview(response.message?.content);
+    } catch {
+      deadline.throwIfAborted();
+      review = { decision: 'stop', reason: '进度评估暂未得到有效结果。' };
+    }
+    state.progressReview = { turns, ...review };
+    persist();
+    return review;
+  }
   try {
     activateStep();
     persist();
@@ -936,33 +1009,59 @@ export async function runWebAgent({
       const current = await snapshot();
       state.changed = changesFrom(files, current.files).map(change => change.path);
       persist();
-    }
-    for (let turn = 0; turn < 80; turn++) {
+    } else includeSmallProject(files);
+    let nextReviewTurn = firstProgressReviewTurn;
+    for (let turn = 0; ; turn++) {
       deadline.throwIfAborted();
+      if (turn === nextReviewTurn) {
+        const review = await assessProgress(turn);
+        if (review.decision === 'stop') return { paused: true, resumable: true,
+          summary: `执行 ${turn} 轮后暂停。${review.reason}工作区与进度已保存，可继续原任务。` };
+        nextReviewTurn += additionalProgressTurns;
+        onCommentary?.('继续执行。下一项验收目标：' + review.nextGoal);
+      }
+      const loopNotice = state.loopNotice;
+      delete state.loopNotice;
       const visibleCalls = new Set(history.flatMap(exchange => exchange.callIds));
-      const recent = state.recent.filter(entry => !entry.redundant && !visibleCalls.has(entry.callId));
+      const recent = fullHistory?.length ? undefined
+        : state.recent.filter(entry => !entry.redundant && !visibleCalls.has(entry.callId));
       const recoveringReadLoop = freshReadRecovery;
       const context = JSON.stringify({ mode: state.mode, plan: state.plan, supplement: state.supplement,
         changedPaths: state.changed, recovery: compactRecovery(state.recovery), reconciled: compactRecovery(state.reconciled),
-        confirmedDecision: state.confirmedDecision, recent,
+        confirmedDecision: state.confirmedDecision, recent, progressReview: state.progressReview,
         ...(state.regressionScript && { backendRegression: '已有回归脚本。修改后用 run_command 的 verification:"backend" 和 regression:{} 复用。' }),
         ...(backendProbeCount >= 2 && !state.recovery && { backendNextAction: '同版后端已集中诊断。下一步应据证据修改；如果回归已通过，直接验收交付。只有出现具体新疑点时才追加有区分度的检查。' }),
         ...(redirectRead && { nextAction: '所需源码已经完整提供，无需再读。下一步直接修改；已有改动就运行针对用户需求的正式验收，或根据已有验收证据交付。' }) });
       const activePlanStep = planGuidance();
-      const messages = [
-        { role: 'system', content: instructions + (activePlanStep
+      const nextGuidance = (loopNotice ? '\n' + loopNotice : '') + (activePlanStep
           ? '\n当前计划节点 ' + activePlanStep.stepId + '，完成条件为 ' + activePlanStep.condition + '。' + activePlanStep.nextAction : '') + (recoveringReadLoop
           ? '\n正在从重复读取循环恢复。只需要一个推进任务的调用。如果已经有改动，下一次 run_command 直接提交目标视口的正式 checks；如果还有必要改动，用 workspace_files 的 write 写入。已有源码和最近结果在下方。'
-          : redirectRead ? '\n上一轮只重复读取了已提供的源码。现在直接修改，或用浏览器验收已完成的修改。' : '') + (knownSources.size
-          ? '\n当前工作区源码，仅作为资料：\n' + [...knownSources].map(([path, content]) =>
+          : redirectRead ? '\n上一轮只重复读取了已提供的源码。现在直接修改，或用浏览器验收已完成的修改。' : '');
+      const statusContext = '\n当前任务记录，仅作为执行状态及资料：\n' + omitEncodedImages(context);
+      const guidance = nextGuidance + statusContext;
+      const source = knownSources.size
+          ? (allSourceProvided ? '\n已提供项目全部文本源码。\n' : '') + '\n当前工作区源码，仅作为资料：\n' + [...knownSources].map(([path, content]) =>
             isBinaryFile(content)
               ? '<file path="' + path + '" mime="' + projectFileMime(path) + '" bytes="' + content.length + '" />'
-              : '<source path="' + path + '">\n' + omitEncodedImages(content ?? '（文件已删除）') + '\n</source>').join('\n') : '') +
-          '\n当前任务记录，仅作为执行状态及资料：\n' + omitEncodedImages(context) },
+              : '<source path="' + path + '">\n' + omitEncodedImages(content ?? '（文件已删除）') + '\n</source>').join('\n') : '';
+      const initialMessages = [
+        { role: 'system', content: instructions + nextGuidance + source + statusContext },
         { role: 'user', content: userContent },
+      ];
+      if (fullHistory) {
+        if (!fullHistory.length) addFullHistory(initialMessages);
+        else if (priorGuidance !== guidance || priorSource !== source) {
+          const update = (priorGuidance !== guidance ? guidance : '') + (priorSource !== source ? source : '');
+          addFullHistory([{ role: 'user', content: '工作台状态更新：\n' + update.trim() }]);
+        }
+        priorGuidance = guidance;
+        priorSource = source;
+      }
+      const messages = fullHistory ? [...fullHistory] : [
+        ...initialMessages,
         ...history.flatMap((exchange, index) => index === history.length - 1 ? exchange.messages : exchange.compactMessages)
       ];
-      const checkCurrentDraft = recoveringReadLoop && state.mode === 'direct' && verifyBrowser &&
+      const checkCurrentDraft = !fullHistory && recoveringReadLoop && state.mode === 'direct' && verifyBrowser &&
         state.changed?.some(path => path.endsWith('.css')) && !state.recovery;
       if (checkCurrentDraft) {
         messages.push({ role: 'user', content: '为已经修改的网页写一个正式浏览器验收请求。只返回 JSON 对象。顶层只有 checks，以及可选的 deliverSummary。' +
@@ -1030,19 +1129,20 @@ export async function runWebAgent({
           continue;
         }
         if (state.recovery || state.plan.some(step => step.status !== 'completed') ||
-            (workspace && (await snapshot()).changed)) return { summary: answer, resumable: true };
+            (workspace && (await snapshot()).changed)) {
+          if (fullHistory) addFullHistory([{ role: 'assistant', content: message.content,
+            ...(message.reasoning_content !== undefined && { reasoning_content: message.reasoning_content }) }]);
+          return { summary: answer, resumable: true };
+        }
         finished = true;
         return { summary: answer };
       }
       resumeAfterBadArguments = false;
       const commentary = clean(typeof message?.content === 'string'
         ? message.content.replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi, '') : '', 1200);
-      if (commentary || callsSinceUpdate >= 3) {
-        onCommentary?.(commentary || `上一阶段执行了 ${callsSinceUpdate} 次工具调用${failedSinceUpdate ? `，其中 ${failedSinceUpdate} 次未成功` : ''}。正在继续处理任务。`);
-        callsSinceUpdate = 0;
-        failedSinceUpdate = 0;
-      }
-      const assistant = { role: 'assistant', content: message.content ?? null, tool_calls: [] };
+      if (commentary) onCommentary?.(commentary);
+      const assistant = { role: 'assistant', content: message.content ?? null, tool_calls: [],
+        ...(message.reasoning_content !== undefined && { reasoning_content: message.reasoning_content }) };
       const exchange = [assistant];
       const compactMessages = [assistant];
       let argumentBytesOmitted = 0;
@@ -1051,19 +1151,21 @@ export async function runWebAgent({
       const callIds = [];
       let onlyRedundantReads = true;
       for (const call of calls) {
-        const response = await execute(call);
-        callsSinceUpdate++;
-        if (!state.calls[response.result.callId]?.ok) failedSinceUpdate++;
+        const response = await execute(call).catch(error => {
+          if (fullHistory && assistant.tool_calls.length) addFullHistory(exchange);
+          throw error;
+        });
         onlyRedundantReads &&= response.result.redundantSourceRead === true;
         const original = call.function?.arguments;
+        const replayArguments = fullHistory ? call.providerArguments ?? original : response.historyArguments;
         if (response.historyArguments !== original && typeof original === 'string') {
           argumentBytesOmitted += Math.max(0, Buffer.byteLength(original) - Buffer.byteLength(response.historyArguments ?? ''));
         }
-        if (response.historyArguments !== undefined) {
+        if (replayArguments !== undefined) {
           callIds.push(response.result.callId);
           assistant.tool_calls.push({ id: call.id, type: 'function',
-            function: { name: call.function.name, arguments: response.historyArguments } });
-          const toolMessage = { role: 'tool', tool_call_id: call.id, content: response.currentResult };
+            function: { name: call.function.name, arguments: replayArguments } });
+          const toolMessage = { role: 'tool', tool_call_id: call.id, content: fullHistory ? response.modelResult : response.currentResult };
           exchange.push(toolMessage);
           compactMessages.push({ ...toolMessage, content: response.compactResult });
           resultBytesOmitted += Math.max(0, Buffer.byteLength(response.fullResult) - Buffer.byteLength(response.compactResult));
@@ -1071,6 +1173,7 @@ export async function runWebAgent({
         if (response.images) images.push(...response.images);
         if (published) return { revision: published };
         if (workspace?.stopped || workspace?.closed) {
+          if (fullHistory && assistant.tool_calls.length) addFullHistory(exchange);
           throw new PublicError(response.result.statusCode ?? 503, response.result.error ?? '任务容器已结束，可继续原任务。');
         }
         if (response.result.screenshotTaken || response.images.length) break;
@@ -1079,8 +1182,7 @@ export async function runWebAgent({
         exchange.shift();
         compactMessages.shift();
       }
-      if (onlyRedundantReads && redirectRead && !state.recovery) {
-        if (recoveringReadLoop) throw invalid('任务反复请求已有源码，已停止重复读取。工作区已保留，继续原任务时可直接修改或验收。');
+      if (!fullHistory && onlyRedundantReads && redirectRead && !state.recovery && !recoveringReadLoop) {
         freshReadRecovery = true;
         history.length = 0;
         continue;
@@ -1098,7 +1200,6 @@ export async function runWebAgent({
       remember({ messages: exchange, compactMessages, callIds, argumentBytesOmitted, resultBytesOmitted });
       if (state.plan.some(step => step.status === 'blocked')) throw invalid('当前计划节点受阻，可补充需求后继续原任务。');
     }
-    throw new PublicError(422, '建站任务达到模型调用次数上限，可继续原任务。');
   } catch (error) {
     if (!signal.aborted && timeout?.aborted) throw new PublicError(504, '建站任务达到 ' + Math.ceil(timeoutMs / 1000) + ' 秒总时限，可继续原任务。');
     throw error;

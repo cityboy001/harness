@@ -29,10 +29,10 @@ const shellCompatibility = '命令由 Linux 容器的 /bin/sh 按 POSIX sh 语�
 
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
-  '每次 run_command 只选一种用途。普通 Shell 的 command 是交给 /bin/sh 的脚本，用于下载素材、处理临时文件或执行普通诊断，可加 timeoutMs。verification:"backend" 只用于检验当前项目的后端 API，平台先检查 QuickJS 中的 server.js，然后执行 regression.script 中的 Node.js 断言。regression 是已保存的后端回归脚本的输入，首次填 script，修改后才用空对象复用，绝不能和 command 同传。verification:"browser" 用 checks 做正式页面验收，需要逐步观察或操作页面时用 browser_operate。文件也可用 workspace_files 读取或修改。失败时保留实际退出码。',
+  '每次 run_command 只选一种用途。普通 Shell 的 command 是交给 /bin/sh 的脚本，用于下载素材、处理临时文件或执行普通诊断，可加 timeoutMs。verification:"backend" 只用于检验当前项目的后端 API，平台先打包并在 QuickJS 中检查当前后端，然后执行 regression.script 中的 Node.js 断言。regression 是已保存的后端回归脚本的输入，首次填 script，修改后才用空对象复用，绝不能和 command 同传。verification:"browser" 用 checks 做正式页面验收，需要逐步观察或操作页面时用 browser_operate。文件读取使用 workspace_files read，搜索可用 rg，列目录可用 ls，文件查看类 Shell 命令会被拒绝。失败时保留实际退出码。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
-  '检查后端 API 请用 node 的 fetch 请求 $PROJECT_URL，别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  shellCompatibility + '每次从项目根目录开始。读、查、改、移动或删除项目文件时优先调用 workspace_files；用 Shell 运行程序、转换文件或执行诊断。Node 命令可用带引号的 heredoc。可用 curl、Git、Node.js、playwright-core 和 node:sqlite。',
+  '检查后端 API 用 node 的 fetch 从 $PROJECT_URL 解析项目地址。Shell 调用 curl 时先从 $PROJECT_URL 取 origin，再拼 /api/ 路径。可用 head 或 tail 截取管道输出。别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
+  shellCompatibility + '每次从项目根目录开始。读取项目文件调用 workspace_files read，搜索可用 rg，列目录可用 ls，修改、移动或删除可用 workspace_files write；用 Shell 运行程序、转换文件或执行诊断。Node 命令可用带引号的 heredoc。可用 curl、Git、Node.js、playwright-core 和 node:sqlite。',
   '公开素材优先用 workspace_files write.downloads 和 view。需要 Shell 下载时用 curl --fail --location --silent --show-error --max-time 20 --output images/candidate.jpg "图片网址"，失败后结束命令，避免后续成功命令掩盖失败。下载后立即用 workspace_files view 看候选。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
@@ -59,7 +59,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '运行 shell、后端测试或独立浏览器验收。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图用 browser_operate。项目文件可用 Shell 和 workspace_files 直接操作。',
+    description: '运行程序、后端测试或独立浏览器验收。读取项目文件使用 workspace_files read，搜索可用 rg，列目录可用 ls，Shell 文件查看命令会被拒绝。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图用 browser_operate。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -103,6 +103,20 @@ export function ensureObject(value, allowed, field) {
   throw new CommandArgumentError(field + ' 不支持字段 ' + fixes.join('、') + '。可用字段：' + Object.keys(allowed).join('、') + '。');
 }
 
+function rejectShellFileReads(script) {
+  // Match command positions, including paths, wrappers and nested shells. This is
+  // a tool-routing guard, not an isolation boundary for arbitrary programs.
+  const fileCommand = /(?:^|[\n;&|()\x60]|\$\(|\b(?:sudo|env|command|exec|busybox)\s+|\b(?:bash|sh)\s+-c\s+["'])\s*(?:["']?(?:\/[\w.-]+)*\/)?["']?(?:cat(?!\s*(?:>{1,2}\s*[^\s;&|<>]+\s*)?<<)|tac|sed|awk|gawk|mawk|grep|egrep|fgrep|head|tail|less|more|find|tree|od|hexdump|xxd|strings)["']?(?=\s|$)/m;
+  const fileApi = /\b(?:readFileSync|readFile|createReadStream|readTextFile|read_text|read_bytes)\s*\(|\b(?:open|io\.open)\s*\([^\n)]*\)\s*\.\s*(?:read|readline|readlines)\s*\(/;
+  const pythonRead = /\bopen\s*\(\s*(['"])[^'"]+\1\s*(?:\)|,\s*['"]r[bt]?['"]\s*\))/;
+  const inputFile = /(?:^|\s)<\s*(?!<)(?:["']|[./$]|[\w-]+\.[\w.-]+(?:\s|$))/m;
+  const stdinLimiter = /(\|[ \t]*)(?:\/(?:[\w.-]+\/)*?)?(?:head|tail)(?:[ \t]+(?:-[0-9]+|-[cn][ \t]*[+-]?\d+|--(?:bytes|lines)(?:=|[ \t]+)[+-]?\d+|--))*(?:[ \t]+-)?[ \t]*(?=$|[\r\n;|&)]|>{1,2}[ \t]*[^\s<>;&|]+[ \t]*(?:$|[\r\n;|&)]))/gm;
+  const directFileCommands = script.replace(stdinLimiter, '$1');
+  if (fileCommand.test(directFileCommands) || fileApi.test(script) || pythonRead.test(script) || inputFile.test(script)) {
+    throw new CommandArgumentError('此 Shell 文件查看方式已禁用，搜索可用 rg，列目录可用 ls。请使用 workspace_files：列出文件 {"operation":"read"}；读取全文 {"operation":"read","paths":["server.js"]}；搜索 {"operation":"read","search":{"terms":["handleTransactions"],"paths":["server.js"],"contextLines":2}}。已提供的源码直接使用，修改用 write。');
+  }
+}
+
 const actionAliases = { type: 'action', text: 'value', count: 'minCount/maxCount', timeout: 'run_command 的 timeoutMs（仅限 shell）' };
 
 export function validateCommand(args) {
@@ -138,6 +152,8 @@ export function validateCommand(args) {
     throw new CommandArgumentError('command 必须是非空 shell 字符串。');
   }
   if (command?.includes('[历史命令正文已省略')) throw new CommandArgumentError('这是已完成命令的历史摘要。请按当前源码编写本次需要执行的命令。');
+  if (command) rejectShellFileReads(command);
+  if (regression?.script) rejectShellFileReads(regression.script);
   if (!command && verification === undefined) {
     throw new CommandArgumentError('请提供 command。若要正式验证页面，请传 verification:"browser" 和 checks。');
   }

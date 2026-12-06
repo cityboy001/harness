@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
+import { createBrowserOperations } from '../server/browser-runner.mjs';
+import { validateDshBrowserCall } from '../server/dsh-browser-tools.mjs';
+
+const executablePath = process.env.BUILDER_TEST_CHROMIUM;
+const browserCall = (name, input) => validateDshBrowserCall('mcp__playwright-mcp__browser_' + name, input);
+
+test('optional observation targets and screenshot scale accept null as omission', () => {
+  for (const empty of [null, 'null', ' null ']) {
+    assert.deepEqual(browserCall('snapshot', { target: empty, depth: 4 }), { dsh: 'snapshot', depth: 4 });
+    assert.deepEqual(browserCall('take_screenshot', { target: empty, scale: empty, fullPage: true }),
+      { dsh: 'take_screenshot', fullPage: true });
+  }
+  assert.deepEqual(browserCall('take_screenshot', {}), { dsh: 'take_screenshot' });
+  for (const scale of ['css', 'device']) {
+    assert.deepEqual(browserCall('take_screenshot', { target: '#receipt', scale }),
+      { dsh: 'take_screenshot', target: '#receipt', scale });
+  }
+  assert.throws(() => browserCall('take_screenshot', { scale: 'auto' }), /scale 格式无效/);
+  assert.deepEqual(browserCall('snapshot', { target: '#qaPanel' }), { dsh: 'snapshot', target: '#qaPanel' });
+  assert.throws(() => browserCall('click', {}), /缺少参数 target/);
+  assert.throws(() => browserCall('click', { target: null }), /target 格式无效/);
+});
+
+test('DSH can fill a form and run a script on the selected tab without replacing it', {
+  skip: !executablePath,
+}, async t => {
+  const files = {
+    'index.html': '<label>标题<input id="title"></label><input id="done" type="checkbox">' +
+      '<select id="kind"><option>工作</option><option>生活</option></select>' +
+      '<input type="range" id="score"><button id="save" onclick="document.querySelector(\'output\').textContent=document.querySelector(\'#title\').value">保存</button><output></output>',
+    'check.js': "async page => ({ title: await page.locator('#title').inputValue(), saved: await page.locator('output').textContent() })",
+    'server.js': 'function handle() { return {status:200,body:{ok:true}} }',
+  };
+  const workspace = await createCandidateWorkspace({ files }, { executablePath });
+  const browser = createBrowserOperations(workspace, { executablePath, allowScript: true });
+  t.after(async () => { await browser.close(); await workspace.close(); });
+  const browse = (name, input) => browser.browse(browserCall(name, input));
+  assert.throws(() => browserCall('run_code_unsafe', { filename: '../check.js' }), /相对路径/);
+  assert.throws(() => browserCall('fill_form', { fields: [] }), /格式无效/);
+  assert.equal((await browse('navigate', { url: 'index.html' })).status, 'passed');
+  assert.equal((await browse('tabs', { action: 'new', url: 'index.html' })).status, 'passed');
+  const first = await browse('tabs', { action: 'select', index: 0 });
+  const title = first.dom.match(/textbox "标题"[^\n]*\[ref=(e\d+)\]/)[1];
+  const filled = await browse('fill_form', { fields: [
+    { name: '标题', target: title, type: 'textbox', value: '测试标题' },
+    { name: '完成', target: '#done', type: 'checkbox', value: 'true' },
+    { name: '类型', target: '#kind', type: 'combobox', value: '生活' },
+    { name: '分数', target: '#score', type: 'slider', value: '75' },
+  ] });
+  assert.equal(filled.status, 'passed', filled.error);
+  const run = await browse('run_code_unsafe', { code: `async page => {
+    await page.locator('#save').click();
+    return [await page.locator('output').textContent(), await page.locator('#done').isChecked(),
+      await page.locator('#kind').inputValue(), await page.locator('#score').inputValue()];
+  }` });
+  assert.equal(run.status, 'passed', run.error);
+  assert.deepEqual(JSON.parse(run.output), ['测试标题', true, '生活', '75']);
+  const saved = await browse('run_code_unsafe', { filename: 'check.js', code: 'invalid code should be ignored' });
+  assert.equal(saved.status, 'passed', saved.error);
+  assert.deepEqual(JSON.parse(saved.output), { title: '测试标题', saved: '测试标题' });
+  assert.equal((await browse('tabs', { action: 'select', index: 1 })).status, 'passed');
+  const other = await browse('run_code_unsafe', { filename: 'check.js' });
+  assert.equal(other.status, 'passed', other.error);
+  assert.deepEqual(JSON.parse(other.output), { title: '', saved: '' });
+});
+
+test('browser returns operation-specific results and retains refs across scoped observations', {
+  skip: !executablePath,
+}, async t => {
+  const files = {
+    'index.html': `<button id="open" onclick="document.querySelector('dialog').showModal()">Open editor</button>
+      <button id="noop">No change</button><a href="other.html">Other page</a>
+      ${Array.from({ length: 150 }, (_, index) => '<p>Background ' + index + ' ' + 'content '.repeat(16) + '</p>').join('')}
+      <dialog><label>Name<input id="name"></label><button onclick="this.parentElement.close()">Close editor</button></dialog>`,
+    'other.html': '<h1>Other page</h1>',
+    'server.js': 'function handle() { return {status:200,body:{ok:true}} }',
+  };
+  const workspace = await createCandidateWorkspace({ files }, { executablePath });
+  const browser = createBrowserOperations(workspace, { executablePath });
+  t.after(async () => { await browser.close(); await workspace.close(); });
+  const ref = (dom, name) => {
+    const line = dom.split('\n').find(line => line.includes('"' + name + '"'));
+    assert.ok(line, name + ' missing from ' + dom);
+    return line.match(/\[ref=(e\d+)\]/)[1];
+  };
+  const opened = await browser.browse({ dsh: 'navigate', page: 'index.html' });
+  assert.equal(opened.status, 'passed');
+  const blocked = await browser.browse(browserCall('run_code_unsafe', { code: 'async page => page.title()' }));
+  assert.equal(blocked.status, 'failed');
+  assert.match(blocked.error, /隔离建站任务容器/);
+  const openRef = ref(opened.dom, 'Open editor');
+  const noopRef = ref(opened.dom, 'No change');
+  await browser.browse({ dsh: 'click', target: noopRef });
+  const noChange = await browser.browse({ dsh: 'click', target: noopRef });
+  assert.equal(noChange.status, 'passed');
+  assert.equal(noChange.changed, false);
+  assert.equal(noChange.dom, undefined);
+  const clicked = await browser.browse({ dsh: 'click', target: openRef });
+  assert.equal(clicked.status, 'passed');
+  assert.equal(clicked.snapshotMode, 'changes');
+  assert.ok(clicked.dom.length < 4000);
+  assert.match(clicked.dom, /dialog/);
+  assert.doesNotMatch(clicked.dom, /Other page/);
+  const closeRef = ref(clicked.dom, 'Close editor');
+  const inputRef = ref(clicked.dom, 'Name');
+  const typed = await browser.browse({ dsh: 'type', target: inputRef, text: 'Alice' });
+  assert.equal(typed.status, 'passed');
+  assert.match(typed.dom, /Alice/);
+  const full = await browser.browse(browserCall('snapshot', { target: 'null', depth: 4 }));
+  assert.equal(full.status, 'passed', full.error);
+  assert.equal(ref(full.dom, 'Open editor'), openRef);
+  await browser.browse({ dsh: 'snapshot', target: '#name' });
+  const resized = await browser.browse({ dsh: 'resize', width: 390, height: 844 });
+  assert.equal(resized.dom, undefined);
+  const shot = await browser.browse(browserCall('take_screenshot', { target: 'null', scale: 'null', fullPage: false }));
+  assert.equal(shot.status, 'passed', JSON.stringify(shot));
+  assert.equal(shot.dom, undefined);
+  assert.ok(shot.screenshots.length);
+  const closed = await browser.browse({ dsh: 'click', target: closeRef });
+  assert.equal(closed.status, 'passed', JSON.stringify(closed));
+  assert.equal((await browser.browse({ dsh: 'click', target: openRef })).status, 'passed');
+  await workspace.applySource({ changes: { 'index.html': files['index.html'] + '<p>Source updated</p>' } });
+  const refreshed = await browser.browse({ dsh: 'click', target: openRef });
+  assert.equal(refreshed.status, 'failed');
+  assert.match(refreshed.error, /引用已失效/);
+  const freshSnapshot = await browser.browse({ dsh: 'snapshot' });
+  const freshOpenRef = ref(freshSnapshot.dom, 'Open editor');
+  assert.notEqual(freshOpenRef, openRef);
+  assert.equal((await browser.browse({ dsh: 'click', target: freshOpenRef })).status, 'passed');
+  await browser.browse({ dsh: 'navigate', page: 'other.html' });
+  const stale = await browser.browse({ dsh: 'click', target: openRef });
+  assert.equal(stale.status, 'failed');
+  assert.match(stale.error, /引用已失效/);
+  await browser.browse({ dsh: 'tabs', action: 'new', page: 'index.html' });
+  const selected = await browser.browse({ dsh: 'tabs', action: 'select', index: 0 });
+  assert.equal(selected.status, 'passed');
+  assert.match(selected.dom, /Other page/);
+});

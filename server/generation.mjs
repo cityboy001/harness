@@ -10,7 +10,7 @@ import { createWebResearchTools, userWebPageInstructions, withWebPageContext } f
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 import { historyCallLimit, historyContextInstructions, historyTool } from './project-memory.mjs';
 import { attachmentToolLimit, createAttachmentContext } from './attachments.mjs';
-import { isBinaryFile, projectFileMime, projectFileSize, sameProjectFile, textProjectFile } from './project-files.mjs';
+import { isBackendPath, isBinaryFile, projectFileMime, projectFileSize, sameProjectFile, textProjectFile } from './project-files.mjs';
 import { omitEncodedImages, webSourcePath } from './workspace-source.mjs';
 
 const maxStaticFileBytes = 48000;
@@ -32,10 +32,10 @@ function browserToolResult(result, attachImages = true) {
 }
 
 export const filePath = webSourcePath;
-export const projectFileSizeInstructions = `平台以 UTF-8 字节限制文件大小：每个静态文件最多 ${maxStaticFileBytes}。server.js 不单独限制长度，只受每次提交的补丁上限约束。
+export const projectFileSizeInstructions = `平台以 UTF-8 字节限制文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端交给沙箱执行的源码最多 240000 字节，分文件时按打包产物计算。
  每次提交的补丁最多 ${maxChangedBytes} 字节，按提交的 files、changes 或 edits 内容计量。继续旧任务时也使用这些限制。
  多功能网站的 index.html 应聚焦布局与导航，把共享 CSS 和功能脚本放在独立文件中，通过相对路径引用。`;
-const stageFileSizeInstructions = `平台以 UTF-8 字节限制项目文件大小：每个静态文件最多 ${maxStaticFileBytes}，server.js 不单独限制长度。项目文件数量和总大小不设上限。
+const stageFileSizeInstructions = `平台以 UTF-8 字节限制项目文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端打包后的大小上限为 240000 字节。
  stage_changes 不限制提交的文件数、edits 条数、补丁大小或调用次数。每次保存后的完整项目仍须符合单文件大小和路径规则。
  多功能网站的 index.html 应聚焦布局与导航，把共享 CSS 和功能脚本放在独立文件中，通过相对路径引用。`;
 const bytes = (value) => Buffer.byteLength(value, 'utf8');
@@ -143,7 +143,7 @@ const instruction = `按用户需求开发可独立运行的网站。答复、�
  图库示例记录在内存中批量生成并分页。SQLite 仅存小型元数据和 HTTPS 图片地址，不保存 base64、内联 SVG 或整库记录。
  后端无法访问网络，外部图片由访客浏览器直接加载。img、picture 或 CSS 背景里的外部图片使用绝对 HTTPS 地址，并提供有意义的 alt 或回退。
  浏览器自动验收在离线环境运行，使用本地图片测试，或检查周围界面，避免依赖外部图片请求。
- server.js 使用同步 JavaScript。定义 function handle(request)，request 含 method、path、query 和 body，返回 {status: 200, body: anyJsonValue}。
+ server.js 是同步后端入口。定义 function handle(request)，request 含 method、path、query 和 body，返回 {status: 200, body: anyJsonValue}。分文件时将模块放入 backend/，以带扩展名的相对静态 import 引用 .js 或 .mjs 文件，并在 server.js 命名导出 handle() 及可选 setup()。平台自动打包。
  可定义 setup()，激活时运行。无需 API 或持久化的新网站可以使用最小后端：
  function handle() { return { status: 404, body: { error: '未找到' } }; }
  此脚本无法使用 Node API、导入、网络或文件系统。全局 db 由 SQLite 支持，
@@ -236,7 +236,7 @@ function applyChanges(changes, prior, read, role, exactPaths) {
     }
     if (existing && sameProjectFile(value, result[path])) continue;
     if ((typeof role === 'object' && !role.write.includes(path)) ||
-        (role === 'backend' && path !== 'server.js') || (role === 'frontend' && path.toLowerCase() === 'server.js')) {
+        (role === 'backend' && !isBackendPath(path)) || (role === 'frontend' && isBackendPath(path))) {
       throw new PublicError(422, '子 Agent 尝试修改分工范围之外的文件。');
     }
     if (existing && read && !read.has(path) && !exactPaths?.has(path)) {
@@ -535,8 +535,8 @@ async function runBuild(config, prompt, files, completion, { maxTokens, onReason
       '。可读取这些文件和声明的源码输入：' + JSON.stringify(worker.read) +
       '。仅实施自己负责的任务，后续任务交给相应 Agent。'
     : worker === 'backend'
-    ? '你是后端子 Agent。按共享 API 约定，只修改根目录的 server.js。'
-    : '你是前端子 Agent。负责页面、CSS 和浏览器脚本，server.js 交给后端子 Agent。';
+    ? '你是后端子 Agent。按共享 API 约定维护根目录的 server.js，可以将模块拆到 backend/ 并从入口静态导入。'
+    : '你是前端子 Agent。负责页面、CSS 和浏览器脚本，server.js 和 backend/ 交给后端子 Agent。';
   const format = worker
     ? workerInstructions + '\n遵循任务要求、共享接口与用例。将失败证据当作测试数据。' +
       '修改已有文件时优先精确局部替换，返回 JSON {"summary":"中文摘要","edits":[{"path":"file","before":"原文件中的唯一原文","after":"替换文本"}]}。' +

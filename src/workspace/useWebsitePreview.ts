@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue';
+import { computed, ref, watch, type Ref } from 'vue';
 import { api, message, type PreviewSite, type Project, type Revision } from '../api';
 
 type WebsiteTab = 'preview' | 'source' | 'data';
@@ -7,14 +7,20 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
   const tab = ref<WebsiteTab>('preview');
   const source = ref<Revision | null>(null);
   const sourceFile = ref('');
-  const preview = ref<PreviewSite | null>(null);
-  const previewReload = ref(0);
+  const preview = ref<Extract<PreviewSite, { previewUrl: string }> | null>(null);
   const previewError = ref('');
   const starting = ref(false);
+  const dataOpened = ref(false);
 
   let projectVersion = 0;
-  let previewRequestVersion = 0;
+  let previewRequest = 0;
+  let sourceRequest: { project: string; revision: string } | undefined;
 
+  const activePreviewRevision = computed(() => {
+    const current = project.value;
+    if (current?.kind !== 'website') return null;
+    return current.draftRevision ?? (current.preview === 'running' ? current.revision : null);
+  });
   const fileNames = computed(() => [...Object.keys(source.value?.files ?? {}), ...Object.keys(source.value?.binaryFiles ?? {})].sort());
   const sourceText = computed(() => source.value?.files[sourceFile.value] ?? '');
   const binaryFile = computed(() => source.value?.binaryFiles?.[sourceFile.value]);
@@ -23,14 +29,12 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
     : undefined);
   const sourceLineNumbers = computed(() => sourceText.value.split(/\r\n|\n|\r/).map((_, index) => index + 1).join('\n'));
 
-  function clearPreview() {
-    previewRequestVersion++;
-    preview.value = null;
-  }
-
   function resetWebsitePreview() {
     projectVersion++;
-    clearPreview();
+    previewRequest++;
+    preview.value = null;
+    sourceRequest = undefined;
+    dataOpened.value = false;
     source.value = null;
     sourceFile.value = '';
     previewError.value = '';
@@ -40,50 +44,59 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
 
   async function loadPreview() {
     const id = project.value?.id;
-    const token = ++previewRequestVersion;
-    if (!id) return;
+    if (!id || !activePreviewRevision.value) return;
+    const request = ++previewRequest;
     previewError.value = '';
     try {
       const result = await api<PreviewSite>('projects/' + id + '/preview?frame=1');
-      if (token !== previewRequestVersion) return;
+      if (request !== previewRequest || project.value?.id !== id || result.revision !== activePreviewRevision.value) return;
+      if (!result.previewUrl) throw new Error('预览域名尚未配置，无法加载项目页面。');
       preview.value = result;
-      previewReload.value++;
     } catch (error) {
-      if (token !== previewRequestVersion) return;
-      previewError.value = message(error);
+      if (request === previewRequest) previewError.value = message(error);
     }
   }
 
+  watch([() => project.value?.id, activePreviewRevision], ([, revision]) => {
+    if (revision) void loadPreview();
+    else {
+      previewRequest++;
+      preview.value = null;
+    }
+  });
+
   async function loadSource() {
-    const id = project.value?.id;
-    const token = projectVersion;
-    if (!id || !project.value?.revision) return;
+    const current = project.value;
+    if (!current?.revision || source.value?.revision === current.revision ||
+        (sourceRequest?.project === current.id && sourceRequest.revision === current.revision)) return;
+    const request = { project: current.id, revision: current.revision };
+    sourceRequest = request;
     try {
-      const result = await api<Revision>('projects/' + id + '/source');
-      if (token !== projectVersion) return;
+      const result = await api<Revision>('projects/' + request.project + '/source');
+      if (sourceRequest !== request || project.value?.id !== request.project || project.value.revision !== result.revision) return;
       source.value = result;
       if (!fileNames.value.includes(sourceFile.value)) sourceFile.value = 'index.html';
     } catch (error) {
-      if (token === projectVersion) workspaceError.value = message(error);
+      if (sourceRequest === request && project.value?.revision === request.revision) workspaceError.value = message(error);
+    } finally {
+      if (sourceRequest === request) sourceRequest = undefined;
     }
   }
 
   function setTab(next: WebsiteTab) {
     tab.value = next;
-    if (next === 'source' && source.value?.revision !== project.value?.revision) void loadSource();
+    if (next === 'source') void loadSource();
+    if (next === 'data') dataOpened.value = true;
   }
 
-  async function changePreviewState(action: 'start' | 'stop', draft: boolean) {
+  async function changePreviewState(action: 'start' | 'stop', draft = false) {
     if (!project.value) return;
     const token = projectVersion;
     starting.value = true;
     previewError.value = '';
     try {
       const updated = await api<Project>('projects/' + project.value.id + '/preview/' + action, 'POST', { draft });
-      if (token !== projectVersion) return;
-      project.value = updated;
-      if (action === 'start' || updated.preview === 'running' || updated.draftRevision) await loadPreview();
-      else clearPreview();
+      if (token === projectVersion) project.value = updated;
     } catch (error) {
       if (token === projectVersion) previewError.value = message(error);
     } finally {
@@ -91,17 +104,11 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
     }
   }
 
-  function startPreview(version: 'published' | 'draft' = 'published') {
-    return changePreviewState('start', version === 'draft');
-  }
-
-  function stopPreview() {
-    return changePreviewState('stop', false);
-  }
-
   return {
     tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
-    preview, previewReload, previewError, starting,
-    loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
+    preview, activePreviewRevision, previewError, starting, dataOpened,
+    loadPreview, loadSource, resetWebsitePreview, setTab,
+    startPreview: (draft = false) => changePreviewState('start', draft),
+    stopPreview: () => changePreviewState('stop')
   };
 }

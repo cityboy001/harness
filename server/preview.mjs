@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { PublicError } from './models.mjs';
+import { buildProjectBackend } from './project-backend.mjs';
 
 const guest = fileURLToPath(new URL('./guest.mjs', import.meta.url));
 
@@ -115,7 +116,9 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
     if (new Set(occupied.map(([id]) => id)).size >= max) throw new PublicError(503, '当前预览已达到并发上限，请稍后启动。');
   }
 
-  async function openGuest(project, id, files, setup, signal) {
+  async function openGuest(project, id, readFile, setup, signal) {
+    signal?.throwIfAborted();
+    const { source } = await buildProjectBackend(readFile);
     signal?.throwIfAborted();
     const folder = disk(id);
     if (!setup && !existsSync(join(folder, 'data.sqlite'))) {
@@ -129,7 +132,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
     const cancel = () => guest.stop();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      await guest.send({ type: 'load', source: files['server.js'], setup }, 20000);
+      await guest.send({ type: 'load', source, setup }, 20000);
       return guest;
     } catch (error) {
       await guest.stop();
@@ -197,7 +200,7 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
         let guest;
         try {
           if (reserved.size > max + 1) throw new PublicError(503, '预览环境繁忙，请稍后重试生成。');
-          guest = await openGuest(project, id, files, true, signal);
+          guest = await openGuest(project, id, path => Object.hasOwn(files, path) ? files[path] : null, true, signal);
           commit();
           if (startAutomatically) install(project, id, guest);
           else {
@@ -233,7 +236,8 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
               }
             }
           }
-          guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id, { 'server.js': readBackend(revision) }, Boolean(initialize), signal);
+          guest = await openGuest(initialize ? { ...project, active_revision: null } : project, revision.id,
+            path => readBackend(revision, path), Boolean(initialize), signal);
           if (initialize) initialize();
           install(project, revision.id, guest);
         } catch (error) {

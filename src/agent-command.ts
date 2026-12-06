@@ -9,6 +9,7 @@ export interface CommandLog {
   title: string;
   tool?: string;
   command?: string;
+  patch?: string;
   parameters?: string;
   parametersLabel?: string;
   outputLabel?: string;
@@ -97,19 +98,23 @@ function commandLog(args: string, result?: string | null, error?: string | null,
 
 export function toolCommand(call: AgentToolCall, artifactBase?: string): CommandLog {
   const state = call.failed && call.state === 'complete' ? 'failed' : call.state;
-  if (isCommandTool(call.name)) {
+  if (isCommandTool(call.name) && call.name !== 'apply_patch') {
     return { ...commandLog(call.arguments, call.result, call.error, state, call.name === 'browser_operate', artifactBase), tool: call.name };
   }
+  const args = call.name === 'apply_patch' ? parseObject(call.arguments) : undefined;
+  const request = args?.request;
+  const input = args?.input ?? (request && typeof request === 'object' && 'input' in request ? request.input : undefined);
+  const patch = typeof input === 'string' && input.trim() ? input : undefined;
   return {
-    title: call.name, tool: call.name, state,
-    parameters: pretty(call.arguments), parametersLabel: '调用参数',
+    title: patch ? '补丁修改' : call.name, tool: call.name, state, patch,
+    parameters: patch ? undefined : pretty(call.arguments), parametersLabel: '调用参数',
     output: pretty(call.result), outputLabel: '工具结果', error: call.error ?? undefined,
     artifacts: artifactsFromResult(parseObject(call.result), artifactBase)
   };
 }
 
 export function isCommandTool(name: string) {
-  return name === 'run_command' || name === 'browser_operate';
+  return name === 'run_command' || name === 'browser_operate' || name === 'apply_patch';
 }
 
 function loggedActivity(event: Activity) {

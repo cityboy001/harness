@@ -136,7 +136,8 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
       input = { ...input.request };
       if (call.function.name === 'run_command' && input.verification === 'shell') delete input.verification;
     }
-    return { ...call, ...(argumentRepair && { argumentRepair, originalArguments: call.function.arguments }),
+    return { ...call, providerArguments: call.function.arguments,
+      ...(argumentRepair && { argumentRepair, originalArguments: call.function.arguments }),
       function: { ...call.function, arguments: JSON.stringify(decodeArguments(schema, input)) } };
   });
 }

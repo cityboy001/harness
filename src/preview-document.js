@@ -268,6 +268,8 @@ export function createPreviewDocument({ allowExternalImages = false } = {}) {
 
 export function previewSiteBridge({ root, path, origin, references }, installStorage, installReference) {
   let port;
+  let pages;
+  let painted = false;
   const pending = new Map();
   const bridge = { postMessage: data => port.postMessage(data) };
   function connect() {
@@ -275,6 +277,11 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
     const { port1, port2 } = new MessageChannel();
     port = port1;
     port.onmessage = ({ data }) => {
+      if (data.type === 'manage-navigation') {
+        pages = new Set(data.pages);
+        if (painted) bridge.postMessage({ type: 'painted' });
+        return;
+      }
       const resolve = pending.get(data.id);
       if (!resolve) return;
       pending.delete(data.id);
@@ -282,9 +289,33 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
         status: data.status, headers: { 'content-type': 'application/json' }
       }));
     };
-    parent.postMessage({ type: 'builder-preview-site', root, page: path }, origin, [port2]);
+    parent.postMessage({ type: 'builder-preview-site', root, page: path, href: location.href }, origin, [port2]);
   }
   connect();
+  const settledStyles = new WeakSet();
+  const pendingStyles = new Set();
+  function markPainted() {
+    document.removeEventListener('load', settleStyle, true);
+    document.removeEventListener('error', settleStyle, true);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      painted = true;
+      if (pages) bridge.postMessage({ type: 'painted' });
+    }));
+  }
+  function settleStyle({ target }) {
+    if (!(target instanceof HTMLLinkElement)) return;
+    settledStyles.add(target);
+    if (pendingStyles.delete(target) && !pendingStyles.size) markPainted();
+  }
+  document.addEventListener('load', settleStyle, true);
+  document.addEventListener('error', settleStyle, true);
+  document.addEventListener('DOMContentLoaded', () => {
+    for (const link of document.querySelectorAll('link[rel~="stylesheet"][href]')) {
+      if (!link.disabled && !link.relList.contains('alternate') && (!link.media || matchMedia(link.media).matches) &&
+          !settledStyles.has(link)) pendingStyles.add(link);
+    }
+    if (!pendingStyles.size) markPainted();
+  }, { once: true });
   window.addEventListener('pageshow', event => {
     if (event.persisted) {
       for (const resolve of pending.values()) resolve(new Response(null, { status: 409 }));
@@ -306,6 +337,7 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
     if (value === null) delete saved[key];
     else saved[key] = value;
     window.name = JSON.stringify({ root, storage: saved });
+    bridge.postMessage({ type: 'storage', key, value });
   } }, saved);
 
   const site = new URL(root, origin);
@@ -319,12 +351,17 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
     }
     return null;
   };
+  function stageNavigation(url) {
+    if (!pages || url.pathname + url.search === location.pathname + location.search) return false;
+    let page;
+    try { page = decodeURIComponent(url.pathname.slice(root.length)); } catch { return false; }
+    if (!pages.has(page)) return false;
+    bridge.postMessage({ type: 'navigate', href: url.href });
+    return true;
+  }
   function navigate(value) {
     const url = projectUrl(value);
-    if (!url) return;
-    let page;
-    try { page = decodeURIComponent(url.pathname.slice(root.length)); } catch { return; }
-    if (page.endsWith('.html')) location.assign(url.href);
+    if (url && /\.html$/.test(url.pathname) && !stageNavigation(url)) location.assign(url.href);
   }
   window.previewLocation = Object.freeze({ pathname: '/' + path, search: location.search, navigate });
   document.addEventListener('click', event => {
@@ -335,6 +372,12 @@ export function previewSiteBridge({ root, path, origin, references }, installSto
     if (!url) event.preventDefault();
     else if (new URL(href, location.href).href !== url.href) link.setAttribute('href', url.href);
   }, true);
+  window.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const href = event.target?.closest?.('a[href], area[href]')?.getAttribute('href');
+    const url = href && projectUrl(href);
+    if (url && stageNavigation(url)) event.preventDefault();
+  });
   document.addEventListener('submit', event => event.preventDefault());
   if (references) document.addEventListener('DOMContentLoaded', () => installReference(bridge), { once: true });
 

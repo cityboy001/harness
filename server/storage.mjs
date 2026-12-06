@@ -89,6 +89,10 @@ export function openStore(root, encryptionKey) {
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
     );
+    CREATE TABLE IF NOT EXISTS web_agent_history (
+      message_id TEXT NOT NULL REFERENCES generation_runs(message_id) ON DELETE CASCADE,
+      sequence INTEGER NOT NULL, messages TEXT NOT NULL, PRIMARY KEY (message_id, sequence)
+    );
     CREATE TABLE IF NOT EXISTS draft_binary_files (
       message_id TEXT NOT NULL REFERENCES generation_runs(message_id) ON DELETE CASCADE,
       draft_id TEXT NOT NULL, path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (message_id, path)

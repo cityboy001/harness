@@ -295,7 +295,7 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     max_tokens: maxTokens,
     ...(isDeepSeek(config) ? {
       thinking: { type: options.thinking ? 'enabled' : 'disabled' },
-      ...(options.thinking ? { reasoning_effort: 'low' } : {})
+      ...(options.thinking ? { reasoning_effort: options.reasoningEffort ?? 'low' } : {})
     } : {}),
     ...(options.tools ? { tools: strictTools ?? options.tools } : {}),
     ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),

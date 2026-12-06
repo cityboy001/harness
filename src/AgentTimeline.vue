@@ -15,10 +15,12 @@ type Row =
 
 const props = defineProps<{ events: Entry[]; commands: Map<AgentEvent, CommandLog>; running: boolean }>();
 const emit = defineEmits<{ loadTrace: [] }>();
+const legacyToolCount = /^上一阶段执行了 \d+ 次工具调用(?:，其中 \d+ 次未成功)?。正在继续处理任务。$/;
 const rows = computed(() => {
   const timeline: Row[] = [];
   props.events.forEach((event, key) => {
     if (event.kind === 'commentary') {
+      if (legacyToolCount.test(event.detail)) return;
       timeline.push({ kind: 'commentary', key, parts: event.detail.split(/`([^`\n]+)`/g) });
       return;
     }

@@ -21,6 +21,7 @@ const runner = fileURLToPath(new URL('../server/browser-runner.mjs', import.meta
 
 // Synthetic project shared by the local Chromium test and the installed production launcher smoke.
 const picture = createCanvas(10, 11).toBuffer('image/png');
+const legacyBackend = 'function handle() { return { status: 200, body: db.list("rows") }; }';
 const files = {
   'assets/sample.png': picture,
   'index.html': `<h1>Loading</h1><img id="fixture" src="assets/sample.png">
@@ -30,7 +31,8 @@ const files = {
   'detail.html': '<link rel="stylesheet" href="assets/theme.css"><h1 id="summary"></h1><script type="module" src="assets/detail.js"></script>',
   'assets/theme.css': '#summary { color: rgb(1, 2, 3); }',
   'assets/detail.js': 'document.querySelector("h1").textContent = new URLSearchParams(location.search).get("id")',
-  'server.js': 'function handle() { return { status: 200, body: db.list("rows") }; }',
+  'server.js': 'export { handle } from "./backend/rows.js";',
+  'backend/rows.js': 'export function handle() { return { status: 200, body: db.list("rows") }; }',
   'verify.js': `const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
@@ -109,7 +111,7 @@ test('legacy bitmap versions and workspaces reopen as native files', async t => 
   const store = openStore(directory);
   t.after(async () => { store.db.close(); await rm(directory, { recursive: true, force: true, maxRetries: 3 }); });
   const path = 'assets/sample.png';
-  const oldFiles = { 'index.html': files['index.html'], 'server.js': files['server.js'], [path]: picture.toString('base64') };
+  const oldFiles = { 'index.html': files['index.html'], 'server.js': legacyBackend, [path]: picture.toString('base64') };
   assert.deepEqual(store.readRevisionFiles({ id: 'old', files: JSON.stringify(oldFiles) })[path], picture);
   assert.deepEqual(store.readProjectBinary(JSON.stringify(oldFiles), path, 'old'), picture);
 
@@ -134,7 +136,7 @@ test('existing SQLite revisions and drafts migrate to files and can be restored 
   const imagePath = 'images/example.png';
   const source = '<h1>Published</h1>';
   const candidate = '<h1>Draft</h1>';
-  const manifest = html => JSON.stringify({ 'index.html': html, 'server.js': files['server.js'], [imagePath]: { bytes: picture.length } });
+  const manifest = html => JSON.stringify({ 'index.html': html, 'server.js': legacyBackend, [imagePath]: { bytes: picture.length } });
   let store = openStore(directory);
   try {
     store.run('INSERT INTO users (id,name,password) VALUES (?,?,?)', 'owner', 'owner', 'fixture');
@@ -208,7 +210,7 @@ test('existing SQLite revisions and drafts migrate to files and can be restored 
 test('a workspace write downloads a binary and updates its reference as one batch', async t => {
   const original = '<h1>Before</h1>';
   const next = '<img src="images/download.png"><h1>After</h1>';
-  const workspace = await createCandidateWorkspace({ files: { 'index.html': original, 'server.js': files['server.js'] } });
+  const workspace = await createCandidateWorkspace({ files: { 'index.html': original, 'server.js': legacyBackend } });
   t.after(() => workspace.close());
   const host = createServer((request, reply) => {
     if (request.url === '/photo') return reply.end(picture);

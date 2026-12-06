@@ -5,6 +5,7 @@ export const maxWorkspaceFileBytes = 12 * 1024 * 1024;
 export const maxWorkspaceImagesPerCall = 3;
 export const textProjectFile = /\.(?:html|css|js|mjs|json|svg|txt|md|csv)$/i;
 export const legacyBitmapPath = /\.(?:png|jpe?g|webp|gif)$/i;
+export const isBackendPath = path => path.toLowerCase() === 'server.js' || /^backend\//i.test(path);
 
 const assetTypes = new Map([
   ['avif', 'image/avif'], ['bmp', 'image/bmp'], ['gif', 'image/gif'], ['ico', 'image/x-icon'], ['jpeg', 'image/jpeg'],
@@ -61,7 +62,7 @@ export function describeProjectFiles(files, { includeBackend = false } = {}) {
   const text = [];
   const binary = [];
   for (const [path, content] of Object.entries(files)) {
-    if (path === 'server.js' && !includeBackend) continue;
+    if (!includeBackend && isBackendPath(path)) continue;
     const bytes = isBinaryFile(content) ? content.length
       : typeof content === 'string' ? legacyBitmapBytes(path, content)?.length : content?.bytes;
     if (Number.isSafeInteger(bytes)) binary.push([path, { bytes, mime: projectFileMime(path) }]);

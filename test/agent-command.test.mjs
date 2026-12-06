@@ -33,6 +33,22 @@ test('shell scripts and browser acceptance parameters are shown separately', () 
   assert.deepEqual(JSON.parse(mixed.parameters), { verification: 'browser', checks });
 });
 
+test('apply_patch shows original diff text in the trace and timeline, including failed calls', () => {
+  const input = '*** Begin Patch\n*** Update File: app.js\n@@\n-const title = "Home";\n+const title = "Calendar";\n*** End Patch';
+  const call = { ...tool({ input }, { status: 'failed' }), name: 'apply_patch', state: 'failed', error: '上下文不匹配' };
+  const log = toolCommand(call);
+  assert.equal(log.patch, input);
+  assert.equal(log.parameters, undefined);
+  assert.equal(log.error, '上下文不匹配');
+  assert.equal(log.state, 'failed');
+  const event = { kind: 'activity', detail: '应用补丁 · apply_patch', toolCallId: call.id };
+  assert.equal(activityCommands([event], [call]).get(event).patch, input);
+  assert.equal(toolCommand({ ...call, arguments: JSON.stringify({ request: { input } }) }).patch, input);
+  const partial = toolCommand({ ...call, arguments: '{"input":"*** Begin Patch' });
+  assert.equal(partial.patch, undefined);
+  assert.equal(partial.parameters, '{"input":"*** Begin Patch');
+});
+
 test('browser diagnostics show the actual destination and viewport after reusing a page', () => {
   const call = tool({ checks: { actions: [{ action: 'click', selector: 'a' }] } }, {
     status: 'passed', page: 'details.html', viewport,

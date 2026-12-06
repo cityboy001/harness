@@ -255,6 +255,14 @@ export function registerGenerationRoutes({
       );
     }
     const model = modelConfig(modelId, item.user_id);
+    const { thinking = true, reasoningEffort } = request.body ?? {};
+    if (typeof thinking !== "boolean")
+      throw new PublicError(422, "思考模式必须为开启或关闭。");
+    if (reasoningEffort !== undefined && !["low", "high", "max"].includes(reasoningEffort))
+      throw new PublicError(422, "思考强度须为低、高或最高。");
+    const websiteThinking = item.kind === "website" && isDeepSeek(model)
+      ? { thinking, ...(thinking && { reasoningEffort: reasoningEffort ?? "low" }) }
+      : undefined;
     const webKey = isDeepSeek(model) ? model.key : config.deepseekKey;
     const web = webKey ? deepSeekWebTools(webKey) : undefined;
     const search = config.searchWeb === undefined ? web?.search : config.searchWeb;
@@ -280,6 +288,7 @@ export function registerGenerationRoutes({
           startedAt,
           messageId,
         );
+        store.run("UPDATE agent_run_context SET context = json_remove(context, '$.failure') WHERE message_id = ?", messageId);
         store.run(
           "UPDATE projects SET updated = ? WHERE id = ?",
           Date.now(),
@@ -495,6 +504,7 @@ export function registerGenerationRoutes({
           maxTokens,
           options,
         ) => {
+          if (websiteThinking) options = { ...options, ...websiteThinking };
           if (ocrFallback) await ocrFallback;
           try {
             return await completion(

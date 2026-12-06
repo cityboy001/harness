@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import Fastify, { LogController } from 'fastify';
-import { projectFileMime, projectFilePath } from './project-files.mjs';
+import { isBackendPath, projectFileMime, projectFilePath } from './project-files.mjs';
 import { previewInput } from './preview-requests.mjs';
 
 const sourceTypes = {
@@ -89,7 +89,22 @@ export function previewPage(html, parentOrigin, allowReferences = false, candida
   return doctype ? html.slice(0, doctype[0].length) + script + html.slice(doctype[0].length) : '<!doctype html>' + script + html;
 }
 
-export function makeNativePreview(base, parentOrigin) {
+function shareHostLabel(token) {
+  // Keep all token bytes in one DNS label using only lowercase letters and digits.
+  const hex = Buffer.from(token, 'base64url').toString('hex');
+  return 's-' + BigInt('0x' + hex).toString(36).padStart(50, '0');
+}
+
+function shareTokenFromHostLabel(label) {
+  if (!/^s-[0-9a-z]{50}$/.test(label)) return undefined;
+  let number = 0n;
+  for (const digit of label.slice(2)) number = number * 36n + BigInt(parseInt(digit, 36));
+  const hex = number.toString(16);
+  if (hex.length > 64) return undefined;
+  return Buffer.from(hex.padStart(64, '0'), 'hex').toString('base64url');
+}
+
+export function makeNativePreview(base, parentOrigin, openShare) {
   const domain = new URL(base);
   const parent = new URL(parentOrigin);
   if (!['https:', 'http:'].includes(domain.protocol) || domain.username || domain.password ||
@@ -104,6 +119,12 @@ export function makeNativePreview(base, parentOrigin) {
   }, 60000);
   timer.unref();
   server.addHook('onClose', async () => clearInterval(timer));
+  function previewUrl(key) {
+    const url = new URL(domain);
+    url.hostname = key + '.' + domain.hostname;
+    url.pathname = '/index.html';
+    return url.href;
+  }
   server.route({
     method: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
     url: '/*',
@@ -111,15 +132,16 @@ export function makeNativePreview(base, parentOrigin) {
       const host = request.headers.host ?? '';
       const suffix = '.' + domain.host;
       const key = host.endsWith(suffix) ? host.slice(0, -suffix.length) : '';
-      const session = sessions.get(key);
-      if (!session || session.expires <= Date.now()) return reply.code(404).send('预览已过期。');
       reply.headers({
         'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer',
         'x-content-type-options': 'nosniff', 'x-robots-tag': 'noindex, nofollow',
-        'content-security-policy': previewContentPolicy(parent.origin, true),
       });
       const path = request.params['*'] || 'index.html';
       try {
+        const shareToken = shareTokenFromHostLabel(key);
+        const session = shareToken ? openShare?.(shareToken) : sessions.get(key);
+        if (!session || session.expires <= Date.now()) return reply.code(404).send('预览已过期。');
+        reply.header('content-security-policy', previewContentPolicy(session.standalone ? "'none'" : parent.origin, true));
         const version = session.resolve();
         if (path.startsWith('api/')) {
           const expectedOrigin = domain.protocol + '//' + host;
@@ -130,7 +152,7 @@ export function makeNativePreview(base, parentOrigin) {
           return reply.code(result.status).type('application/json').send(result.body === null ? 'null' : JSON.stringify(result.body));
         }
         if (!['GET', 'HEAD'].includes(request.method) || !projectFilePath.test(path) ||
-            path.toLowerCase() === 'server.js') return reply.code(404).send();
+            isBackendPath(path)) return reply.code(404).send();
         const asset = await version.file(path);
         if (asset == null) return reply.code(404).send();
         const content = /\.html$/i.test(path) ? previewPage(String(asset), parent.origin, session.references) : asset;
@@ -142,14 +164,12 @@ export function makeNativePreview(base, parentOrigin) {
   });
   return {
     server,
+    shareUrl(token) { return previewUrl(shareHostLabel(token)); },
     open(session) {
       if (sessions.size >= 4096) sessions.delete(sessions.keys().next().value);
       const key = randomBytes(20).toString('hex');
       sessions.set(key, { ...session, expires: Date.now() + sessionAge });
-      const url = new URL(domain);
-      url.hostname = key + '.' + domain.hostname;
-      url.pathname = '/index.html';
-      return url.href;
+      return previewUrl(key);
     },
   };
 }

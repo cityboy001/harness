@@ -23,7 +23,9 @@ function mockModel(t, reply) {
       const message = reply(url, body);
       const finishReason = message.tool_calls ? 'tool_calls' : 'stop';
       const events = [
-        { choices: [{ delta: message.tool_calls ? { tool_calls: message.tool_calls.map((call, index) => ({ ...call, index })) } : message }] },
+        { choices: [{ delta: message.tool_calls
+          ? { ...message, tool_calls: message.tool_calls.map((call, index) => ({ ...call, index })) }
+          : message }] },
         { choices: [{ finish_reason: finishReason }] },
       ];
       const response = body.stream
@@ -167,11 +169,14 @@ test('Web Agent downloads and views a candidate in one tool call, then removes a
 });
 
 test('Web Agent sends the unified strict workspace tool to DeepSeek beta and preserves read defaults', async t => {
-  const files = { 'index.html': '<h1>Ready</h1>', 'app.css': '.grid{display:grid}', 'server.js': 'function handle() {}' };
+  const files = { 'index.html': '<h1>Ready</h1>', 'app.css': '.grid{display:grid}',
+    'server.js': 'function handle() {}', 'data.txt': 'x'.repeat(128 * 1024) };
   let turns = 0;
   let received;
   mockModel(t, (url, body) => {
     assert.equal(url.href, 'https://api.deepseek.com/beta/chat/completions');
+    assert.deepEqual(body.thinking, { type: 'enabled' });
+    assert.equal(body.reasoning_effort, 'high');
     assert.ok(body.tools.every(tool => tool.function.strict === true));
     assert.match(body.messages[0].content, /可选参数.*null/);
     const schema = body.tools.find(tool => tool.function.name === 'workspace_files').function.parameters;
@@ -187,10 +192,11 @@ test('Web Agent sends the unified strict workspace tool to DeepSeek beta and pre
     assert.equal(search.properties.contextLines.anyOf[0].maximum, 8);
     assert.deepEqual(search.properties.contextLines.anyOf[1], { type: 'null' });
     assert.equal(search.properties.terms.maxItems, undefined);
-    if (turns++ === 0) return toolCall('workspace_files', { request: {
+    if (turns++ === 0) return { ...toolCall('workspace_files', { request: {
       operation: 'read', paths: null, refresh: null, reads: null,
       search: { terms: ['.grid{'], paths: ['app.css'], contextLines: null },
-    } });
+    } }), reasoning_content: '先定位样式。' };
+    assert.equal(body.messages.findLast(message => message.role === 'assistant').reasoning_content, '先定位样式。');
     const result = JSON.parse(body.messages.at(-1).content);
     assert.deepEqual(result.matches[0].locations, [{ path: 'app.css', line: 1 }]);
     return { content: '已找到样式。' };
@@ -198,7 +204,8 @@ test('Web Agent sends the unified strict workspace tool to DeepSeek beta and pre
   const result = await runWebAgent({
     taskId: 'strict-inspection', baseRevision: null, prompt: '查找 .grid', files,
     signal: t.signal, saveCheckpoint() {},
-    complete: (messages, maxTokens, options) => chatCompletion(official, messages, maxTokens, options),
+    complete: (messages, maxTokens, options) => chatCompletion(official, messages, maxTokens,
+      { ...options, thinking: true, reasoningEffort: 'high' }),
     openWorkspace: () => ({
       ready: async () => ({ status: 'passed' }),
       snapshot: async () => ({ status: 'passed', files }),

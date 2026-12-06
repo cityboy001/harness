@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
 import { chromium } from 'playwright-core';
 import { createCandidateWorkspace } from './candidate-workspace.mjs';
 import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
@@ -323,13 +324,14 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
         } finally { clearTimeout(timer); }
       }, { allowExternal: includeMarkup, timeout: 3500 });
       if (backgroundError) throw new Error(backgroundError);
-      const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip });
+      const image = await page.screenshot({ type: 'jpeg', quality: 75, timeout: actionTimeout, clip,
+        fullPage: step.fullPage, scale: step.scale });
       if (image.length > maxScreenshotBytes) throw new Error('截图超过 1 MB 上限，请缩小视口或截取具体元素。');
       return {
         screenshot: {
           data: image.toString('base64'), mimeType: 'image/jpeg',
-          width: (clip ?? viewport).width,
-          height: (clip ?? viewport).height,
+          width: !step.fullPage && step.scale !== 'device' ? (clip ?? viewport).width : undefined,
+          height: !step.fullPage && step.scale !== 'device' ? (clip ?? viewport).height : undefined,
           page: framePage(frame),
           ...(step.selector ? { selector: step.selector } : {})
         }
@@ -530,7 +532,187 @@ export async function browserTest(input, options = {}) {
   return { steps: [], ...result };
 }
 
-export function createBrowserOperations(workspace, { executablePath } = {}) {
+const dshRef = /^e\d+$/u;
+const snapshotRef = /\[ref=((?:f\d+)?e\d+)\]/u;
+
+function dshTarget(tab, target) {
+  if (!target || !dshRef.test(target)) return target;
+  const selector = tab.refs && tab.refs.documentId === tab.document?.id && tab.refs.targets.get(target);
+  if (!selector) throw new Error('元素引用已失效。请先调用 browser_snapshot，再使用最新的 target。');
+  return selector;
+}
+
+async function dshSnapshot(tab, nextRef, { target, depth, boxes, maxLength = 12000 } = {}) {
+  // The pinned Playwright version provides the same native element refs used by Playwright MCP.
+  const { full } = await tab.page._snapshotForAI({ timeout: actionTimeout });
+  const lines = full.split('\n').map(text => ({ text, indent: text.search(/\S/u), ref: text.match(snapshotRef)?.[1] }));
+  const frames = [];
+  for (const line of lines) {
+    while (frames.length && line.indent <= frames.at(-1).indent) frames.pop();
+    if (!line.ref) continue;
+    line.selector = (frames.at(-1)?.selector ?? '') + 'aria-ref=' + line.ref;
+    if (/^\s*- iframe\b/u.test(line.text)) {
+      frames.push({ indent: line.indent, selector: line.selector + ' >> internal:control=enter-frame >> ' });
+    }
+  }
+  let start = 0, end = lines.length, indent = 0;
+  if (target) {
+    const selector = dshTarget(tab, target);
+    if (dshRef.test(target)) {
+      start = lines.findIndex(line => line.selector === selector);
+    } else if (target !== 'body') {
+      const locator = tab.frame.locator(selector);
+      if (await locator.count() !== 1) throw new Error('快照 target 必须唯一匹配。');
+      const candidates = lines.filter(line => line.selector?.startsWith('aria-ref=') && !line.selector.includes(' >> '));
+      const matches = await Promise.all(candidates.slice(0, 150).map(line => locator.and(tab.frame.locator(line.selector)).count()));
+      start = lines.indexOf(candidates[matches.indexOf(1)]);
+      if (start === -1) {
+        const plain = (await locator.ariaSnapshot({ timeout: actionTimeout })).slice(0, 12000);
+        // ariaSnapshot's expectation mode clears Playwright's AI ref registry.
+        await tab.page._snapshotForAI({ timeout: actionTimeout });
+        return plain;
+      }
+    }
+    if (start === -1) throw new Error('元素已不在页面中，请重新获取快照。');
+    if (target !== 'body') {
+      indent = lines[start].indent;
+      end = lines.findIndex((line, index) => index > start && line.indent <= indent);
+      if (end === -1) end = lines.length;
+    }
+  }
+  const selected = lines.slice(start, end).filter(line => depth === undefined || line.indent <= indent + depth * 2);
+  const existing = tab.refs?.documentId === tab.document?.id ? tab.refs?.targets : undefined;
+  // Output filtering must never invalidate refs already issued in this document.
+  const targets = new Map(existing ?? []);
+  const refsBySelector = new Map([...(existing ?? [])].map(([ref, selector]) => [selector, ref]));
+  const boxLines = boxes ? selected.filter(line => line.selector).slice(0, 40) : [];
+  const bounds = new Map(await Promise.all(boxLines.map(async line => [
+    line, await tab.frame.locator(line.selector).boundingBox({ timeout: 500 }).catch(() => null)
+  ])));
+  const output = [];
+  let length = 0;
+  for (const line of selected) {
+    const box = bounds.get(line);
+    const label = box ? ' [box=' + [box.x, box.y, box.width, box.height].map(Math.round).join(',') + ']' : '';
+    const ref = line.selector && (refsBySelector.get(line.selector) ?? nextRef());
+    const rendered = (ref ? line.text.replace(snapshotRef, '[ref=' + ref + ']') : line.text).slice(indent) + label;
+    length += rendered.length + 1;
+    if (ref) targets.set(ref, line.selector);
+    if (length <= maxLength) output.push(rendered);
+  }
+  if (length > maxLength) output.push('…');
+  tab.refs = { documentId: tab.document?.id, targets };
+  return output.join('\n');
+}
+
+async function fillDshForm(tab, fields) {
+  const documentId = tab.document?.id;
+  for (const { name, target, type, value } of fields) {
+    if (tab.document?.id !== documentId) throw new Error('填写表单时页面已跳转。请查看当前页后再继续。');
+    const locator = tab.frame.locator(dshTarget(tab, target));
+    const options = { timeout: actionTimeout };
+    try {
+      if (type === 'checkbox' || type === 'radio') await locator.setChecked(value === 'true', options);
+      else if (type === 'combobox') await locator.selectOption({ label: value }, options);
+      else if (type === 'slider') await locator.evaluate((slider, value) => {
+        if (slider.tagName !== 'INPUT' || slider.type !== 'range' || !value.trim() || !Number.isFinite(Number(value)))
+          throw new Error('滑块需要 input[type=range] 和数字值。');
+        slider.value = value;
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
+      }, value, options);
+      else await locator.fill(value, options);
+    } catch (error) {
+      throw new Error('字段「' + name + '」填写失败：' + error.message);
+    }
+  }
+}
+
+async function runDshAction(tab, input, settleNavigation, nextRef, executeScript) {
+  const { dsh, target } = input;
+  const { page, frame } = tab;
+  if (dsh === 'run_code_unsafe') {
+    if (!executeScript) throw new Error('Playwright 脚本需要在隔离建站任务容器中运行。');
+    return executeScript(tab, input);
+  }
+  if (dsh === 'fill_form') {
+    await fillDshForm(tab, input.fields);
+    await settleNavigation();
+  }
+  if (dsh === 'take_screenshot') {
+    const { dom, ...result } = await runBrowserActions(page, frame, [{ action: 'screenshot', selector: dshTarget(tab, target),
+      fullPage: input.fullPage, scale: input.scale }], [], settleNavigation);
+    await dshSnapshot(tab, nextRef);
+    return result;
+  }
+  if (dsh === 'click' || dsh === 'type') {
+    const locator = frame.locator(dshTarget(tab, target));
+    const options = { timeout: actionTimeout };
+    if (dsh === 'click') {
+      const click = input.doubleClick ? 'dblclick' : 'click';
+      await locator[click]({ ...options, button: input.button, modifiers: input.modifiers });
+    } else {
+      await locator.fill(input.slowly ? '' : input.text, options);
+      if (input.slowly) await locator.pressSequentially(input.text, { ...options, delay: 25 });
+      if (input.submit) await locator.press('Enter', options);
+    }
+    await settleNavigation();
+  }
+  if (dsh === 'resize') {
+    const viewport = { width: input.width, height: input.height };
+    await page.setViewportSize(viewport);
+    tab.document = { ...tab.document, viewport };
+    return { status: 'passed', viewport };
+  }
+  const previous = tab.lastSnapshot?.documentId === tab.document?.id ? tab.lastSnapshot.dom : undefined;
+  const dom = await dshSnapshot(tab, nextRef, dsh === 'snapshot' ? input : { maxLength: Infinity });
+  // Explicit, possibly scoped snapshots do not replace the last full-page baseline.
+  if (dsh === 'snapshot') {
+    if (!input.target && input.depth === undefined) tab.lastSnapshot = { documentId: tab.document?.id, dom };
+    return { status: 'passed', dom, snapshotMode: 'full' };
+  }
+  tab.lastSnapshot = { documentId: tab.document?.id, dom };
+  if (previous === undefined || dsh === 'navigate' || dsh === 'tabs') return {
+    status: 'passed', dom: dom.slice(0, 12000), snapshotMode: 'full', ...(dom.length > 12000 && { truncated: true }) };
+  const before = new Set(previous.split('\n'));
+  const after = new Set(dom.split('\n'));
+  const added = dom.split('\n').filter(line => !before.has(line));
+  const removed = previous.split('\n').filter(line => !after.has(line));
+  const changes = added.join('\n');
+  return { status: 'passed', ...(changes && { dom: changes.slice(0, 4000) }),
+    snapshotMode: 'changes', changed: added.length > 0 || removed.length > 0,
+    ...(removed.length && { removed: removed.slice(0, 10).map(line => line.trim().slice(0, 200)) }),
+    ...(changes.length > 4000 && { truncated: true }) };
+}
+
+// This function is serialized into a separate Node process inside the task container.
+async function runPlaywrightSnippet({ endpoint, targetId, projectOrigin, code }) {
+  const { chromium } = require('playwright-core');
+  const browser = await chromium.connectOverCDP(endpoint, { timeout: 5000 });
+  try {
+    for (const context of browser.contexts()) {
+      for (const page of context.pages()) {
+        const session = await context.newCDPSession(page);
+        const { targetInfo } = await session.send('Target.getTargetInfo');
+        await session.detach();
+        if (targetInfo.targetId !== targetId) continue;
+        if (new URL(page.url()).origin !== projectOrigin) throw new Error('当前标签页已离开项目预览。');
+        const execute = Function('require', 'return (' + code + '\n)')(require);
+        const result = await execute(page);
+        if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result));
+        return;
+      }
+    }
+    throw new Error('无法找到当前标签页。');
+  } finally {
+    await browser.close();
+  }
+}
+
+const playwrightSnippetRunner = '(' + runPlaywrightSnippet + ')(JSON.parse(require("node:fs").readFileSync(0, "utf8")))' +
+  '.catch(error => { console.error(error.message); process.exitCode = 1; });';
+
+export function createBrowserOperations(workspace, { executablePath, allowScript = false } = {}) {
   const tabs = new Map();
   const crashedTabs = new Map();
   const maxTabs = 6;
@@ -550,18 +732,30 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     return { ...details, status: 'failed', errorCode: 'BROWSER_TAB_CRASHED', error: crashError,
       browserPage: { state: 'closed', reason: 'page_crashed', previous } };
   }
-  let browser;
+  let browser, activeTabId, scriptEndpoint;
+  let lastRef = 0;
+  const nextRef = () => 'e' + ++lastRef;
 
   async function close() {
     await browser?.close().catch(() => {});
     browser = undefined;
     tabs.clear();
     crashedTabs.clear();
+    activeTabId = undefined;
   }
 
   async function newTab(viewport) {
     if (!browser?.isConnected()) {
-      browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args: ['--disable-dev-shm-usage'] });
+      const args = ['--disable-dev-shm-usage'];
+      if (allowScript) {
+        const probe = createServer();
+        await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve));
+        const { port } = probe.address();
+        await new Promise(resolve => probe.close(resolve));
+        args.push('--remote-debugging-address=127.0.0.1', '--remote-debugging-port=' + port);
+        scriptEndpoint = 'http://127.0.0.1:' + port;
+      }
+      browser = await chromium.launch({ executablePath, headless: true, timeout: 7500, args });
       browser.once('disconnected', () => tabs.clear());
     }
     const context = await browser.newContext({ viewport });
@@ -586,7 +780,8 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       if (frame !== page.mainFrame()) return;
       const url = new URL(frame.url());
       tab.document = url.origin === workspace.url ? {
-        tabId, id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search, viewport
+        tabId, id: randomUUID(), page: decodeURIComponent(url.pathname.slice(1)) || 'index.html', search: url.search,
+        ...(url.hash && { hash: url.hash }), viewport: page.viewportSize()
       } : undefined;
     });
     return tab;
@@ -602,7 +797,21 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
     await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
   }
 
-  async function browse({ operation, tabId, documentId, actions = [], page, viewport }) {
+  async function executeScript(tab, { code, filename }) {
+    if (filename !== undefined) {
+      const { files } = await workspace.readFiles([filename]);
+      code = files[filename];
+      if (Buffer.isBuffer(code)) code = code.toString('utf8');
+      if (typeof code !== 'string') throw new Error('找不到工作区脚本 ' + filename + '。');
+    }
+    if (typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 32000)
+      throw new Error('Playwright 脚本必须是非空文本，最大 32 KB。');
+    const cdp = await tab.context.newCDPSession(tab.page);
+    const { targetInfo: { targetId } } = await cdp.send('Target.getTargetInfo').finally(() => cdp.detach());
+    return workspace.runBrowserScript(playwrightSnippetRunner, { endpoint: scriptEndpoint, targetId, projectOrigin: workspace.url, code });
+  }
+
+  async function operate({ operation, tabId, documentId, actions = [], page, viewport, search, hash, dshInput }) {
     if (operation === 'list') {
       return { status: 'passed', pages: [...tabs.values()].map(tab => tab.document).filter(Boolean) };
     }
@@ -624,7 +833,7 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       error: '最多同时打开 ' + maxTabs + ' 个标签页。用 list 查看，再用 close 关闭一个页面。' };
     const validated = actions.length ? previewActions(actions) : [];
     if (!validated || validated.some(step => step.action.startsWith('assert_'))) {
-      return { status: 'failed', error: '浏览器操作只接受交互和观察。断言用 run_command 的 checks。', steps: [] };
+      return { status: 'failed', error: '浏览器操作只接受交互和观察。请观察操作后的页面状态。', steps: [] };
     }
     const snap = await workspace.snapshot();
     if (snap.status !== 'passed') return snap;
@@ -654,16 +863,23 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
       if (opening) tab = await newTab(launch.viewport);
       const settleNavigation = () => waitForDocument(tab);
       if (state !== 'reused') {
-        const search = !navigating && targetPage === active?.page ? active.search : '';
-        await tab.page.goto(workspace.url + '/' + targetPage + search, { waitUntil: 'domcontentloaded', timeout: 5000 });
+        const query = search ?? (!navigating && targetPage === active?.page ? active.search : '');
+        const fragment = hash ?? (!navigating && targetPage === active?.page ? active.hash ?? '' : '');
+        await tab.page.goto(workspace.url + '/' + targetPage + query + fragment, { waitUntil: 'domcontentloaded', timeout: 5000 });
         await settleNavigation();
         tab.loadedDigest = digest;
       }
       start = tab.document;
-      const result = await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
+      const result = dshInput ? await runDshAction(tab, dshInput, settleNavigation, nextRef, allowScript ? executeScript : undefined)
+        : await runBrowserActions(tab.page, tab.frame, previewTestActions(validated), [], settleNavigation);
       if (tab.crashed) return crashedResult(tab.document ?? start ?? previous, result);
-      result.errors.push(...tab.errors.splice(0));
-      if (result.errors.length) result.status = 'failed';
+      const pageErrors = tab.errors.splice(0);
+      if (dshInput) {
+        if (pageErrors.length) result.consoleErrors = pageErrors;
+      } else {
+        result.errors.push(...pageErrors);
+        if (result.errors.length) result.status = 'failed';
+      }
       return { ...result, sourceDigest: digest, browserPage: { state, reason, previous, start, current: tab.document } };
     } catch (error) {
       if (tab && (tab.crashed || /target crashed|page crashed/i.test(String(error?.message)))) {
@@ -671,10 +887,54 @@ export function createBrowserOperations(workspace, { executablePath } = {}) {
         return crashedResult(tab.document ?? start ?? previous);
       }
       const pageAvailable = tab && tabs.has(tab.tabId) && !tab.page.isClosed();
-      return { status: 'failed', error: String(error.message).split('\n')[0].slice(0, 420),
+      if (opening && tab && !start) await closeTab(tab);
+      return { status: 'failed', error: String(error.message).slice(0, 1800),
         browserPage: { state: pageAvailable ? 'unchanged' : 'closed', reason: 'browser_error', previous, start,
           ...(pageAvailable && { current: tab.document }) } };
     }
+  }
+  const projectUrl = ({ page, search, hash }) => 'http://project.local/' + page.split('/').map(encodeURIComponent).join('/') + search + (hash ?? '');
+  function listedTabs() {
+    return [...tabs.values()].filter(tab => tab.document);
+  }
+  async function browse(input) {
+    const { dsh, action, index, page, search, hash } = input;
+    if (!dsh) return operate(input);
+    const available = listedTabs();
+    const current = tabs.get(activeTabId);
+    const select = tab => { activeTabId = tab?.tabId; };
+    const listed = () => ({ status: 'passed', pages: listedTabs().map(({ document, tabId }, index) => ({
+      index, url: projectUrl(document), current: tabId === activeTabId
+    })) });
+    if (dsh === 'tabs' && action === 'list') return listed();
+    if (dsh === 'tabs' && (action === 'select' || action === 'close')) {
+      const tab = index === undefined && action === 'close' ? current : available[index];
+      if (!tab) return { status: 'failed', error: '标签页不存在。请先用 browser_tabs 的 list 查看。' };
+      if (action === 'close') {
+        await closeTab(tab);
+        if (tab === current) select(listedTabs().at(-1));
+      } else {
+        select(tab);
+        const result = await operate({ operation: 'act', tabId: tab.tabId, dshInput: { dsh: 'snapshot' } });
+        return { ...listed(), ...result, url: projectUrl(tab.document) };
+      }
+      return listed();
+    }
+    const navigating = dsh === 'navigate';
+    const opening = (navigating && !current) || (dsh === 'tabs' && action === 'new');
+    if (!opening && !current) {
+      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND', error: '当前没有活动标签页。请先用 browser_navigate 打开项目预览。' };
+    }
+    const result = await operate({ operation: opening ? 'open' : navigating ? 'navigate' : 'act',
+      tabId: current?.tabId, page, search, hash, dshInput: input });
+    const active = result.browserPage?.current;
+    if (active && opening) activeTabId = active.tabId;
+    if (result.errorCode === 'BROWSER_TAB_CRASHED') {
+      if (result.browserPage.previous?.tabId === activeTabId) select(undefined);
+      result.error = '浏览器标签页已崩溃。请用 browser_navigate 重开并检查实际页面。';
+    }
+    if (active) result.url = projectUrl(active);
+    return result;
   }
   return { browse, close };
 }
@@ -695,7 +955,7 @@ if (import.meta.main) {
           workspace = await createCandidateWorkspace(input, {
             ...options, ...(persistent && { persistentDirectory: '/task' })
           });
-          if (persistent) browserOperations = createBrowserOperations(workspace, options);
+          if (persistent) browserOperations = createBrowserOperations(workspace, { ...options, allowScript: true });
         }
         catch (error) { setupError = error.message; }
         for await (const message of reader) {
@@ -705,7 +965,8 @@ if (import.meta.main) {
             else if (persistent && message.op === 'snapshot') await respond(await workspace.snapshot());
             else if (persistent && message.op === 'inspect_source') await respond(await workspace.inspectSource(message.input));
             else if (persistent && message.op === 'apply_source') await respond(await workspace.applySource(message.input));
-            else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend(message.source));
+            else if (persistent && message.op === 'file_tool') await respond(await workspace.fileTool(message.name, message.args));
+            else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend());
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'image_files') await respond(await workspace.imageFiles(message.paths));
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));

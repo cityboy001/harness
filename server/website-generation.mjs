@@ -94,6 +94,20 @@ export function createWebsiteGenerator({
         supplement,
         files: baseline,
         checkpoint,
+        ...(isDeepSeek(model) && {
+          fullHistory: store.all(
+            "SELECT messages FROM web_agent_history WHERE message_id = ? ORDER BY sequence",
+            messageId,
+          ).flatMap(({ messages }) => JSON.parse(messages)),
+          appendHistory(messages) {
+            store.run(
+              "INSERT INTO web_agent_history SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM web_agent_history WHERE message_id = ?",
+              messageId,
+              JSON.stringify(messages),
+              messageId,
+            );
+          },
+        }),
         signal,
         timeoutMs: config.generationTimeoutMs,
         maxTokens: isDeepSeek(model)
@@ -110,6 +124,13 @@ export function createWebsiteGenerator({
             (attempt, reason) =>
               onActivity("正在第 " + attempt + " 次重试模型请求…", reason),
           );
+        },
+        reviewProgress(messages, toolSignal) {
+          setProgress("正在评估建站任务是否继续…");
+          return retryModelCompletion(completion, model, messages, 800, {
+            signal: toolSignal,
+            thinking: false,
+          });
         },
         reviewScreenshot: vision ? (messages, toolSignal) => {
           setProgress("正在读取浏览器截图…");
@@ -291,7 +312,9 @@ export function createWebsiteGenerator({
       signal.throwIfAborted();
       store.transaction(() => {
         store.run(
-          "UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+          "UPDATE messages SET state = ?, result_type = ?, response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+          output.paused ? "stopped" : "complete",
+          output.paused ? null : "answer",
           withWebReadErrors(output.summary),
           elapsed(),
           messageId,
