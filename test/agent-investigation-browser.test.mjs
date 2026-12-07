@@ -9,6 +9,19 @@ import { playwrightInstructions } from '../server/browser-tool-guide.mjs';
 
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
 
+test('Chromium acceptance can assert an exact count of 529 visible links', {
+  skip: !executablePath
+}, async () => {
+  const files = {
+    'index.html': '<main>' + '<a href="#">原文</a> '.repeat(529) + '</main>',
+    'server.js': 'function handle() { return { status: 200, body: [] }; }'
+  };
+  const actions = [{ action: 'assert_count', selector: 'main a', minCount: 529, maxCount: 529 }];
+  const result = await browserTest({ files, actions }, { executablePath });
+  assert.equal(result.status, 'passed', result.error);
+  assert.equal(result.steps[0].count, 529);
+});
+
 function launchTestPlaywright(files, context, signal) {
   const child = spawn(process.execPath, ['server/browser-runner.mjs'], {
     env: { ...process.env, BUILDER_TEST_CHROMIUM: executablePath }, stdio: ['pipe', 'pipe', 'inherit']

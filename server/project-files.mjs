@@ -4,7 +4,6 @@ const privateName = '[\\p{L}\\p{N}_-](?:[\\p{L}\\p{M}\\p{N}_. ()（）-]{0,126}[
 const privateRoot = '(?:agent-materials|backend)';
 export const projectFilePath = new RegExp(`^(?:(?:${projectDirectory}/){0,3}${projectFileName}|${privateRoot}/(?:${privateName}/){0,2}${privateName})$`, 'iu');
 export const projectDirectoryPath = new RegExp(`^(?:${projectDirectory}(?:/${projectDirectory}){0,2}|${privateRoot}(?:/${privateName}){0,2})$`, 'iu');
-export const maxWorkspaceFiles = 256;
 export const maxTextFileBytes = 3 * 1024 * 1024;
 export const maxWorkspaceFileBytes = 12 * 1024 * 1024;
 export const maxBackendBundleBytes = 360_000;
@@ -27,13 +26,19 @@ export const projectFileMime = path => assetTypes.get(path.slice(path.lastIndexO
 export const sameProjectFile = (before, after) => before === after ||
   isBinaryFile(before) && isBinaryFile(after) && before.equals(after);
 
-export function workspaceSnapshotFits(files) {
+export function workspaceSnapshotBytes(files) {
   const entries = Object.entries(files);
-  if (entries.length > maxWorkspaceFiles) return false;
   const text = Object.fromEntries(entries.filter(([, value]) => typeof value === 'string'));
   const binaryBytes = entries.filter(([, value]) => isBinaryFile(value))
     .reduce((total, [, value]) => total + value.length, 0);
-  return Buffer.byteLength(JSON.stringify(text)) + binaryBytes <= maxWorkspaceFileBytes;
+  return Buffer.byteLength(JSON.stringify(text)) + binaryBytes;
+}
+
+export class WorkspaceSizeError extends Error {
+  constructor(bytes, { partial = false } = {}) {
+    super(`工作区源码${partial ? '已扫描到至少 ' : '大小为 '}${bytes} 字节，超过 ${maxWorkspaceFileBytes} 字节上限。`);
+    this.code = 'WORKSPACE_SIZE_LIMIT';
+  }
 }
 
 // Older versions stored bitmap bytes in the text manifest and on disk as Base64.

@@ -47,7 +47,17 @@ const labels = {
   search_web: '联网搜索', read_web_page: '读取网页', ask_user: '询问用户', capture_preview: '截取项目预览',
   inspect_preview_data: '查看项目预览数据', run_playwright: '验收候选网站', run_command: '在容器中执行命令',
   browser_operate: '操作浏览器',
-  inspect_source: '搜索和读取源码', edit_source: '修改源码', workspace_files: '操作项目文件'
+  'mcp__playwright-mcp__browser_navigate': '打开预览页面',
+  'mcp__playwright-mcp__browser_snapshot': '查看页面快照',
+  'mcp__playwright-mcp__browser_click': '点击页面元素',
+  'mcp__playwright-mcp__browser_type': '输入文本',
+  'mcp__playwright-mcp__browser_take_screenshot': '截取项目预览',
+  'mcp__playwright-mcp__browser_tabs': '管理预览标签页',
+  'mcp__playwright-mcp__browser_resize': '调整预览视口',
+  inspect_source: '搜索和读取源码', edit_source: '修改源码', workspace_files: '操作项目文件',
+  open_uploaded_file: '打开上传原文件',
+  glob: '查找项目文件', get_project_files: '查看项目文件结构', grep: '搜索项目源码', read: '读取项目文件', edit: '编辑项目文件',
+  write: '写入项目文件', apply_patch: '应用项目补丁'
 };
 
 function commandLabel(raw) {

@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { build } from 'esbuild';
 import { init, parse } from 'es-module-lexer';
 import { PublicError } from './models.mjs';
-import { maxWorkspaceFileBytes, maxWorkspaceFiles, projectFilePath } from './project-files.mjs';
+import { maxWorkspaceFileBytes, projectFilePath } from './project-files.mjs';
 
 await init();
 
@@ -69,8 +69,8 @@ export async function buildProjectBackend(readFile, previous) {
             const contents = await read(path);
             if (typeof contents !== 'string') return { errors: [{ text: '找不到后端模块 ' + path + '。' }] };
             sourceBytes += Buffer.byteLength(contents);
-            if (usedInputs.size >= maxWorkspaceFiles || sourceBytes > maxWorkspaceFileBytes) {
-              return { errors: [{ text: '后端模块超过工作区的文件数量或大小限制。' }] };
+            if (sourceBytes > maxWorkspaceFileBytes) {
+              return { errors: [{ text: `已加载的后端模块源码为 ${sourceBytes} 字节，超过 ${maxWorkspaceFileBytes} 字节上限。` }] };
             }
             const loader = textModule.test(path) ? 'text' : /\.json$/i.test(path) ? 'json' : 'js';
             if (loader === 'js' && parse(contents, path)[0].some(item => item.type === 'dynamic')) {

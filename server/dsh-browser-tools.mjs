@@ -57,7 +57,7 @@ export const dshBrowserInstructions = [
   '优先用 mcp__playwright-mcp__browser_fill_form 一次填写多个字段。已知完整流程时，用 mcp__playwright-mcp__browser_run_code_unsafe 将点击、填写和结果断言放进一个 Playwright 函数，只返回简短结果。需要根据中间结果决定下一步时，再用逐步工具诊断。',
   '直接使用 navigate 返回的快照，以及 click、type 返回的变化片段。只有结果缺少决定下一步所需的信息时，再调用 snapshot，优先指定目标区域。布置截图参数时，可用 {} 截取当前视口。',
   '截图参数示例：当前视口用 {}，整个可滚动页面用 {"fullPage":true}，单个可见元素用 {"target":"#receipt"}。需要明确图片像素密度时加 {"scale":"css"}（按 CSS 像素）或 {"scale":"device"}（按设备像素）。target 与 fullPage:true 只能选一个。省略用不到的参数。',
-  '浏览器只访问当前项目预览。用快照中的引用执行用户关心的操作，再根据页面变化确认结果。布局用目标视口的截图或 snapshot 的 boxes 查看。标签页崩溃后用 navigate 重开，再观察实际状态。'
+  '浏览器只访问当前项目预览。没有已选标签页时，自动接续唯一打开的项目标签页。已有多个标签页时，用 tabs 的 list 查看、select 选中目标标签页，再继续操作。用快照中的引用执行用户关心的操作，再根据页面变化确认结果。布局用目标视口的截图或 snapshot 的 boxes 查看。标签页崩溃后用 navigate 重开，再观察实际状态。'
 ].join('\n');
 
 function previewLocation(value) {

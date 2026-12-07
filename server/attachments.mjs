@@ -22,7 +22,7 @@ const MAX_READ_CHARS = 6000;
 const DEFAULT_READ_CHARS = 4000;
 export const attachmentToolLimit = 10;
 
-export async function resolveChatAttachments(files, { store, parser, nativeImages, signal, onOcr }) {
+export async function resolveChatAttachments(files, { store, parser, nativeImages, signal, onOcr, allowImageWithoutOcr }) {
   const images = [];
   const attachments = [];
   let remaining = imageBudget;
@@ -32,6 +32,7 @@ export async function resolveChatAttachments(files, { store, parser, nativeImage
       if (file.text) attachments.push(file);
       continue;
     }
+    if (!nativeImages && allowImageWithoutOcr && !parser.enabled) continue;
     if (file.size > remaining) continue;
     remaining -= file.size;
     const { image_bytes } = store.get('SELECT image_bytes FROM chat_attachments WHERE id = ?', file.id);
@@ -61,6 +62,7 @@ export async function resolveChatAttachments(files, { store, parser, nativeImage
       if (error instanceof PublicError && error.statusCode < 500) {
         store.run('UPDATE chat_attachments SET batch = NULL WHERE id = ?', file.id);
       }
+      if (allowImageWithoutOcr) continue;
       const detail = deadline.aborted ? 'MinerU 图片解析超时，请重试。'
         : error instanceof PublicError ? error.message : 'MinerU 暂时无法解析图片，请重试。';
       throw new PublicError(422, file.name + '：' + detail);
@@ -483,8 +485,8 @@ export function registerAttachmentRoutes(app, { root, store, ownedProject, proje
         return reply.code(201).send(store.get('SELECT ' + listColumns + ' FROM chat_attachments WHERE id = ?', fileId));
       }
       store.run(
-        "INSERT INTO chat_attachments (id, project_id, chat_id, name, size, created, state) VALUES (?, ?, ?, ?, ?, ?, 'uploading')",
-        fileId, project.id, chat, name, bytes.length, Date.now()
+        "INSERT INTO chat_attachments (id, project_id, chat_id, name, size, created, state, original_bytes) VALUES (?, ?, ?, ?, ?, ?, 'uploading', ?)",
+        fileId, project.id, chat, name, bytes.length, Date.now(), project.kind === 'website' ? bytes : null
       );
       try {
         const { batch, text } = await parser.submit(name, bytes);

@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto';
 import { PublicError } from './models.mjs';
-import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxTextFileBytes, maxWorkspaceFileBytes, maxWorkspaceFiles,
-  maxWorkspaceImagesPerCall, projectFileMime, projectFilePath, projectFileSize, sameProjectFile, textProjectFile, workspaceSnapshotFits } from './project-files.mjs';
+import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxTextFileBytes, maxWorkspaceFileBytes,
+  maxWorkspaceImagesPerCall, projectFileMime, projectFilePath, projectFileSize, sameProjectFile, textProjectFile, WorkspaceSizeError, workspaceSnapshotBytes } from './project-files.mjs';
 
 export const webSourcePath = projectFilePath;
-export const maxWorkspaceSourceFiles = maxWorkspaceFiles;
 export const maxFullSourceBytes = maxTextFileBytes;
 export const maxWorkspaceSourceBytes = maxWorkspaceFileBytes;
 const sourceReadBudget = 48 * 1024;
@@ -24,7 +23,7 @@ const line = { type: 'integer', minimum: 1 };
 export const sourceSearchExample = JSON.stringify({ search: { terms: ['.grid{'], paths: ['app.css'], contextLines: 1 } });
 
 const readProperties = {
-  paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '批量读取指定文件。小文件可返回全文，长文件返回一页及继续读取的位置。' },
+  paths: { type: 'array', minItems: 1, items: path, description: '批量读取指定文件。小文件可返回全文，长文件返回一页及继续读取的位置。' },
   search: {
     type: 'object', additionalProperties: false, required: ['terms'],
     description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
@@ -37,7 +36,7 @@ const readProperties = {
   },
   refresh: { type: 'boolean', description: '设为 true 可重新检查磁盘上的文件版本。' },
   reads: {
-    type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
+    type: 'array', minItems: 1,
     items: { type: 'object', additionalProperties: false, required: ['path'],
       properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
         endLine: { ...line, description: '含结束行。省略时读取一页。' },
@@ -156,7 +155,7 @@ export const workspaceFilesTool = {
           description: '从任务容器下载文件并原样写到项目路径。可和 edits 一起更新引用，例如 [{"url":"https://example.com/background.jpg","path":"images/bg.jpg"}]。',
           items: { type: 'object', additionalProperties: false, required: ['url', 'path'],
             properties: { url: { type: 'string', description: '实际文件的 HTTP 或 HTTPS 地址。' }, path } } },
-        transfers: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
+        transfers: { type: 'array', minItems: 1,
           description: '复制或移动实际文件。例 [{"from":"images/candidate.jpg","to":"images/background.jpg","move":true}]。move 为 false 时保留原文件。',
           items: { type: 'object', additionalProperties: false, required: ['from', 'to', 'move'],
             properties: { from: path, to: path, move: { type: 'boolean' } } } },
@@ -206,8 +205,8 @@ export function validateSourceInspection(input) {
   if (reads !== undefined && readings !== undefined) bad('readings 是 reads 的别名，只需保留 reads。');
   const sections = reads === undefined ? readings : reads;
   if (refresh !== undefined && typeof refresh !== 'boolean') bad('refresh 需要布尔值。');
-  if (paths !== undefined && (!Array.isArray(paths) || !paths.length || paths.length > maxWorkspaceSourceFiles || !paths.every(validPath))) {
-    bad('paths 需要项目内的源码路径，每次最多 ' + maxWorkspaceSourceFiles + ' 个。');
+  if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(validPath))) {
+    bad('paths 需要至少一个项目内的源码路径。');
   }
   let contextLines;
   if (search !== undefined) {
@@ -226,7 +225,7 @@ export function validateSourceInspection(input) {
       bad('search.contextLines 需要 0 至 8 的整数。');
     }
   }
-  if (sections !== undefined && (!Array.isArray(sections) || !sections.length || sections.length > maxWorkspaceSourceFiles || sections.some(read =>
+  if (sections !== undefined && (!Array.isArray(sections) || !sections.length || sections.some(read =>
     !hasOnly(read, ['path', 'startLine', 'endLine', 'startColumn']) || !validPath(read.path) ||
     (read.startLine !== undefined && !validLine(read.startLine)) ||
     (read.startColumn !== undefined && !validLine(read.startColumn)) ||
@@ -259,10 +258,10 @@ export function validateSourceEditShape(input) {
   const { edits, changes: replacements, transfers, downloads } = input;
   if (edits === undefined && replacements === undefined && transfers === undefined && downloads === undefined) bad('请提供 edits、changes、transfers 或 downloads。');
   if (replacements !== undefined && (replacements === null || typeof replacements !== 'object' || Array.isArray(replacements))) {
-    bad(changesFormat + '写入并更新引用示例 ' + replaceImageExample + '。');
+    bad(changesFormat + '写入并更新引用示例 ' + commitImageExample + '。');
   }
   if (edits !== undefined && (!Array.isArray(edits) || !edits.length)) bad('edits 必须是包含至少一条局部替换的数组。');
-  if (transfers !== undefined && (!Array.isArray(transfers) || !transfers.length || transfers.length > maxWorkspaceSourceFiles ||
+  if (transfers !== undefined && (!Array.isArray(transfers) || !transfers.length ||
       transfers.some(item => !hasOnly(item, ['from', 'to', 'move']) || !validPath(item.from) || !validPath(item.to) ||
         item.from === item.to || typeof item.move !== 'boolean'))) bad('transfers 需要不同的项目相对路径 from、to 和布尔值 move。');
   if (downloads !== undefined) {
@@ -380,9 +379,8 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
     if (canonical.has(key)) bad('文件路径冲突：' + canonical.get(key) + ' 和 ' + name + ' 仅大小写不同。本批未写入。');
     canonical.set(key, name);
   }
-  if (!workspaceSnapshotFits(Object.fromEntries(next))) {
-    bad('提交后会超过项目文件数量或大小上限。');
-  }
+  const bytes = workspaceSnapshotBytes(Object.fromEntries(next));
+  if (bytes > maxWorkspaceSourceBytes) throw new WorkspaceSizeError(bytes);
   return diff;
 }
 
