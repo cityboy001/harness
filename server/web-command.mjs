@@ -38,7 +38,7 @@ export const commandInstructions = [
   'run_command 浏览器验收每次用独立浏览器和新的测试数据库副本，从 checks.page 指定的 HTML 文件开始。每次至少有一个 assert_text、assert_value、assert_count 或 assert_layout。把准备数据、打开抽屉、填写等前置操作写进同一组 checks.actions。checks 只接受 page、viewport、actions。只有 checks 时可省略 verification。deliverSummary 与 checks 并列，写在 run_command 顶层。actions 里用 click 跟随页面链接、用 assert_text 等待文本。元素是否可见用 assert_count，minCount 至少为 1。支持 inspect、click、fill、select、press、scroll、scroll_until、wait_for、assert_text、assert_value、assert_count、assert_layout、screenshot。最小完整示例：' + JSON.stringify(browserExample),
   'click、fill、select 只能作用在当前视口里已经可见的控件上。编辑器、抽屉或对话框默认隐藏时，先 click 打开它的按钮，再 fill 里面的输入框。不要对 display:none 容器里的 input 直接填写，否则会在 2200 毫秒后超时。隐藏表单示例：' + JSON.stringify(hiddenFormExample),
   '移动端布局示例：' + JSON.stringify(layoutExample),
-  'checks.page 可带查询参数和锚点，例如 herb.html?id=shigao#details。等待任意一条列表项可见用 {"action":"wait_for","selector":".row","match":"any"}。',
+  'checks.page 可带查询参数和锚点，例如 herb.html?id=shigao#details。等待任一列表项可见用 {"action":"wait_for","selector":".row"}。等待唯一目标可见且稳定时显式传 match:"unique"。',
   '测量对齐用 {"action":"assert_layout","selector":".trash-link","reference":".nav","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}。对齐指标可以省略 comparison 和 limit，分别默认为 equals 和 0。间距、Inset 和宽度差需要写出 min/max/equals 以及实际要求的阈值。截图在工具结果中直接返回，只有明确需要重新取回时才用已有 artifactId。',
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
   '样式改动按用户要求在相关视口验收。先用 inspect 确认可见性及父子关系。仅在用户要求贴边时检查边距接近零。日期页可能自动选中今天，先看实际状态，再断言所需行为。',
@@ -64,7 +64,7 @@ export const runCommandTool = {
       type: 'object', additionalProperties: false,
       properties: {
         command: { type: 'string', description: shellCompatibility + '当前目录是项目根目录，每次调用独立执行。多行脚本可用带引号的 heredoc。' },
-        timeoutMs: { type: 'integer', minimum: 100, maximum: 60000, description: '仅限制 shell 命令，单位毫秒，默认 20000。' },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: 60000, description: '整个命令的时限，包含 sleep 和网络请求，单位毫秒，默认 20000，上限 60000。' },
         verification: { type: 'string', enum: ['browser', 'backend'] },
         regression: { type: 'object', additionalProperties: false, description: '仅用于后端检查。首次传 script，保存并运行；修改后传 {}，复用同一脚本。此时省略 command。',
           properties: { script: { type: 'string', description: '完整的 Node.js CommonJS 断言脚本。从 process.env.PROJECT_URL 请求隔离项目 API。断言失败需非零退出。' } } },
@@ -142,7 +142,8 @@ export function validateCommand(args) {
     throw new CommandArgumentError('请提供 command。若要正式验证页面，请传 verification:"browser" 和 checks。');
   }
   if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)) {
-    throw new CommandArgumentError('timeoutMs 单位为毫秒，须为 100–60000 的整数。省略时 shell 默认 20000ms。');
+    const received = typeof timeoutMs === 'number' ? String(timeoutMs) : `类型为 ${typeof timeoutMs}`;
+    throw new CommandArgumentError(`收到 timeoutMs ${received}。时限以毫秒计，须为 100–60000 的整数，覆盖整个命令（含 sleep 和网络请求）。省略时 shell 默认 20000ms。`);
   }
   if (timeoutMs !== undefined && !command && regression === undefined) throw new CommandArgumentError('没有 shell 命令或回归脚本时请省略 timeoutMs。');
   if (verification !== 'browser') {

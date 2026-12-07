@@ -40,11 +40,19 @@ test('browser operations accept local query and hash while keeping click targets
   const browse = input => browser.browse(validateBrowserOperation(input));
   assert.throws(() => validateBrowserOperation({ operation: 'open', page: 'https://example.com/index.html?q=x' }), /项目内/);
   const open = await browse({ operation: 'open', page: 'index.html?id=shigao#read',
-    actions: [{ action: 'wait_for', selector: '.row', match: 'any' }] });
+    actions: [{ action: 'wait_for', selector: '.row' }, { action: 'inspect', selector: '.row' }] });
   assert.equal(open.status, 'passed', open.error);
+  assert.equal(open.steps[1].matchCount, 3);
   assert.equal(open.browserPage.current.search, '?id=shigao');
   assert.equal(open.browserPage.current.hash, '#read');
   const tabId = open.browserPage.current.tabId;
+  const strictWait = await browse({ operation: 'act', tabId, actions: [{ action: 'wait_for', selector: '.row', match: 'unique' }] });
+  assert.equal(strictWait.status, 'failed');
+  assert.match(strictWait.steps[0].error, /匹配到 3 个元素/);
+  const dshSnapshot = await browser.browse(browserCall('snapshot', {}));
+  assert.equal(dshSnapshot.status, 'passed', dshSnapshot.error);
+  assert.equal(dshSnapshot.browserPage.current.tabId, tabId);
+  assert.match(dshSnapshot.dom, /Visible/);
   const wrong = await browse({ operation: 'act', tabId, actions: [{ action: 'click', selector: '.row' }] });
   assert.equal(wrong.status, 'failed');
   assert.match(wrong.error ?? wrong.steps[0].error, /匹配到/);
@@ -52,7 +60,8 @@ test('browser operations accept local query and hash while keeping click targets
   assert.equal(navigate.browserPage.current.search, '?id=longgu');
   assert.equal(navigate.browserPage.current.hash, undefined);
   const checks = validateCommand({ checks: { page: 'index.html?id=longgu#read', actions: [
-    { action: 'wait_for', selector: '.row', match: 'any' }, { action: 'assert_text', value: 'Visible' },
+    { action: 'wait_for', selector: '.row' }, { action: 'wait_for', selector: '.row', match: 'any' },
+    { action: 'assert_text', value: 'Visible' },
     { action: 'assert_text', selector: '#destination', value: '?id=longgu#read', exact: true },
   ] } });
   assert.equal(checks.launch.search, '?id=longgu');

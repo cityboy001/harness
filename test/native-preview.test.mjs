@@ -352,7 +352,7 @@ test('browser waits for an animated named button and supplies unique selectors f
   };
   const named = { role: 'button', name: '15' };
   const result = await browserTest({ files, actions: [
-    { action: 'wait_for', selector: named, timeoutMs: 2400 },
+    { action: 'wait_for', selector: named, match: 'unique', timeoutMs: 2400 },
     { action: 'click', selector: named },
     { action: 'assert_count', selector: 'button[data-date="2026-12-15"].selected', minCount: 1 },
     { action: 'click', selector: { role: 'link', name: 'Details' } },

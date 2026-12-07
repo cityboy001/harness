@@ -1,4 +1,4 @@
-import { maxWorkspaceFileBytes, maxWorkspaceFiles, projectFilePath } from './project-files.mjs';
+import { maxWorkspaceFileBytes, projectFilePath } from './project-files.mjs';
 
 // Keep JSON control messages. Project files follow the metadata line as raw bytes.
 export async function writeWorkspaceFrame(stream, message) {
@@ -30,7 +30,7 @@ export async function* readWorkspaceFrames(stream, limit) {
     if (binaryFiles === undefined) return value;
     const files = value.files;
     if (!files || typeof files !== 'object' || Array.isArray(files) || !Array.isArray(binaryFiles) ||
-        !binaryFiles.length || binaryFiles.length + Object.keys(files).length > maxWorkspaceFiles) {
+        !binaryFiles.length) {
       throw new Error('隔离工作区文件清单无效。');
     }
     const seen = new Set(Object.keys(files));

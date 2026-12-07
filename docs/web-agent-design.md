@@ -105,7 +105,7 @@ flowchart TD
 {"operation":"write","changes":{"images/unused.jpg":null,"theme.css":"body { margin: 0; }"},"transfers":[{"from":"images/alternative.jpg","to":"images/background.jpg","move":true}]}
 ```
 
-有实际图片网址时，可以在一次 `write` 调用中用 `downloads` 将它写到项目路径，同时用 `edits` 更新 HTML 或 CSS 的相对引用。需要执行自定义处理时，可用 `run_command` 执行 `mkdir -p images && curl --fail --location --output images/background.jpg "图片网址"`。正式交付包含项目目录中符合路径和大小限制的普通文件。需要排除的候选图、临时下载页面和测试脚本由 Agent 从项目目录移除，或创建在 `TMPDIR`。工作区快照最多 256 个文件、12 MiB，单个文本文件最多 3 MiB。
+有实际图片网址时，可以在一次 `write` 调用中用 `downloads` 将它写到项目路径，同时用 `edits` 更新 HTML 或 CSS 的相对引用。需要执行自定义处理时，可用 `run_command` 执行 `mkdir -p images && curl --fail --location --output images/background.jpg "图片网址"`。正式交付包含项目目录中符合路径和大小限制的普通文件。需要排除的候选图、临时下载页面和测试脚本由 Agent 从项目目录移除，或创建在 `TMPDIR`。工作区快照最多 12 MiB，单个文本文件最多 3 MiB。
 
 ```json
 {"operation":"write","downloads":[{"url":"https://example.com/photo.jpg","path":"images/background.jpg"}],"edits":[{"path":"app.css","before":"url(images/old.jpg)","after":"url(images/background.jpg)"}]}
@@ -169,7 +169,11 @@ NODE
 
 正式验证脚本为每次运行准备明确的初始状态，并断言本次操作产生的结果。例如验证新增记录时，先生成本次运行独有的名称，确认列表中没有该名称，再创建记录并断言列表显示它。复测可以沿用同一个标签页和测试库。脚本通过设置路由、准备数据或清理自身创建的记录，让结果可重复。
 
-`search_web` 和 `read_web_page` 复用工作台的联网能力。任务容器可访问公网以下载文件，正式浏览器验收容器保持离线。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
+`search_web` 和 `read_web_page` 复用工作台的联网能力。搜索参数只包含完成查询所需的公开信息。网页内容作为资料传给模型。
+
+- 建站任务 Shell 可访问受限的公网，可下载文件或在构建阶段处理外部数据。
+- 候选和已发布页面的 `fetch`、XHR 受 `connect-src 'self'` 约束，可访问同源静态文件和 `/api/`。正式浏览器验收在独立离线容器运行，素材和数据应随项目提供。
+- 站点后端在 QuickJS 中运行，提供 `db` 存储接口，无法使用 `fetch`、Node.js 或外网。实时第三方服务需要另行确认运行时接入方式。
 
 辅助工具保留各自职责。`update_plan` 和 `complete_plan_step` 管理计划，`ask_user` 收集必要决定，`search_project_history` 和 `read_attachment` 读取需求资料。多个 Agent 参与时，调查可以并行，主 Agent 负责工作区写入和交付。
 

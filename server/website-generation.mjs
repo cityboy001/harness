@@ -6,7 +6,7 @@ import { buildWebsite } from "./generation.mjs";
 import { isDeepSeek, PublicError, retryModelCompletion, supportsImageInput } from "./models.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
 import { loadProjectMemory } from "./project-memory.mjs";
-import { isAgentMaterialPath, workspaceSnapshotFits } from "./project-files.mjs";
+import { isAgentMaterialPath, maxWorkspaceFileBytes, WorkspaceSizeError, workspaceSnapshotBytes } from "./project-files.mjs";
 import { runWebAgent } from "./web-agent.mjs";
 import { workspaceSourceDigest } from "./workspace-source.mjs";
 
@@ -20,7 +20,7 @@ export function createWebsiteGenerator({
     modelId, model, search, read, messageId, elapsed, notify, signal, askUser,
     setProgress, recordEvent, onActivity, trace, onReasoning, onToolEvent,
     generationPreview, flushReasoning, webPages, withWebReadErrors,
-    attachments, turnCompletion,
+    attachments, turnCompletion, uploadedFiles, loadUploadedFile,
   }) {
     const prior = item.active_revision ? revision(item) : undefined;
     const baseline = prior ? store.readRevisionFiles(prior) : undefined;
@@ -109,8 +109,9 @@ export function createWebsiteGenerator({
               if (change.content === null) current.delete(change.path);
               else current.set(change.path, change);
             }
-            if (!workspaceSnapshotFits(Object.fromEntries([...current].map(([path, entry]) => [path, entry.content])))) {
-              throw new PublicError(422, "项目资料超过 256 个文件或 12 MB 的限制。请清理 agent-materials 后再保存。");
+            const bytes = workspaceSnapshotBytes(Object.fromEntries([...current].map(([path, entry]) => [path, entry.content])));
+            if (bytes > maxWorkspaceFileBytes) {
+              throw new PublicError(422, new WorkspaceSizeError(bytes).message + "请清理 agent-materials 后再保存。");
             }
             for (const { path, content, fingerprint } of changes) {
               if (content === null) store.run("DELETE FROM project_agent_materials WHERE project_id = ? AND path = ?", item.id, path);
@@ -150,7 +151,7 @@ export function createWebsiteGenerator({
           );
         },
         reviewProgress(messages, toolSignal) {
-          setProgress("正在评估建站任务是否继续…");
+          setProgress("正在检查建站任务进展…");
           return retryModelCompletion(completion, model, messages, 800, {
             signal: toolSignal,
             thinking: false,
@@ -330,6 +331,8 @@ export function createWebsiteGenerator({
         readWebPage: read,
         webPages,
         attachments,
+        uploadedFiles,
+        loadUploadedFile,
         memory,
         vision,
       });

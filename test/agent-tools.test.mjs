@@ -144,7 +144,7 @@ test('browser actions validate and normalize all supported operation arguments',
   assert.deepEqual(JSON.parse(JSON.stringify(previewActions(valid))), valid);
   assert.equal(previewActions(Array(20).fill(valid[0])).length, 20);
   const longest = { action: 'assert_text', selector: 'x'.repeat(240), value: 'x'.repeat(300) };
-  assert.equal(previewActionError([longest, { ...valid[7], minCount: 500 }]), null);
+  assert.equal(previewActionError([longest, { ...valid[7], minCount: 529, maxCount: 529 }]), null);
   const align = { ...layout, metric: 'topAlignment', comparison: 'equals', tolerance: 1 };
   assert.equal(previewActionError([align]), null);
   assert.equal(previewActions([align])[0].limit, 0);
@@ -169,7 +169,7 @@ test('browser actions validate and normalize all supported operation arguments',
     ['blank assertion', [{ ...valid[6], value: '  ' }], /assert_text.value/],
     ['long assertion', [{ ...longest, value: 'x'.repeat(301) }], /assert_text.value/],
     ['count below minimum', [{ ...valid[7], minCount: 0 }], /minCount/],
-    ['count above maximum', [{ ...valid[7], minCount: 501 }], /minCount/],
+    ['unsafe integer count', [{ ...valid[7], minCount: Number.MAX_SAFE_INTEGER + 1 }], /minCount/],
     ['fractional count', [{ ...valid[7], minCount: 1.5 }], /minCount/],
     ['inconsistent count range', [{ ...valid[7], maxCount: 0 }], /maxCount/],
     ['inset without scope', [{ ...inset, scope: undefined }], /scope/],

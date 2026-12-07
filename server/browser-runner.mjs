@@ -212,7 +212,7 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
       };
     }
     case 'wait_for':
-      if (step.match === 'any') {
+      if (step.match !== 'unique') {
         await target.filter({ visible: true }).first().waitFor({ state: 'visible', timeout: step.timeoutMs ?? 3500 });
       } else await waitForStableTarget(target, step.timeoutMs ?? 3500);
       break;
@@ -410,7 +410,7 @@ async function actionError(frame, step, error) {
   if (count === 0 && step.selector && step.action !== 'assert_count') return `当前预览页找不到 ${selectorLabel}。`;
   if (count > 1 && message.includes('strict mode violation')) {
     if (step.action === 'wait_for') {
-      return `${selectorLabel} 匹配到 ${count} 个元素。等待任意一项可见时用 wait_for 的 match:"any"。也可以缩小范围，定位唯一元素。`;
+      return `${selectorLabel} 匹配到 ${count} 个元素。要等任意一项可见，省略 match 或用 match:"any"。要等待唯一元素稳定，请缩小选择器范围。`;
     }
     return `${selectorLabel} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
   }
@@ -424,7 +424,7 @@ async function actionError(frame, step, error) {
       const lastReason = lines.findLast(line => /element is (?:not stable|not enabled|outside of the viewport)|element was detached/.test(line));
       const detail = (blocker ?? lastReason)?.replace(/^-\s*/, '').slice(0, 220);
       return selectorLabel + ' 点击超时。' + (detail ?? message) +
-        (detail?.includes('not stable') ? ' 先用 wait_for 等待该元素可见且稳定。' : '');
+        (detail?.includes('not stable') ? ' 先用 wait_for 的 match:"unique" 等待该元素可见且稳定。' : '');
     }
     if (step.action === 'fill') return selectorLabel + ' 已经可见，但在时限内无法填写。它必须是启用的 input、textarea 或 contenteditable，且没有被其他元素挡住。';
   }
@@ -906,6 +906,7 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
     const { dsh, action, index, page, search, hash } = input;
     if (!dsh) return operate(input);
     const available = listedTabs();
+    if (!tabs.has(activeTabId) && available.length === 1) activeTabId = available[0].tabId;
     const current = tabs.get(activeTabId);
     const select = tab => { activeTabId = tab?.tabId; };
     const listed = () => ({ status: 'passed', pages: listedTabs().map(({ document, tabId }, index) => ({
@@ -928,7 +929,9 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
     const navigating = dsh === 'navigate';
     const opening = (navigating && !current) || (dsh === 'tabs' && action === 'new');
     if (!opening && !current) {
-      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND', error: '当前没有活动标签页。请先用 browser_navigate 打开项目预览。' };
+      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND', error: available.length
+        ? '已有多个预览标签页。请用 browser_tabs 的 list 查看，并用 select 选中目标标签页。'
+        : '当前没有活动标签页。请先用 browser_navigate 打开项目预览。' };
     }
     const result = await operate({ operation: opening ? 'open' : navigating ? 'navigate' : 'act',
       tabId: current?.tabId, page, search, hash, dshInput: input });
@@ -974,13 +977,21 @@ if (import.meta.main) {
             else if (persistent && message.op === 'check_backend') await respond(await workspace.checkBackend());
             else if (persistent && message.op === 'database_snapshot') await respond(await workspace.databaseSnapshot());
             else if (persistent && message.op === 'image_files') await respond(await workspace.imageFiles(message.paths));
+            else if (message.op === 'open_uploaded_file') {
+              const entries = Object.entries(message.files ?? {});
+              if (entries.length !== 1) throw new Error('每次只能打开一个上传附件。');
+              await respond(await workspace.openUploadedFile(...entries[0]));
+            }
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }
             else if (!persistent && message.op === 'check') await respond(await browserTest({ ...input, ...message }, { ...options, workspace }));
             else if (persistent && message.op === 'browse') await respond(await browserOperations.browse(message));
             else if (message.op === undefined && typeof message.command === 'string') await respond(await workspace.runCommand(message.command, message.timeoutMs));
             else throw new Error('未知的候选容器操作。');
-          } catch (error) { await respond({ status: 'failed', error: String(error.message).slice(0, 500) }); }
+          } catch (error) {
+            await respond({ status: 'failed', error: String(error.message).slice(0, 500),
+              ...(error.code === 'WORKSPACE_SIZE_LIMIT' && { errorCode: error.code }) });
+          }
         }
       } finally {
         await browserOperations?.close();

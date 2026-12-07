@@ -151,7 +151,7 @@ export function describeBrowserCheck(result, actions, launch) {
     press: "按键",
     scroll: "滚动",
     scroll_until: "滚动到元素",
-    wait_for: "等待元素可见并稳定",
+    wait_for: "等待元素可见",
     assert_text: "检查文字",
     assert_value: "检查表单值",
     assert_count: "核对元素数量",
@@ -302,7 +302,7 @@ export const browserTool = {
                   "输入文字、select 的 option.value、按键或预期的可见文字。press 支持单个英文字母、数字和 Enter、Tab、Escape、Space、方向键。",
               },
               timeoutMs: { type: "integer", minimum: 500, maximum: 6000, description: "wait_for 的等待上限，默认 3500 毫秒。" },
-              match: { type: "string", enum: ["unique", "any"], description: "仅用于 wait_for。unique 等待唯一元素可见且稳定，any 等待至少一个匹配元素可见。" },
+              match: { type: "string", enum: ["unique", "any"], description: "仅用于 wait_for，默认 any，等待至少一个匹配元素可见。unique 要求唯一匹配，并等待其可见且稳定。" },
               exact: {
                 type: "boolean",
                 description: "assert_text 是否完全匹配预期文字。",
@@ -310,13 +310,11 @@ export const browserTool = {
               minCount: {
                 type: "integer",
                 minimum: 1,
-                maximum: 500,
                 description: "assert_count 要求的最少可见元素数。",
               },
               maxCount: {
                 type: "integer",
                 minimum: 0,
-                maximum: 500,
                 description:
                   "assert_count 允许的最多可见元素数。与 minCount 同值可验证确切数量。",
               },
@@ -537,15 +535,13 @@ export function previewActionError(
     if (
       step.action === "assert_count" &&
       (((step.maxCount === undefined || step.minCount !== undefined) &&
-        (!Number.isInteger(step.minCount) ||
-          step.minCount < (step.maxCount === undefined ? 1 : 0) ||
-          step.minCount > 500)) ||
+        (!Number.isSafeInteger(step.minCount) ||
+          step.minCount < (step.maxCount === undefined ? 1 : 0))) ||
         (step.maxCount !== undefined &&
-          (!Number.isInteger(step.maxCount) ||
-            step.maxCount < (step.minCount ?? 0) ||
-            step.maxCount > 500)))
+          (!Number.isSafeInteger(step.maxCount) ||
+            step.maxCount < (step.minCount ?? 0))))
     ) {
-      return `${label}的 assert_count 需要有效的数量范围。确认零个用 maxCount:0，确认确切数量可让 minCount 和 maxCount 相等；单独的 minCount 必须在 1 至 500。`;
+      return `${label}的 assert_count 需要有效的数量范围。确认零个用 maxCount:0，确认确切数量可让 minCount 和 maxCount 相等；数量须为安全整数；单独的 minCount 至少为 1。`;
     }
     if (
       step.acceptanceId !== undefined &&

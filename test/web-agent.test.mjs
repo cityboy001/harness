@@ -19,6 +19,7 @@ import { recordToolLoop } from '../server/web-agent-progress.mjs';
 import { runCommandTool, validateCommand } from '../server/web-command.mjs';
 import { decodeDeepSeekStrictCalls, deepSeekStrictTools } from '../server/deepseek-tools.mjs';
 import { readCompletionStream } from '../server/models.mjs';
+import { WorkspaceSizeError } from '../server/project-files.mjs';
 import { applySourceEdits, inspectWorkspaceSource, parseSourceEditArguments, sourceSearchExample, validateSourceInspection, workspaceSourceDigest } from '../server/workspace-source.mjs';
 
 const origin = 'http://localhost:3000';
@@ -36,6 +37,41 @@ const readFiles = input => call('workspace_files', { operation: 'read', ...input
 const writeFiles = input => call('workspace_files', { operation: 'write', ...input });
 const answer = content => ({ message: { content } });
 const lastTool = messages => JSON.parse(messages.findLast(message => message.role === 'tool').content);
+
+test('a successful shell exit reports oversized workspace output on the same call', async t => {
+  let turn = 0;
+  let oversized = false;
+  const files = { 'index.html': '<h1>Ready</h1>', 'server.js': backend };
+  const result = await runWebAgent({
+    taskId: 'workspace-size-feedback', baseRevision: null, prompt: '生成并检查输出', files,
+    signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({
+      ready: async () => ({ status: 'passed' }),
+      snapshot: async () => oversized
+        ? { status: 'failed', errorCode: 'WORKSPACE_SIZE_LIMIT', error: new WorkspaceSizeError(13000000).message }
+        : { status: 'passed', files },
+      async runCommand(command) {
+        oversized = command === 'generate-output';
+        return { status: 'passed', exitCode: 0 };
+      },
+      async stop() {}, async remove() {}
+    }),
+    complete(messages) {
+      if (turn++ === 0) return call('run_command', { command: 'generate-output' });
+      const result = lastTool(messages);
+      if (turn === 2) {
+        assert.equal(result.status, 'failed');
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.errorCode, 'WORKSPACE_SIZE_LIMIT');
+        assert.match(result.error, /13000000 字节，超过 12582912 字节/);
+        return call('run_command', { command: 'shrink-output' });
+      }
+      assert.equal(result.status, 'passed');
+      return answer('已检查输出。');
+    }
+  });
+  assert.equal(result.summary, '已检查输出。');
+});
 
 test('the timeline gets model commentary and tool events without synthetic tool count updates', async t => {
   const events = [];
@@ -671,6 +707,10 @@ test('full tool history preserves original arguments, results and the request pr
     fullHistory: history, appendHistory: messages => saved.push(...structuredClone(messages)),
     saveCheckpoint() {}, controlPreview: () => ({ status: 'passed', output }),
     complete(messages) {
+      assert.match(messages[0].content, /建站任务 Shell 可访问受限的公网/);
+      assert.match(messages[0].content, /connect-src 'self'/);
+      assert.match(messages[0].content, /QuickJS 中运行.*无法使用 fetch、Node.js 或外网/);
+      assert.match(messages[0].content, /wait_for \| 默认 `"match":"any"`/);
       if (previous) assert.deepEqual(messages.slice(0, previous.length), previous);
       previous = structuredClone(messages);
       assert.equal(messages.filter(message => message.role === 'tool').length, turn);
@@ -690,8 +730,8 @@ test('full tool history preserves original arguments, results and the request pr
   assert.ok(assistants.every(message => message.tool_calls[0].function.arguments === providerArguments));
 });
 
-test('resuming an older task appends the updated file tool preference only once', async t => {
-  const original = [{ role: 'system', content: '文件查看类 Shell 命令会被拒绝。' },
+test('resuming an older task appends updated instructions only once', async t => {
+  const original = [{ role: 'system', content: '文件查看类 Shell 命令会被拒绝。\n| wait_for | 默认等待唯一目标可见且边界稳定。 |' },
     { role: 'user', content: '查看 server.js' }];
   const history = structuredClone(original);
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -701,18 +741,26 @@ test('resuming an older task appends the updated file tool preference only once'
         const updates = messages.filter(message => message.role === 'user' && message.content.includes('批量操作更省调用'));
         assert.equal(updates.length, 1);
         assert.match(updates[0].content, /也可以直接用 run_command 执行 Shell 文件操作/);
+        const networkUpdates = messages.filter(message => message.role === 'user' && message.content.includes("connect-src 'self'"));
+        assert.equal(networkUpdates.length, 1);
+        assert.match(networkUpdates[0].content, /建站任务 Shell 可访问受限的公网/);
+        assert.match(networkUpdates[0].content, /QuickJS 中运行.*无法使用 fetch、Node.js 或外网/);
+        const waitUpdates = messages.filter(message => message.role === 'user' && message.content.includes('浏览器等待规则已更新'));
+        assert.equal(waitUpdates.length, 1);
+        assert.match(waitUpdates[0].content, /省略 match 时，任意一个匹配元素可见就继续/);
         return answer('已查看。');
       } });
   }
 });
 
-test('a website progress review at 250 turns can continue, then stop and resume the same task', { timeout: 30000 }, async t => {
+test('a website task runs past 300 turns and can still be stopped and resumed manually', { timeout: 30000 }, async t => {
   const data = await mkdtemp(join(tmpdir(), 'builder-progress-review-'));
   let turns = 0;
   let resumes = false;
   let reopened = false;
   let files = {};
   const reviews = [];
+  const after301Turns = Promise.withResolvers();
   const app = await createApp({
     data, origin, deepseekKey: 'fixture', dailyUser: 1, generationTimeoutMs: 0,
     openWebWorkspace(_taskId, _files, _database, _signal, { reopen }) {
@@ -728,18 +776,18 @@ test('a website progress review at 250 turns can continue, then stop and resume 
         remove: () => assert.fail('Resumable work must keep the workspace'),
       };
     },
-    completion(_model, messages, _maxTokens, { tools }) {
+    async completion(_model, messages, _maxTokens, { tools, signal }) {
       if (!tools) {
         const { turns } = JSON.parse(messages[1].content);
         reviews.push(turns);
         return answer(JSON.stringify(turns === 250
-          ? { decision: 'continue', reason: '还有明确的验收目标。', nextGoal: '确认搜索结果。' }
+          ? { reason: '还有明确的验收目标。', nextGoal: '确认搜索结果。' }
           : { decision: 'stop', reason: '验收条件仍不明确。' }));
       }
       if (resumes) {
         assert.ok(messages.some(message => message.tool_calls?.some(tool => tool.function.arguments.includes('<h1>已保存的候选页</h1>'))));
         assert.ok(!messages.some(message => typeof message.content === 'string' && message.content.includes('<h1>已保存的候选页</h1>')));
-        assert.equal(messages.filter(message => message.role === 'tool').length, 300);
+        assert.equal(messages.filter(message => message.role === 'tool').length, 301);
         return answer('已经核对原任务。');
       }
       if (turns === 0) {
@@ -747,6 +795,12 @@ test('a website progress review at 250 turns can continue, then stop and resume 
         return writeFiles({ changes: { 'index.html': '<h1>已保存的候选页</h1>' } });
       }
       if (++turns === 251) assert.ok(messages.some(message => typeof message.content === 'string' && message.content.includes('确认搜索结果。')));
+      if (turns === 302) {
+        assert.ok(messages.some(message => typeof message.content === 'string' && message.content.includes('验收条件仍不明确。')));
+        after301Turns.resolve();
+        await delay(60000, undefined, { signal, ref: false });
+        assert.fail('Expected the active request to be stopped by the user.');
+      }
       return call('close_preview', {});
     },
   });
@@ -773,12 +827,15 @@ test('a website progress review at 250 turns can continue, then stop and resume 
     }
     assert.fail('Did not reach ' + state);
   }
+  await Promise.race([after301Turns.promise, delay(20000, undefined, { ref: false, signal: t.signal }).then(() => assert.fail('Task did not pass 301 turns.'))]);
+  const stop = await request('POST', project + '/messages/' + id + '/stop');
+  assert.equal(stop.statusCode, 202, stop.body);
   const stopped = await waitFor('stopped');
   assert.equal(stopped.has_checkpoint, 1);
-  assert.match(stopped.response, /300 轮后暂停.*验收条件仍不明确/);
+  assert.equal(stopped.response, '已停止生成。');
   assert.deepEqual(reviews, [250, 300]);
   const trace = (await request('GET', project + '/messages/' + id + '/trace')).json();
-  assert.equal(trace.context.webAgentUsage.modelTurns, 300);
+  assert.equal(trace.context.webAgentUsage.modelTurns, 302);
   assert.equal(trace.context.webAgentUsage.progressReviews, 2);
   assert.equal(trace.context.webAgentUsage.toolLoopWarnings, 1);
   resumes = true;
@@ -1590,6 +1647,7 @@ test('invalid commands explain the correction without opening the workspace or r
   const cases = [
     [{ command: '' }, /非空 shell 字符串/],
     [{ command: 'pwd', timeoutMs: 20 }, /毫秒.*20000/],
+    [{ command: 'sleep 48; echo waited', timeoutMs: 90000 }, /90000.*60000.*整个命令/],
     [{ command: 'pwd', verification: 'shell' }, /普通 shell 命令省略/],
     [{ command: 'pwd', checks }, /checks 只用于/],
     [{ verification: 'browser', checks, timeoutMs: 3000 }, /省略 timeoutMs/],

@@ -241,10 +241,11 @@ test('a workspace write downloads a binary and updates its reference as one batc
   assert.deepEqual(await readFile(join(workspace.ready().cwd, 'images', 'download.png')), picture);
 });
 
-test('the workspace runner transfers project files as raw bytes in both directions', async t => {
+test('the workspace runner transfers raw bytes and keeps uploads outside the project until copied', async t => {
   const bytes = Buffer.alloc(200_000, 0xff);
   bytes.set([0, 10, 13, 0xff], 95_000);
-  const selected = { 'assets/raw.bin': bytes, 'assets/empty.bin': Buffer.alloc(0), 'index.html': files['index.html'] };
+  const chapters = Object.fromEntries(Array.from({ length: 529 }, (_, index) => [`content/book/p${index}.json`, '{}']));
+  const selected = { ...chapters, 'assets/raw.bin': bytes, 'assets/empty.bin': Buffer.alloc(0), 'index.html': files['index.html'] };
   const child = spawn(process.execPath, [runner], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   const exited = once(child, 'close');
   const session = openBrowserSession(child, { files: { ...files, ...selected } }, t.signal);
@@ -255,8 +256,29 @@ test('the workspace runner transfers project files as raw bytes in both directio
   assert.equal(command.status, 'passed', JSON.stringify(command));
   const result = await session.readFiles([...Object.keys(selected), 'assets/missing.bin']);
   assert.deepEqual(result, { status: 'passed', files: { ...selected, 'assets/missing.bin': null } });
+
+  const name = 'a'.repeat(32) + '.png';
+  const upload = await session.openUploadedFile(name, picture);
+  assert.deepEqual(upload, { status: 'passed', shellPath: '$ATTACHMENTS_DIR/' + name });
+  assert.deepEqual((await session.readFiles([name])).files, { [name]: null });
+  const copy = await session.runCommand('"' + process.execPath + '" -e "' +
+    `require('node:fs').copyFileSync(require('node:path').join(process.env.ATTACHMENTS_DIR, '${name}'), 'assets/uploaded.png')` + '"');
+  assert.equal(copy.status, 'passed', JSON.stringify(copy));
+  assert.deepEqual((await session.readFiles(['assets/uploaded.png'])).files['assets/uploaded.png'], picture);
 });
 
+test('workspace snapshots and writes accept 529 chapter files and retain the byte limit', async t => {
+  const workspace = await createCandidateWorkspace({ files });
+  t.after(() => workspace.close());
+  const chapters = Object.fromEntries(Array.from({ length: 529 }, (_, index) => [`content/book/p${index}.json`, '{}']));
+  assert.equal((await workspace.applySource({ changes: chapters })).files.length, 529);
+  assert.equal((await workspace.snapshot()).files['content/book/p528.json'], '{}');
+
+  const cwd = workspace.ready().cwd;
+  const bulk = Buffer.alloc(3 * 1024 * 1024, 1);
+  await Promise.all(Array.from({ length: 5 }, (_, index) => writeFile(join(cwd, `large-${index}.bin`), bulk)));
+  await assert.rejects(workspace.snapshot(), { code: 'WORKSPACE_SIZE_LIMIT', message: /\d+ 字节，超过 12582912 字节上限/ });
+});
 test('workspace writes can safely repeat identical content and deletions', async t => {
   const workspace = await createCandidateWorkspace({ files });
   t.after(() => workspace.close());

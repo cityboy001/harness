@@ -363,7 +363,7 @@ export function registerGenerationRoutes({
         ? []
         : store
             .all(
-              "SELECT id, message_id, name, size, text, image_mime, batch FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state = 'ready' ORDER BY created ASC, rowid ASC",
+              "SELECT id, message_id, name, size, text, image_mime, batch, (image_bytes IS NOT NULL OR original_bytes IS NOT NULL) AS has_original FROM chat_attachments WHERE project_id = ? AND chat_id IS ? AND state = 'ready' ORDER BY created ASC, rowid ASC",
               item.id,
               chat,
             )
@@ -480,6 +480,7 @@ export function registerGenerationRoutes({
           parser: attachmentParser,
           signal,
           onOcr: () => setProgress("正在用 MinerU 识别图片…"),
+          allowImageWithoutOcr: item.kind === "website",
         };
         const { attachments, images } = await resolveChatAttachments(
           attachedFiles,
@@ -659,6 +660,14 @@ export function registerGenerationRoutes({
           setProgress, recordEvent, onActivity, trace, onReasoning, onToolEvent,
           generationPreview, flushReasoning, webPages, withWebReadErrors,
           attachments, turnCompletion,
+          uploadedFiles: attachedFiles.filter(file => file.message_id && file.has_original),
+          loadUploadedFile(attachmentId) {
+            const source = store.get(
+              "SELECT coalesce(image_bytes, original_bytes) AS bytes FROM chat_attachments WHERE id = ? AND project_id = ? AND chat_id IS ? AND state = 'ready' AND message_id IS NOT NULL",
+              attachmentId, item.id, chat,
+            )?.bytes;
+            return source ? Buffer.from(source) : null;
+          },
         });
       } catch (error) {
         flushReasoning();

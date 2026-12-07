@@ -55,6 +55,7 @@ const labels = {
   'mcp__playwright-mcp__browser_tabs': '管理预览标签页',
   'mcp__playwright-mcp__browser_resize': '调整预览视口',
   inspect_source: '搜索和读取源码', edit_source: '修改源码', workspace_files: '操作项目文件',
+  open_uploaded_file: '打开上传原文件',
   glob: '查找项目文件', get_project_files: '查看项目文件结构', grep: '搜索项目源码', read: '读取项目文件', edit: '编辑项目文件',
   write: '写入项目文件', apply_patch: '应用项目补丁'
 };

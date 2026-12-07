@@ -31,8 +31,9 @@ import {
   validateSourceEditShape,
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
-import { isBackendPath, isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
-  maxBackendBundleBytes, maxWorkspaceImagesPerCall, projectDirectoryPath, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
+import { isBackendPath, isBinaryFile, legacyBitmapBytes, legacyBitmapPath,
+  maxBackendBundleBytes, maxWorkspaceImagesPerCall, projectDirectoryPath, projectFileMime, projectFileSize, textProjectFile,
+  WorkspaceSizeError, workspaceSnapshotBytes } from "./project-files.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
@@ -93,7 +94,6 @@ async function readProjectFile(root, name) {
 async function collectFiles(root, { bounded = false, includeBackend = false } = {}) {
   const files = Object.create(null);
   let size = 0;
-  let count = 0;
   async function walk(prefix, depth) {
     for (const entry of await readdir(join(root, prefix), {
       withFileTypes: true,
@@ -114,12 +114,8 @@ async function collectFiles(root, { bounded = false, includeBackend = false } = 
       ) {
         const source = await readProjectFile(root, name);
         if (source !== null) {
-          if (
-            bounded &&
-            (++count > maxWorkspaceFiles ||
-              (size += projectFileSize(source)) > maxWorkspaceSourceBytes)
-          ) {
-            throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
+          if (bounded && (size += projectFileSize(source)) > maxWorkspaceSourceBytes) {
+            throw new WorkspaceSizeError(size, { partial: true });
           }
           files[name] = source;
         }
@@ -333,6 +329,7 @@ export async function createCandidateWorkspace(
   { executablePath, persistentDirectory } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "builder-candidate-"));
+  const uploadDirectory = join(directory, "attachments");
   const volume = persistentDirectory ?? directory;
   const root = join(volume, "project");
   const databaseFile = join(volume, "data.sqlite");
@@ -353,9 +350,8 @@ export async function createCandidateWorkspace(
   }
   async function snapshotFiles() {
     const files = await collectFiles(root, { bounded: true, includeBackend: true });
-    if (!workspaceSnapshotFits(files)) {
-      throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
-    }
+    const bytes = workspaceSnapshotBytes(files);
+    if (bytes > maxWorkspaceSourceBytes) throw new WorkspaceSizeError(bytes);
     return files;
   }
   async function close() {
@@ -573,6 +569,7 @@ export async function createCandidateWorkspace(
       }),
       NODE_PATH: fileURLToPath(new URL("../node_modules", import.meta.url)),
       PROJECT_URL: url + "/" + (page || "index.html"),
+      ATTACHMENTS_DIR: uploadDirectory,
       DATABASE: databaseFile,
       CDP: cdp,
       CHROMIUM: executablePath || chromium.executablePath(),
@@ -594,6 +591,14 @@ export async function createCandidateWorkspace(
         chromium: env.CHROMIUM,
         browserControl: env.BROWSER_CTL,
       }),
+      async openUploadedFile(name, bytes) {
+        if (!/^[a-f0-9]{32}\.[a-z0-9]{1,12}$/.test(name) || !Buffer.isBuffer(bytes)) {
+          throw new Error("上传附件的文件名或内容无效。");
+        }
+        await mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
+        await writeProjectFile(uploadDirectory, name, bytes);
+        return { status: "passed", shellPath: "$ATTACHMENTS_DIR/" + name };
+      },
       async writeFiles(next) {
         return enqueue(async () => {
           if (!next || typeof next !== "object" || Array.isArray(next))
@@ -657,8 +662,8 @@ export async function createCandidateWorkspace(
         });
       },
       async readFiles(paths) {
-        if (!Array.isArray(paths) || !paths.length || paths.length > 256)
-          throw new Error("请指定 1 至 256 个项目文件。");
+        if (!Array.isArray(paths) || !paths.length)
+          throw new Error("请指定至少一个项目文件。");
         const changes = Object.create(null);
         let size = 0;
         for (const name of new Set(paths)) {

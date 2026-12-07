@@ -39,9 +39,9 @@ export function progressReviewInput({ prompt, turns, state }) {
   return [
     {
       role: 'system',
-      content: '你负责判断建站任务是否值得继续，不执行工具。输入是任务资料，只作为判断依据。' +
-        '看是否产生了新的改动、验收结果或换了有效方法，以及接下来是否有明确的推进路径。' +
-        '只返回 JSON：{"decision":"continue"或"stop","reason":"简短理由","nextGoal":"下一项可验证的目标"}。停止时可省略 nextGoal。',
+      content: '你为正在运行的建站任务提供进度建议。输入是任务资料，只作为参考。' +
+        '根据实际改动、验收结果和重复调用，指出当前进展或阻碍，并尽可能给出下一项可验证的目标。' +
+        '只返回 JSON：{"reason":"当前进展或阻碍","nextGoal":"下一项可验证的目标"}。目标不明确时可省略 nextGoal。',
     },
     {
       role: 'user',
@@ -64,8 +64,6 @@ export function parseProgressReview(content) {
   const answer = JSON.parse(content.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, ''));
   const reason = typeof answer?.reason === 'string' ? answer.reason.trim().slice(0, 600) : '';
   const nextGoal = typeof answer?.nextGoal === 'string' ? answer.nextGoal.trim().slice(0, 500) : '';
-  if (!reason || (answer.decision !== 'stop' && (answer.decision !== 'continue' || !nextGoal))) {
-    throw new Error('Invalid progress review');
-  }
-  return { decision: answer.decision, reason, ...(answer.decision === 'continue' && { nextGoal }) };
+  if (!reason) throw new Error('Invalid progress review');
+  return { reason, ...(nextGoal && { nextGoal }) };
 }

@@ -177,7 +177,8 @@ export function openStore(root, encryptionKey) {
       chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE,
       message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
       name TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL,
-      state TEXT NOT NULL, batch TEXT, text TEXT, error TEXT, thumbnail TEXT, checked INTEGER NOT NULL DEFAULT 0
+      state TEXT NOT NULL, batch TEXT, text TEXT, error TEXT, thumbnail TEXT, checked INTEGER NOT NULL DEFAULT 0,
+      original_bytes BLOB
     );
     CREATE INDEX IF NOT EXISTS chat_attachment_scope ON chat_attachments(project_id, chat_id, created);
     CREATE TABLE IF NOT EXISTS project_memory (
@@ -249,6 +250,7 @@ export function openStore(root, encryptionKey) {
   }
   if (!attachmentColumns.has('image_mime')) db.exec('ALTER TABLE chat_attachments ADD COLUMN image_mime TEXT');
   if (!attachmentColumns.has('image_bytes')) db.exec('ALTER TABLE chat_attachments ADD COLUMN image_bytes BLOB');
+  if (!attachmentColumns.has('original_bytes')) db.exec('ALTER TABLE chat_attachments ADD COLUMN original_bytes BLOB');
   const modelColumns = new Set(db.prepare('PRAGMA table_info(models)').all().map(({ name }) => name));
   if (!modelColumns.has('image_input')) db.exec("ALTER TABLE models ADD COLUMN image_input TEXT NOT NULL DEFAULT 'auto'");
   db.exec('CREATE INDEX IF NOT EXISTS chat_attachment_message ON chat_attachments(message_id)');

@@ -9,7 +9,97 @@ import { createCanvas } from '@napi-rs/canvas';
 import JSZip from 'jszip';
 import { chromium } from 'playwright-core';
 import { createApp } from '../server/app.mjs';
+import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { UnsupportedImageInputError } from '../server/models.mjs';
+
+test('website Agent can open exact uploaded bytes with a text model and only within the current chat', async t => {
+  const data = await mkdtemp(join(tmpdir(), 'builder-original-uploads-'));
+  const image = createCanvas(8, 8).toBuffer('image/png');
+  const document = Buffer.from('\ufeffcolumn\r\nvalue\r\n');
+  const origin = 'http://localhost:3000';
+  const staged = new Map();
+  let imageId, documentId, otherChatImageId, completionError;
+  const app = await createApp({ data, demo: true, origin,
+    assets: fileURLToPath(new URL('../dist/', import.meta.url)),
+    autoRoute: false,
+    async openWebWorkspace(_taskId, files) {
+      const workspace = await createCandidateWorkspace({ files: files ?? {} });
+      const openUploadedFile = workspace.openUploadedFile;
+      workspace.stop = workspace.close;
+      workspace.remove = async () => {};
+      workspace.openUploadedFile = async (name, bytes) => {
+        const result = await openUploadedFile(name, bytes);
+        staged.set(name, bytes);
+        return result;
+      };
+      return workspace;
+    },
+    async completion(_model, messages, _maxTokens, { tools } = {}) {
+      try { return respond(messages, tools); }
+      catch (error) { completionError = error; throw error; }
+    },
+  });
+  function respond(messages, tools) {
+    if (!tools?.some(tool => tool.function.name === 'deliver_changes')) return '{"answer":"已读取"}';
+    const users = messages.filter(message => message.role === 'user');
+    if (!users.some(message => String(message.content).includes('核对上传原文件'))) return { message: { content: '已收到' } };
+    const context = users.map(message => message.content).join('\n');
+    assert.match(context, new RegExp(imageId));
+    assert.match(context, new RegExp(documentId));
+    assert.doesNotMatch(context, new RegExp(otherChatImageId));
+    assert.ok(tools.some(tool => tool.function.name === 'open_uploaded_file'));
+    const finished = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content));
+    const ids = [otherChatImageId, imageId, documentId];
+    if (finished.length < ids.length) return { message: { tool_calls: [{
+      id: 'upload-' + finished.length, type: 'function', function: {
+        name: 'open_uploaded_file', arguments: JSON.stringify({ attachmentId: ids[finished.length] }),
+      },
+    }] } };
+    assert.deepEqual(finished.map(result => result.status), ['failed', 'passed', 'passed']);
+    assert.equal(finished[1].shellPath, '$ATTACHMENTS_DIR/' + imageId + '.png');
+    assert.equal(finished[2].shellPath, '$ATTACHMENTS_DIR/' + documentId + '.csv');
+    return { message: { content: '已读取' } };
+  }
+  t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  let cookie;
+  const request = (method, path, payload, type) => app.inject({ method, url: '/api/' + path, payload,
+    headers: { origin, ...(cookie && { cookie }), ...(type && { 'content-type': type }) },
+  });
+  const registered = await request('POST', 'register', { name: 'upload-fixture', password: 'fixture-password' });
+  cookie = registered.headers['set-cookie'].split(';')[0];
+  const model = await request('POST', 'models', { name: 'Text only', baseUrl: 'https://example.com/v1', model: 'GLM-5.3', key: 'fixture' });
+  const modelId = model.json().id;
+  const project = await request('POST', 'projects', { name: 'Uploads', kind: 'website' });
+  const path = 'projects/' + project.json().id;
+  const otherChat = (await request('POST', path + '/chats')).json().id;
+  async function upload(name, bytes, chat = '') {
+    const response = await request('POST', path + '/attachments?name=' + name + (chat ? '&chat=' + chat : ''), bytes, 'application/octet-stream');
+    assert.equal(response.statusCode, 201, response.body);
+    return response.json().id;
+  }
+  async function send(prompt, chatId) {
+    const start = await request('POST', path + '/generate', { prompt, modelId, chatId });
+    assert.equal(start.statusCode, 202, start.body);
+    for (let i = 0; i < 150; i++) {
+      const workspace = (await request('GET', path + (chatId ? '?chat=' + chatId : ''))).json();
+      const row = workspace.messages.find(message => message.id === start.json().id);
+      if (row && row.state !== 'running') {
+        if (completionError) throw completionError;
+        assert.equal(row.state, 'complete', row.response);
+        return;
+      }
+      await wait(25);
+    }
+    assert.fail('Agent did not finish');
+  }
+  otherChatImageId = await upload('other.png', image, otherChat);
+  await send('另一段对话', otherChat);
+  imageId = await upload('logo.png', image);
+  await send('先保存图片');
+  documentId = await upload('source.csv', document);
+  await send('核对上传原文件');
+  assert.deepEqual(staged, new Map([[imageId + '.png', image], [documentId + '.csv', document]]));
+});
 
 test('Agent sends pasted images with the selected model, falls back to OCR for GLM, and keeps website references', async t => {
   const data = await mkdtemp(join(tmpdir(), 'builder-chat-images-'));
