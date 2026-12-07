@@ -155,9 +155,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
               <template v-if="usage.redundantBackendChecksSkipped">
                 <dt>跳过的同版本回归</dt><dd>{{ formatCount(usage.redundantBackendChecksSkipped) }} 次</dd>
               </template>
-              <template v-if="usage.browserChecks !== undefined">
-                <dt>浏览器验收</dt><dd>{{ formatCount(usage.browserChecks) }} 次，失败后重试 {{ formatCount(usage.browserRetries ?? 0) }} 次</dd>
-              </template>
+              <dt>浏览器验收</dt><dd>{{ formatCount(usage.browserChecks ?? 0) }} 次，失败后重试 {{ formatCount(usage.browserRetries ?? 0) }} 次</dd>
             </dl>
           </details>
           <details v-if="!webTimeline" class="agent-reasoning"><summary>模型思考</summary>
@@ -179,7 +177,7 @@ onBeforeUnmount(() => { alive = false; clearInterval(timer); closeStream(); });
           </template>
           <p v-if="!trace.tools.length" class="meta">本轮没有工具调用记录。</p>
           <p v-else-if="!filteredTools.length" class="meta">没有匹配的工具记录。</p>
-          <details v-if="trace.context?.failure"><summary>执行错误</summary><pre>{{ JSON.stringify(trace.context.failure, null, 2) }}</pre></details>
+          <details v-if="trace.context?.failure && item.state !== 'running' && item.state !== 'complete'"><summary>执行错误</summary><pre>{{ JSON.stringify(trace.context.failure, null, 2) }}</pre></details>
         </template>
       </div>
     </details>

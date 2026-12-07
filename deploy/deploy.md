@@ -22,15 +22,17 @@ node deploy/deploy.mjs
 
 ### 独立预览域名
 
-设置 `PREVIEW_ORIGIN=https://preview.example.com` 启用 iframe 直连。给 `*.preview.example.com` 配置泛域名 DNS 和 TLS 证书，把该域名的请求转发到 `127.0.0.1:3128`，并用 `proxy_set_header Host $http_host;` 保留原始 Host。监听端口可通过 `NATIVE_PREVIEW_PORT` 配置。工作台保持自己的域名和代理规则。预览域名的访问日志应省略带会话标识的完整 Host。
+独立预览和分享需要设置 `PREVIEW_ORIGIN=https://preview.example.com`。给 `*.preview.example.com` 配置泛域名 DNS 和 TLS 证书，把该域名的请求转发到 `127.0.0.1:3128`，并用 `proxy_set_header Host $http_host;` 保留原始 Host。监听端口可通过 `NATIVE_PREVIEW_PORT` 配置。工作台保持自己的域名和代理规则。预览域名的访问日志应省略带会话标识的完整 Host。
 
-每次打开预览时，工作台为当前版本或草稿签发独立的预览地址。浏览器直接请求 `index.html`、它引用的静态文件和本项目的 `/api/`。本地验收可设置 `BUILDER_TEST_CHROMIUM` 后运行 `node --test test/native-preview.test.mjs`。
+工作台默认在 iframe 中直接加载预览域名，点击「独立预览」可在新标签页打开当前版本或候选版本。项目页面、静态文件和 `/api/` 请求都发往预览域名。复制分享链接时会返回固定的预览子域名，服务器直接校验分享权限并响应项目页面。已发出的旧分享入口仍可跳转到对应的固定地址。本地运行可设 `PREVIEW_ORIGIN=http://preview.localhost:3128` 和 `NATIVE_PREVIEW_PORT=3128`。设置 `BUILDER_TEST_CHROMIUM` 后可运行 `node --test test/native-preview.test.mjs` 验收。
 
 Agent 任务容器与正式浏览器验收都从本机 HTTP 服务直接打开项目文档。容器中的 `$PROJECT_URL` 指向项目入口页，Playwright/CDP 在主文档操作。页面链接、脚本、样式和 `/api/` 由浏览器按普通 HTTP 规则处理。
 
 SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>` 指定源地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
 
 脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
+
+发布支持后端分文件的版本前，在 Linux 上按新锁文件准备生产依赖。确保 `esbuild`、`es-module-lexer` 和服务器架构对应的可选包 `@esbuild/linux-*` 已安装。离线发布会把这三项依赖同步到 Agent 容器镜像，正式预览由宿主服务调用同一个打包器。
 
 发布通过公网验收后，应用目录只保留最近两次已验证发布各自的 `.release-<发布编号>` 和 `.rollback-<发布编号>` 目录。前者是该次发布的解包和验收文件，后者是发布前用于恢复的应用快照。
 

@@ -110,9 +110,8 @@ function decodeModelJson(value) {
 }
 
 const maxToolArgumentBytes = 128 * 1024;
-const unboundedToolArguments = ['stage_changes', 'run_command', 'edit_source', 'edit', 'write', 'apply_patch'];
 export function toolArgumentLimit(name) {
-  if (unboundedToolArguments.includes(name)) return Infinity;
+  if (name === 'stage_changes' || name === 'run_command' || name === 'edit_source' || name === 'workspace_files') return Infinity;
   if (name === 'submit_patch' || name === 'run_playwright' || name === 'inspect_source') return maxToolArgumentBytes;
   if (name === 'run_code' || name === 'upsert_slide' || name === 'upsert_section' || name === 'edit_document') return 64 * 1024;
   if (name === 'set_deck_theme' || name === 'set_doc_meta') return 16 * 1024;
@@ -162,7 +161,7 @@ export async function readCompletionStream(response, onReasoning) {
       if (typeof part.function?.arguments === 'string' && !call.argumentOverflow) {
         const args = call.function.arguments + part.function.arguments;
         // The name can arrive in fragments. The response has its own total size budget.
-        if (!unboundedToolArguments.some(name => name.startsWith(call.function.name)) &&
+        if (!['stage_changes', 'run_command', 'edit_source', 'workspace_files'].some(name => name.startsWith(call.function.name)) &&
             Buffer.byteLength(args) > maxToolArgumentBytes) {
           call.argumentOverflow = true;
           call.function.arguments = '{}';
@@ -252,8 +251,8 @@ const builderDateFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long'
 });
 
-function deepSeekChineseMessages(messages) {
-  const { year, month, day, weekday } = Object.fromEntries(builderDateFormat.formatToParts().map(({ type, value }) => [type, value]));
+function deepSeekChineseMessages(messages, contextDate) {
+  const { year, month, day, weekday } = Object.fromEntries(builderDateFormat.formatToParts(contextDate).map(({ type, value }) => [type, value]));
   const reminder = { role: 'latest_reminder', content: `${year}-${month}-${day},${weekday},,Web,中文` };
   return messages.flatMap((message) => message.role === 'user' ? [reminder, message] : [message]);
 }
@@ -292,11 +291,11 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     ['deepseek-flash', 'deepseek-v4-pro'].includes(config.model);
   const payload = JSON.stringify({
     model: config.model,
-    messages: useChineseMetadata ? deepSeekChineseMessages(messages) : messages,
+    messages: useChineseMetadata ? deepSeekChineseMessages(messages, options.contextDate) : messages,
     max_tokens: maxTokens,
     ...(isDeepSeek(config) ? {
       thinking: { type: options.thinking ? 'enabled' : 'disabled' },
-      ...(options.thinking ? { reasoning_effort: 'low' } : {})
+      ...(options.thinking ? { reasoning_effort: options.reasoningEffort ?? 'low' } : {})
     } : {}),
     ...(options.tools ? { tools: strictTools ?? options.tools } : {}),
     ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),

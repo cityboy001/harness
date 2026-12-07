@@ -12,3 +12,7 @@ export function parseToolJson(raw, repairTrailingBrace = false) {
     throw error;
   }
 }
+
+export function parseWebToolJson(raw, name) {
+  return parseToolJson(raw, name === 'run_command' || name === 'update_plan');
+}

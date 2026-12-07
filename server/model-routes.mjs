@@ -12,6 +12,7 @@ export function registerModelRoutes({ route, config, store, completion, limit, u
     model: config.deepseekModel || "deepseek-flash",
     source: "platform",
     available: Boolean(config.deepseekKey),
+    deepSeekCache: true,
   };
   platform.contextWindow = contextWindow({ ...platform, platform: true });
   const demo = {
@@ -36,6 +37,7 @@ export function registerModelRoutes({ route, config, store, completion, limit, u
     baseUrl: row.base_url,
     model: row.model,
     contextWindow: contextWindow({ model: row.model, baseUrl: row.base_url }),
+    deepSeekCache: Boolean(isDeepSeek({ baseUrl: row.base_url })),
     imageInput: row.image_input,
     source: "custom",
     available: true,

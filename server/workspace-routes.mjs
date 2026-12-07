@@ -1,16 +1,17 @@
 import { PublicError } from "./models.mjs";
 import { readTextField } from "./request-fields.mjs";
 
-function legacyWebAgentReply(response) {
-  // Older runs appended these platform notices to a normal answer and marked it failed.
+function legacyWebsiteRunStatus({ state, result_type, response, has_checkpoint }) {
+  if (!has_checkpoint) return {};
+  // Website answers with a retained checkpoint came from a run that still had work pending.
+  if (state === "complete" && result_type === "answer") {
+    return { state: "stopped", result_type: null,
+      response: [response, "任务已暂停，尚未完成正式交付。"].filter(Boolean).join("\n\n") };
+  }
   const notice =
     /\n(?:当前计划仍有未完成的节点。|源码变更已保留，可继续原任务完成正式交付。)(?=\n\n网页读取结果\n|$)/u;
-  if (!response || response.search(notice) < 1) return {};
-  return {
-    state: "complete",
-    result_type: "answer",
-    response: response.replace(notice, ""),
-  };
+  if (state === "failed" && response?.search(notice) > 0) return { state: "stopped", result_type: null };
+  return {};
 }
 
 export function registerWorkspaceRoutes(app, {
@@ -87,15 +88,13 @@ export function registerWorkspaceRoutes(app, {
           agent_events,
           agent_started_at,
           agent_elapsed_ms,
+          context_usage,
           artifact_selection,
           document_selection,
-          context_usage,
           ...record
         }) => ({
           ...record,
-          ...(item.kind === "website" &&
-            record.state === "failed" &&
-            legacyWebAgentReply(record.response)),
+          ...(item.kind === "website" && legacyWebsiteRunStatus(record)),
           agent_events: agent_events ? JSON.parse(agent_events) : [],
           ...(context_usage ? { context_usage: JSON.parse(context_usage) } : {}),
           ...(artifact_selection

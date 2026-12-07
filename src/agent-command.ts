@@ -9,6 +9,7 @@ export interface CommandLog {
   title: string;
   tool?: string;
   command?: string;
+  patch?: string;
   parameters?: string;
   parametersLabel?: string;
   outputLabel?: string;
@@ -46,17 +47,9 @@ function pretty(raw?: string | null): string | undefined {
   try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; }
 }
 
-const dshBrowserPrefix = 'mcp__playwright-mcp__browser_';
-const browserOperations: Record<string, string> = {
-  open: '打开页面', list: '列出页面', act: '操作页面', navigate: '跳转页面', close: '关闭页面',
-  snapshot: '查看页面快照', click: '点击元素', type: '输入文本', take_screenshot: '截取页面',
-  tabs: '管理标签页', resize: '调整视口'
-};
-
 function commandLog(args: string, result?: string | null, error?: string | null, state?: CommandState,
-  name = '', artifactBase?: string): CommandLog {
+  browserOperation = false, artifactBase?: string): CommandLog {
   const input = parseObject(args);
-  const browserOperation = name === 'browser_operate' || name.startsWith(dshBrowserPrefix);
   const command = typeof input?.command === 'string' && input.command.trim() ? input.command : undefined;
   const checks = input?.checks && typeof input.checks === 'object' && !Array.isArray(input.checks)
     ? input.checks as Record<string, unknown> : undefined;
@@ -78,8 +71,8 @@ function commandLog(args: string, result?: string | null, error?: string | null,
   const pageLabel = typeof page === 'string' ? page + (browserPage?.current?.search ?? '')
     : acceptance ? 'index.html' : undefined;
   const navigated = browserPage?.start?.id && browserPage.current?.id && browserPage.start.id !== browserPage.current.id;
-  const operation = name.startsWith(dshBrowserPrefix) ? browserOperations[name.slice(dshBrowserPrefix.length)]
-    : browserOperation && typeof input?.operation === 'string' ? browserOperations[input.operation] : undefined;
+  const operations: Record<string, string> = { open: '打开页面', list: '列出页面', act: '操作页面', navigate: '跳转页面', close: '关闭页面' };
+  const operation = browserOperation && typeof input?.operation === 'string' ? operations[input.operation] : undefined;
   const browserTitle = [browserOperation ? '浏览器操作' : acceptance ? '浏览器验收' : '浏览器诊断', operation, pageLabel,
     viewport?.width && viewport.height ? viewport.width + ' × ' + viewport.height : undefined, pageStatus, navigated && '已跳转']
     .filter(Boolean).join(' · ');
@@ -105,19 +98,23 @@ function commandLog(args: string, result?: string | null, error?: string | null,
 
 export function toolCommand(call: AgentToolCall, artifactBase?: string): CommandLog {
   const state = call.failed && call.state === 'complete' ? 'failed' : call.state;
-  if (isCommandTool(call.name)) {
-    return { ...commandLog(call.arguments, call.result, call.error, state, call.name, artifactBase), tool: call.name };
+  if (isCommandTool(call.name) && call.name !== 'apply_patch') {
+    return { ...commandLog(call.arguments, call.result, call.error, state, call.name === 'browser_operate', artifactBase), tool: call.name };
   }
+  const args = call.name === 'apply_patch' ? parseObject(call.arguments) : undefined;
+  const request = args?.request;
+  const input = args?.input ?? (request && typeof request === 'object' && 'input' in request ? request.input : undefined);
+  const patch = typeof input === 'string' && input.trim() ? input : undefined;
   return {
-    title: call.name, tool: call.name, state,
-    parameters: pretty(call.arguments), parametersLabel: '调用参数',
+    title: patch ? '补丁修改' : call.name, tool: call.name, state, patch,
+    parameters: patch ? undefined : pretty(call.arguments), parametersLabel: '调用参数',
     output: pretty(call.result), outputLabel: '工具结果', error: call.error ?? undefined,
     artifacts: artifactsFromResult(parseObject(call.result), artifactBase)
   };
 }
 
 export function isCommandTool(name: string) {
-  return name === 'run_command' || name === 'browser_operate' || name.startsWith(dshBrowserPrefix);
+  return name === 'run_command' || name === 'browser_operate' || name === 'apply_patch';
 }
 
 function loggedActivity(event: Activity) {

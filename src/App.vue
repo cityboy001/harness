@@ -1,19 +1,19 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import {
-  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, FileCode2, FileText, Image as ImageIcon, LayoutGrid,
+  ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, ExternalLink, FileCode2, FileText, Image as ImageIcon, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
   Sparkles, Square, Trash2, X
 } from 'lucide-vue-next';
-import { ApiError, api, imageOnlyPrompt, message, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type SharedRevision, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
+import { ApiError, api, imageOnlyPrompt, message, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
 import PreviewFrame from './PreviewFrame.vue';
 import ProjectDataPane from './ProjectDataPane.vue';
+import ComposerContext from './ComposerContext.vue';
 import AgentRunDetails from './AgentRunDetails.vue';
 import AgentErrors from './AgentErrors.vue';
 import ChatSwitcher from './ChatSwitcher.vue';
 import QuoteReference from './QuoteReference.vue';
 import ChatAttachmentChips from './ChatAttachmentChips.vue';
-import ComposerContext from './ComposerContext.vue';
 import SaveGeneratedFile from './knowledge/SaveGeneratedFile.vue';
 import ReportPane from './ReportPane.vue';
 import PptPane from './PptPane.vue';
@@ -61,6 +61,13 @@ const conversation = ref<Conversation[]>([]);
 const thread = ref<HTMLElement | null>(null);
 
 const prompt = ref('');
+const thinkingLevels = [
+  { value: 'low', label: '低' },
+  { value: 'high', label: '高' },
+  { value: 'max', label: '最高' },
+] as const;
+const thinkingLevel = ref(0);
+const selectedThinkingLevel = computed(() => thinkingLevels[thinkingLevel.value]);
 const chatDrafts = new Map<string, string>();
 const composerText = ref<HTMLTextAreaElement>();
 const artifactReference = ref<ArtifactSelection>();
@@ -103,19 +110,21 @@ const {
 });
 
 const {
-  tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
-  preview, previewReload, previewError, starting,
-  loadPreview, loadSource, clearPreview, resetWebsitePreview, setTab, startPreview, stopPreview
+  tab, source, sourceFile, fileNames, fileSizes, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
+  material, materialText, materialError, materialDownloadUrl,
+  preview, activePreviewRevision, previewError, starting, dataOpened,
+  loadPreview, loadSource, resetWebsitePreview, setTab, startPreview, stopPreview
 } = useWebsitePreview(currentProject, workspaceError);
+const mobileWebsitePanel = ref<'chat' | 'result'>('chat');
+function selectMobileWebsiteTab(view: 'chat' | typeof tab.value) {
+  mobileWebsitePanel.value = view === 'chat' ? 'chat' : 'result';
+  if (view !== 'chat') setTab(view);
+  else scrollThread();
+}
 const previewImage = computed(() => binaryFile.value?.mime.startsWith('image/') === true);
 const sourceDownloadName = computed(() => sourceFile.value.split('/').at(-1) || sourceFile.value);
 
-const shareToken = new URL(location.href).searchParams.get('share');
 const agentErrorsPage = ref(new URL(location.href).searchParams.get('view') === 'agent-errors');
-const sharedPath = 'shares/' + encodeURIComponent(shareToken ?? '');
-const sharedPage = ref<SharedRevision | null>(null);
-const sharedPreviewVersion = ref(0);
-const sharedError = ref('');
 const shareLink = ref<ShareLink | null>(null);
 const shareFeedback = ref('');
 let workspaceStream: EventSource | undefined;
@@ -146,10 +155,15 @@ const visibleProjectGroups = computed(() => projectGroups.value.filter((group) =
   projectCategory.value === 'all' || projectCategory.value === group.kind));
 const workspaceModels = computed(() => currentProject.value && currentProject.value.kind !== 'website' ? models.value.filter((model) => model.source !== 'demo') : models.value);
 const activeModel = computed(() => workspaceModels.value.find((model) => model.id === selectedModel.value) ?? platform.value);
+function supportsThinking(model: Model | undefined | null) {
+  return model?.source === 'platform' || Boolean(model?.baseUrl && /^https?:\/\/api\.deepseek\.com\.?(?=[:/]|$)/i.test(model.baseUrl));
+}
+const showThinkingControls = computed(() => currentProject.value?.kind === 'website' && supportsThinking(activeModel.value));
 const demoModel = computed(() => models.value.find((model) => model.source === 'demo'));
 
 function addArtifactReference(reference: ArtifactSelection) {
   artifactReference.value = reference;
+  if (reference.kind === 'website') mobileWebsitePanel.value = 'chat';
   void nextTick(() => composerText.value?.focus());
 }
 
@@ -199,6 +213,7 @@ function resetWorkspace() {
   workspaceVersion++;
   resetAttachments();
   resetWebsitePreview();
+  mobileWebsitePanel.value = 'chat';
   currentProject.value = null;
   selectedArtifactId.value = '';
   copyGeneratedMessage.value = '';
@@ -225,19 +240,6 @@ async function initialize() {
     if (user.value) await enterAccount();
   } catch (error) {
     pageError.value = message(error);
-  } finally {
-    initialized.value = true;
-  }
-}
-async function openSharedPage() {
-  sharedError.value = '';
-  try {
-    sharedPage.value = await api<SharedRevision>(sharedPath + '?frame=1', 'GET', undefined, true);
-    document.title = sharedPage.value.name + ' · 分享预览';
-    sharedPreviewVersion.value++;
-  } catch (error) {
-    sharedPage.value = null;
-    sharedError.value = message(error);
   } finally {
     initialized.value = true;
   }
@@ -370,12 +372,15 @@ async function openProject(id: string, updateUrl = true, chat = '', artifactId =
     if (workspaceVersion !== token || !user.value) return;
     selectedChat.value = chat;
     updateWorkspace(result);
+    if (result.project.kind === 'website' &&
+        (result.project.revision || result.project.draftRevision || result.project.hasSavedDraft)) {
+      mobileWebsitePanel.value = 'result';
+    }
     if (result.project.kind !== 'website' && selectedModel.value === 'demo') selectedModel.value = 'platform';
     selectLinkedArtifact(artifactId);
     setUrl(id, !updateUrl, chat, selectedArtifactId.value);
     connectWorkspaceStream();
     if (result.project.kind !== 'knowledge') void loadAttachments(true);
-    if (result.project.preview === 'running' || result.project.draftRevision) await loadPreview();
     scrollThread();
   } catch (error) {
     if (workspaceVersion !== token) return;
@@ -524,8 +529,7 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     void loadAttachments(true);
   }
   const changed = result.project.revision !== currentProject.value?.revision;
-  const changedDraft = result.project.draftRevision !== currentProject.value?.draftRevision;
-  const differentStatus = result.project.preview !== currentProject.value?.preview;
+  const generationFinished = activeGeneration.value !== null && result.activeGeneration === null;
   if (partial) {
     if (!result.messages.length && !changed) result.messages = conversation.value;
     else {
@@ -564,11 +568,8 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     }
   }
   if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
-  if (changed || differentStatus || changedDraft) {
-    if (result.project.preview === 'running' || result.project.draftRevision) void loadPreview();
-    else clearPreview();
-    if (changed && tab.value === 'source') void loadSource();
-  }
+  if (generationFinished && (tab.value === 'source' || source.value)) void loadSource(true);
+  else if (changed && tab.value === 'source') void loadSource();
 }
 function sendOnEnter(event: KeyboardEvent) {
   if (event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -586,11 +587,16 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
   sending.value = true;
   workspaceError.value = '';
   const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
+  const requestModel = workspaceModels.value.find((model) => model.id === modelId) ?? activeModel.value;
+  const thinking = currentProject.value.kind === 'website' && supportsThinking(requestModel)
+    ? { thinking: true, reasoningEffort: selectedThinkingLevel.value.value }
+    : {};
   try {
     const supplement = resumeMessageId && prompt.value.trim() !== requestText ? prompt.value.trim() : '';
     await api('projects/' + currentProject.value.id + '/generate', 'POST', {
       prompt: supplement || requestText,
       modelId,
+      ...thinking,
       chatId: chatId || null,
       resumeMessageId,
       ...(folderId ? { folderId } : {}),
@@ -719,10 +725,6 @@ async function modelAction(action: 'test' | 'save' | 'delete') {
 }
 function routeChanged() { void restoreRoute().catch((error) => { pageError.value = message(error); }); }
 onMounted(() => {
-  if (shareToken !== null) {
-    void openSharedPage();
-    return;
-  }
   void initialize();
   window.addEventListener('popstate', routeChanged);
 });
@@ -733,21 +735,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main v-if="shareToken !== null" class="shared-page">
-    <header class="topbar">
-      <div class="brand"><span class="brand-icon"><Globe2 :size="20" /></span>{{ sharedPage?.name || '分享预览' }}</div>
-      <button v-if="sharedPage" class="quiet" @click="openSharedPage"><RotateCw :size="16" /> 刷新预览</button>
-    </header>
-    <div v-if="!initialized" class="loading"><LoaderCircle class="spin" :size="22" /> 正在打开预览</div>
-    <div v-else-if="sharedPage" class="result-stage">
-      <PreviewFrame :key="sharedPreviewVersion" :request-path="sharedPath + '/request'" :value="sharedPage" anonymous @expired="openSharedPage" />
-    </div>
-    <div v-else class="empty-preview">
-      <span class="large-icon"><Link2 :size="25" /></span>
-      <h1>无法打开分享预览</h1><p role="alert">{{ sharedError }}</p>
-    </div>
-  </main>
-  <div v-else class="app-shell" :class="{ 'has-workspace': currentProject }">
+  <div class="app-shell" :class="{ 'has-workspace': currentProject, 'has-website': currentProject?.kind === 'website' }">
     <header class="topbar">
       <div v-if="currentProject" class="breadcrumbs">
         <button class="quiet back" type="button" @click="back"><ArrowLeft :size="17" /> 我的项目</button>
@@ -876,8 +864,16 @@ onUnmounted(() => {
       </template>
     </KnowledgeWorkspace>
 
-    <main v-else class="workspace" :class="{ 'resizing-workspace': draggingDivider }"
+    <main v-else class="workspace" :class="{ 'resizing-workspace': draggingDivider,
+      'website-workspace': currentProject.kind === 'website',
+      'website-show-result': currentProject.kind === 'website' && mobileWebsitePanel === 'result' }"
       :style="{ '--conversation-width': conversationWidth === undefined ? undefined : conversationWidth + 'px' }">
+      <nav v-if="currentProject.kind === 'website'" class="website-mobile-tabs" aria-label="建站工作区视图">
+        <button type="button" :aria-pressed="mobileWebsitePanel === 'chat'" aria-controls="conversation-pane" @click="selectMobileWebsiteTab('chat')">对话</button>
+        <button type="button" :aria-pressed="mobileWebsitePanel === 'result' && tab === 'preview'" aria-controls="website-result" @click="selectMobileWebsiteTab('preview')">预览</button>
+        <button type="button" :aria-pressed="mobileWebsitePanel === 'result' && tab === 'source'" aria-controls="website-result" @click="selectMobileWebsiteTab('source')">源码</button>
+        <button type="button" :aria-pressed="mobileWebsitePanel === 'result' && tab === 'data'" aria-controls="website-result" @click="selectMobileWebsiteTab('data')">数据表</button>
+      </nav>
       <aside id="conversation-pane" ref="conversationPane" class="conversation">
         <header class="pane-head chat-head">
           <strong>{{ knowledge ? '知识库问答' : research ? '调研对话' : ppt ? 'PPT 对话' : word ? 'Word 对话' : '建站对话' }}</strong>
@@ -938,7 +934,7 @@ onUnmounted(() => {
                   :project-id="currentProject.id" :item="item" :web-timeline="currentProject.kind === 'website'" />
                 <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
-                <button v-if="item.state === 'stopped' || (item.state === 'complete' && item.result_type === 'answer' && item.has_checkpoint)"
+                <button v-if="item.state === 'stopped'"
                   class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
               </div>
             </div>
@@ -973,6 +969,17 @@ onUnmounted(() => {
             <textarea ref="composerText" v-model="prompt" @keydown.enter="sendOnEnter" @paste="onComposerPaste"
               :aria-label="knowledge ? '知识库问题' : research ? '调研主题' : ppt ? 'PPT 需求' : word ? 'Word 文档需求' : '建站需求'"
               :placeholder="knowledge ? '根据上传的资料提问…' : research ? '提问、继续讨论，或粘贴/上传文件生成调研报告…' : ppt ? '描述 PPT 主题、页数、风格，或粘贴/上传参考文件…' : word ? '描述 Word 文档主题、章节、受众，或粘贴/上传参考文件…' : currentProject.revision ? '提问、粘贴/上传文件，或描述你想修改的地方…' : '提问、粘贴/上传参考文件，或描述你想生成的网站…'" rows="3" maxlength="6000"></textarea>
+            <div v-if="showThinkingControls" class="composer-thinking">
+              <label for="thinking-effort">思考强度</label>
+              <div class="thinking-slider" :style="{ '--thinking-progress': (thinkingLevel * 50) + '%' }">
+                <div class="thinking-track" aria-hidden="true">
+                  <span v-for="(level, index) in thinkingLevels" :key="level.value" :class="{ reached: index <= thinkingLevel }"></span>
+                </div>
+                <input id="thinking-effort" v-model.number="thinkingLevel" type="range" min="0" :max="thinkingLevels.length - 1"
+                  step="1" :aria-valuetext="selectedThinkingLevel.label" />
+              </div>
+              <span class="thinking-value" aria-hidden="true">{{ selectedThinkingLevel.label }}</span>
+            </div>
             <div class="composer-actions">
               <div class="model-choice">
                 <select v-model="selectedModel" aria-label="调用模型">
@@ -1005,50 +1012,62 @@ onUnmounted(() => {
       <ReportPane v-if="research" :project-id="currentProject.id" :report-id="selectedArtifactId" @reference="addArtifactReference" />
       <PptPane v-else-if="ppt" :project-id="currentProject.id" :deck-id="selectedArtifactId" @reference="addArtifactReference" />
       <WordPane v-else-if="word" :project-id="currentProject.id" :doc-id="selectedArtifactId" @reference="addArtifactReference" />
-      <section v-else class="result">
+      <section v-else id="website-result" :key="currentProject.id" class="result">
         <header class="pane-head result-head">
           <div class="tabs" aria-label="结果视图">
             <button :aria-pressed="tab === 'preview'" @click="setTab('preview')"><Monitor :size="17" /> 预览</button>
             <button :aria-pressed="tab === 'source'" @click="setTab('source')"><Code2 :size="18" /> 源码</button>
             <button :aria-pressed="tab === 'data'" @click="setTab('data')"><Database :size="16" /> 数据表</button>
           </div>
-          <div v-if="tab === 'preview'" class="preview-actions">
+          <div v-show="tab === 'preview'" class="preview-actions">
             <span class="status" :class="currentProject.draftRevision ? 'starting' : currentProject.preview"><i></i>{{ starting ? '处理中' : currentProject.revision || currentProject.draftRevision || currentProject.hasSavedDraft ? stateLabel(currentProject) : '未生成' }}</span>
+            <a v-if="currentProject.revision || currentProject.draftRevision || currentProject.hasSavedDraft"
+              class="independent-preview" :href="'./preview/' + currentProject.id + (currentProject.draftRevision || !currentProject.revision ? '?draft=1' : '')"
+              target="_blank" rel="noopener noreferrer"><ExternalLink :size="15" /> 独立预览</a>
             <button v-if="currentProject.revision" type="button" @click="manageShare('open')"><Link2 :size="16" /> 分享预览</button>
-            <button v-if="currentProject.hasSavedDraft && !currentProject.draftRevision" type="button" :disabled="starting" @click="startPreview('draft')"><Play :size="15" /> 预览候选</button>
-            <template v-if="currentProject.preview === 'running' || currentProject.draftRevision">
-              <button class="icon" type="button" title="刷新预览" aria-label="刷新预览" @click="loadPreview"><RotateCw :size="16" /></button>
+            <template v-if="activePreviewRevision">
+              <button class="icon" type="button" aria-label="刷新预览" title="刷新预览" @click="loadPreview"><RotateCw :size="16" /></button>
               <button class="quiet" type="button" :disabled="starting" @click="stopPreview()"><Square :size="14" /> 停止</button>
             </template>
-            <button v-else-if="currentProject.revision" type="button" :disabled="starting" @click="startPreview()"><Play :size="15" /> 启动预览</button>
+            <button v-if="currentProject.hasSavedDraft && !currentProject.draftRevision"
+              type="button" :disabled="starting" @click="startPreview(true)"><Play :size="15" /> 预览候选</button>
           </div>
-          <span v-else-if="tab === 'source' && source" class="source-label"><LockKeyhole :size="14" /> 只读 · 版本 {{ source.version }}</span>
-          <span v-else-if="tab === 'data' && currentProject.revision" class="source-label"><LockKeyhole :size="14" /> 正式数据 · 只读</span>
+          <span v-if="source" v-show="tab === 'source'" class="source-label"><LockKeyhole :size="14" /> 只读 · 版本 {{ source.version }}</span>
+          <span v-if="currentProject.revision" v-show="tab === 'data'" class="source-label"><LockKeyhole :size="14" /> 正式数据 · 只读</span>
         </header>
-        <div v-if="tab === 'preview'" class="result-stage">
+        <div v-show="tab === 'preview'" class="result-stage">
           <p v-if="previewError" class="error notice" role="alert">{{ previewError }}</p>
-          <PreviewFrame v-if="preview" :key="previewReload" :request-path="'projects/' + currentProject.id + '/preview/request'" :value="preview"
-            @expired="refreshWorkspace" @reference="addArtifactReference" />
+          <PreviewFrame v-if="preview" :src="preview.previewUrl" :revision="preview.revision"
+            @reference="addArtifactReference" />
           <div v-else class="empty-preview">
             <span class="large-icon"><Monitor :size="27" /></span>
-            <h2>{{ starting ? '正在准备预览' : currentProject.revision ? '预览已停止' : currentProject.hasSavedDraft ? '候选版本已保存' : running ? '正在生成首版' : '还没有预览' }}</h2>
-            <p>{{ currentProject.revision ? '启动后可以在这里试用网站。' : currentProject.hasSavedDraft ? '可打开已保存的候选版本查看进度。' : running ? '首个候选版本启动后会显示在这里。' : '生成首版后可以在这里试用网站。' }}</p>
-            <button v-if="currentProject.revision && !starting" @click="startPreview()"><Play :size="16" /> 启动预览</button>
+            <h2>{{ previewError ? '预览暂不可用' : starting || activePreviewRevision || currentProject.preview === 'starting' ? '正在准备预览' : currentProject.revision ? '预览已停止' : running ? '正在生成首版' : '还没有预览' }}</h2>
+            <button v-if="currentProject.revision && !activePreviewRevision" class="primary" type="button"
+              :disabled="starting || currentProject.preview === 'starting'" @click="startPreview()"><Play :size="16" /> 启动预览</button>
           </div>
         </div>
-        <ProjectDataPane v-else-if="tab === 'data'" :key="currentProject.id" :project-id="currentProject.id" :revision="currentProject.revision" />
-        <div v-else-if="source" class="source-stage">
+        <ProjectDataPane v-if="dataOpened" v-show="tab === 'data'" :project-id="currentProject.id" :revision="currentProject.revision" />
+        <div v-if="source && fileNames.length" v-show="tab === 'source'" class="source-stage">
           <nav aria-label="项目文件">
             <span class="source-nav-label">文件</span>
-            <SourceFileTree :key="currentProject.id" :files="fileNames" :selected="sourceFile" @select="sourceFile = $event" />
+            <SourceFileTree :files="fileNames" :file-sizes="fileSizes" :selected="sourceFile" @select="sourceFile = $event" />
           </nav>
           <section class="source-editor" aria-label="源码查看器">
             <header class="source-file-heading">
               <ImageIcon v-if="previewImage" :size="15" aria-hidden="true" />
               <FileCode2 v-else :size="15" aria-hidden="true" />
               <span>{{ sourceFile }}</span>
+              <span v-if="fileSizes[sourceFile]" class="source-file-size">· {{ fileSizes[sourceFile] }}</span>
             </header>
-            <div v-if="previewImage && binaryFileUrl" class="source-image-pane">
+            <div v-if="material" class="source-file-meta">
+              <span>Agent 资料</span>
+              <a :href="materialDownloadUrl" :download="sourceDownloadName">下载文件</a>
+            </div>
+            <p v-if="materialError" class="error notice" role="alert">{{ materialError }}</p>
+            <div v-else-if="material && (!material.text || materialText === null)" class="source-file-meta">
+              <span>{{ material.text ? '正在读取资料…' : '下载查看文件内容' }}</span>
+            </div>
+            <div v-else-if="previewImage && binaryFileUrl" class="source-image-pane">
               <div class="source-file-meta">
                 <span>{{ binaryFile?.mime }} · {{ formatFileSize(binaryFile?.bytes ?? 0) }}</span>
                 <a :href="binaryFileUrl" :download="sourceDownloadName">下载文件</a>
@@ -1065,8 +1084,8 @@ onUnmounted(() => {
             </div>
           </section>
         </div>
-        <div v-else class="empty-preview">
-          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ currentProject.revision ? '正在读取源码' : '还没有源码' }}</h2>
+        <div v-else v-show="tab === 'source'" class="empty-preview">
+          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ source ? '还没有文件' : '正在读取文件' }}</h2>
         </div>
       </section>
     </main>

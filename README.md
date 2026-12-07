@@ -97,7 +97,7 @@ flowchart TD
 - `deploy/` 包含 Linux 部署使用的 systemd 服务、容器镜像和沙箱启动器配置。
 - `test/` 包含生成流程、API、预览和调研报告测试。
 
-建站 Agent 用 DSH 风格的浏览器工具操作项目预览，通过快照、点击结果和截图复查页面。[浏览器工具用法](docs/web-agent-design.md#浏览器工具)
+建站 Agent 用 `browser_operate` 逐步操作页面，用 `run_command` 的 `checks` 独立运行断言。[浏览器工具用法](server/browser-operation.md)
 
 需要 Node.js 24.15.0 或更高版本。将 `.env.example` 复制为 `.env` 并配置 `DEEPSEEK_API_KEY` 后运行以下命令。Word 和 PPT 的排版检查及导出需要 Chrome 或 Chromium，可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指定可执行文件。
 

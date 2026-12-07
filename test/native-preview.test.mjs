@@ -67,6 +67,60 @@ async function startPreviewFixture(app, root, origin, projectFiles) {
   return { cookie, project, url };
 }
 
+test('saved previews and Agent workspaces load the same private backend modules', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'builder-modular-backend-'));
+  const origin = 'http://127.0.0.1:3111';
+  const app = await createApp({ data: root, origin, previewOrigin: 'http://preview.localhost:3112' });
+  t.after(async () => {
+    await app.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  });
+  const entry = 'export { setup, handle } from "./backend/routes.js";';
+  const source = 'export const table = "rows";';
+  const projectFiles = {
+    'index.html': '<h1>Modular backend</h1>',
+    'server.js': entry,
+    'backend/routes.js': 'import { table } from "./data/table.mjs";' +
+      'import content from "./资料/原文.txt"; import metadata from "./资料/索引.json";' +
+      'export function setup() { db.insert(table, { name: "initial" }); }' +
+      'export function handle({ path }) { return { status: 200, body: path.endsWith("/book") ? { content, metadata } : db.list(table) }; }',
+    'backend/data/table.mjs': source,
+    'backend/资料/原文.txt': '工程手册原文',
+    'backend/资料/索引.json': '{"chapters":3}',
+  };
+  const { cookie, url } = await startPreviewFixture(app, root, origin, projectFiles);
+  const preview = await app.inject({ url: url + '?frame=1', headers: { cookie } });
+  const host = new URL(preview.json().previewUrl).host;
+  const pageRequest = path => app.nativePreview.inject({ url: path, headers: { host } });
+  assert.equal((await pageRequest('/api/rows')).statusCode, 200);
+  assert.deepEqual((await pageRequest('/api/rows')).json(), []);
+  assert.deepEqual((await pageRequest('/api/book')).json(), { content: '工程手册原文', metadata: { chapters: 3 } });
+  assert.equal((await pageRequest('/backend/routes.js')).statusCode, 404);
+  assert.equal((await pageRequest(encodeURI('/backend/资料/原文.txt'))).statusCode, 404);
+
+  const workspace = await createCandidateWorkspace({ files: projectFiles });
+  t.after(() => workspace.close());
+  const rows = async () => {
+    const response = await fetch(workspace.url + '/api/rows');
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  assert.equal((await rows())[0].name, 'initial');
+  assert.equal((await workspace.checkBackend()).status, 'passed');
+  assert.deepEqual(await (await fetch(workspace.url + '/api/book')).json(), { content: '工程手册原文', metadata: { chapters: 3 } });
+  assert.equal((await fetch(workspace.url + '/backend/data/table.mjs')).status, 404);
+  assert.equal((await workspace.snapshot()).files['backend/data/table.mjs'], source);
+
+  await workspace.applySource({ changes: { 'backend/data/table.mjs': 'export const table = "newRows";' } });
+  assert.deepEqual(await rows(), []);
+  assert.equal((await workspace.snapshot()).files['server.js'], entry);
+  await assert.rejects(workspace.applySource({ changes: { 'backend/data/table.mjs': null } }), /找不到后端模块/);
+  await assert.rejects(workspace.applySource({
+    changes: { 'backend/data/table.mjs': 'export { table } from "node:fs";' },
+  }), /仅支持静态导入 backend\//);
+  assert.deepEqual(await rows(), []);
+});
+
 test('native preview shows the first screen before a slow background and serves only requested assets and project APIs', {
   skip: !chrome, timeout: 30000,
 }, async t => {
@@ -112,12 +166,10 @@ test('native preview shows the first screen before a slow background and serves 
     method: 'POST', url: '/api/projects/' + project + '/share', headers: { origin, cookie }, payload: {},
   });
   assert.equal(createdShare.statusCode, 201, createdShare.body);
-  const shareToken = new URL(createdShare.json().share.url).searchParams.get('share');
-  const shared = await app.inject({ url: '/api/shares/' + shareToken + '?frame=1' });
-  assert.equal(shared.statusCode, 200, shared.body);
-  assert.equal(new URL(shared.json().previewUrl).pathname, '/index.html');
+  const shared = new URL(createdShare.json().share.url);
+  assert.equal(shared.pathname, '/index.html');
   const sharedEntry = await app.nativePreview.inject({
-    url: '/index.html', headers: { host: new URL(shared.json().previewUrl).host },
+    url: '/index.html', headers: { host: shared.host },
   });
   assert.equal(sharedEntry.statusCode, 200, sharedEntry.body);
 
@@ -157,19 +209,22 @@ test('native preview shows the first screen before a slow background and serves 
   } finally { releaseBackground.resolve(); }
 });
 
-test('same-origin workbench preview keeps the sandbox and API across native document navigation', {
-  skip: !chrome || !existsSync(join(assets, 'index.html')), timeout: 30000,
+test('standalone share links open directly and survive restart until revoked', {
+  skip: !chrome || !existsSync(join(assets, 'index.html')), timeout: 55000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'builder-same-origin-preview-'));
   const origin = 'http://127.0.0.1:' + await localPort();
-  const app = await createApp({ data: root, origin, assets });
-  const browser = await chromium.launch({ executablePath: chrome });
+  const previewPort = await localPort();
+  const config = { data: root, origin, assets, previewOrigin: 'http://preview.localhost:' + previewPort };
+  let app = await createApp(config);
+  const browser = await chromium.launch({ executablePath: chrome, args: ['--no-proxy-server', '--host-resolver-rules=MAP *.preview.localhost 127.0.0.1'] });
   t.after(async () => {
     await browser.close();
     await app.close();
     await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   });
   await app.listen({ host: '127.0.0.1', port: Number(new URL(origin).port) });
+  await app.nativePreview.listen({ host: '127.0.0.1', port: previewPort });
   const projectFiles = {
     'index.html': '<h1>Same-origin fixture</h1><a href="/detail.html?id=a%2Bb#result">Open detail</a>' +
       '<script>localStorage.setItem("label", "saved");</script>',
@@ -177,11 +232,10 @@ test('same-origin workbench preview keeps the sandbox and API across native docu
       '<button>Continue</button><script type="module" src="js/detail.js"></script>',
     'css/detail.css': '#result { color: rgb(1, 2, 3); }',
     'js/detail.js': `
-      let isolated = false;
-      try { parent.document.body; } catch { isolated = true; }
+      const standalone = window.top === window && !location.hostname.endsWith("127.0.0.1");
       document.querySelector('h1').textContent =
-        [new URLSearchParams(location.search).get('id'), localStorage.getItem('label'), isolated].join('|');
-      const response = await fetch('/api/rows', {method:'POST', body:JSON.stringify({name:'bridge works'})});
+        [new URLSearchParams(location.search).get('id'), localStorage.getItem('label'), standalone].join('|');
+      const response = await fetch('/api/rows', {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'standalone works'})});
       document.querySelector('output').textContent = (await response.json())[0].name;
       document.querySelector('button').onclick = () => previewLocation.navigate('/last.html');
     `,
@@ -192,27 +246,65 @@ test('same-origin workbench preview keeps the sandbox and API across native docu
   };
   const { cookie, project } = await startPreviewFixture(app, root, origin, projectFiles);
   const page = await browser.newPage();
+  page.setDefaultTimeout(6500);
   await page.context().addCookies([{ name: 'builder_session', value: cookie.slice(cookie.indexOf('=') + 1), url: origin }]);
-  await page.goto(origin + '/?project=' + project);
-  const iframe = page.locator('iframe[title="\u9879\u76ee\u79c1\u6709\u9884\u89c8"]');
-  const frame = iframe.contentFrame();
-  await frame.getByRole('heading', { name: 'Same-origin fixture' }).waitFor();
-  const original = await (await iframe.elementHandle()).contentFrame();
-  assert.equal(await iframe.getAttribute('sandbox'), 'allow-scripts allow-forms');
-  await frame.getByRole('link', { name: 'Open detail' }).click();
-  const detail = frame.getByRole('heading', { name: 'a+b|saved|true', exact: true });
+  const ownerLink = '/preview/' + project;
+  const stopped = await app.inject({ method: 'POST', url: '/api/projects/' + project + '/preview/stop',
+    headers: { origin, cookie }, payload: {} });
+  assert.equal(stopped.statusCode, 200, stopped.body);
+  assert.equal((await app.inject({ url: ownerLink })).statusCode, 401);
+  assert.equal((await app.inject({ url: ownerLink, headers: { cookie, 'sec-fetch-site': 'cross-site' } })).statusCode, 403);
+  const response = await page.goto(origin + ownerLink);
+  assert.equal(response.status(), 200);
+  assert.match(page.url(), /\.preview\.localhost:/);
+  assert.match(response.headers()['content-security-policy'], /frame-ancestors 'none'/);
+  assert.equal(await page.locator('iframe').count(), 0);
+  await page.getByRole('link', { name: 'Open detail' }).click();
+  const detail = page.getByRole('heading', { name: 'a+b|saved|true', exact: true });
   await detail.waitFor();
   assert.equal(await detail.evaluate(heading => getComputedStyle(heading).color), 'rgb(1, 2, 3)');
-  assert.match(original.url(), /detail\.html\?id=a%2Bb#result$/);
-  await frame.getByText('bridge works', { exact: true }).waitFor();
-  await frame.getByRole('button', { name: 'Continue' }).click();
-  await frame.getByRole('heading', { name: 'Last document' }).waitFor();
-  await frame.getByText('bridge works', { exact: true }).waitFor();
-  assert.equal(await (await iframe.elementHandle()).contentFrame(), original);
-  assert.match(original.url(), /last\.html$/);
-  const direct = await browser.newPage();
-  await direct.goto(original.url());
-  assert.equal(await direct.evaluate(() => window.origin), 'null');
+  assert.match(page.url(), /detail\.html\?id=a%2Bb#result$/);
+  await page.getByText('standalone works', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByRole('heading', { name: 'Last document' }).waitFor();
+  await page.getByText('standalone works', { exact: true }).waitFor();
+
+  const created = await app.inject({ method: 'POST', url: '/api/projects/' + project + '/share',
+    headers: { origin, cookie }, payload: {} });
+  assert.equal(created.statusCode, 201, created.body);
+  const share = new URL(created.json().share.url);
+  const shareStatus = await app.inject({ url: '/api/projects/' + project + '/share', headers: { cookie } });
+  assert.equal(shareStatus.json().share.url, share.href);
+  const store = openStore(root);
+  let legacy;
+  try {
+    const row = store.get('SELECT shares.*, projects.user_id FROM shares JOIN projects ON projects.id = shares.project_id WHERE project_id = ?', project);
+    legacy = '/?share=' + encodeURIComponent(store.decrypt(row));
+  } finally { store.db.close(); }
+  const redirect = await app.inject({ url: legacy });
+  assert.equal(redirect.statusCode, 302);
+  assert.equal(redirect.headers.location, share.href);
+  assert.equal(redirect.headers['cache-control'], 'no-store');
+  const guest = await browser.newPage();
+  guest.setDefaultTimeout(6500);
+  const direct = await guest.goto(share.href);
+  assert.equal(direct.status(), 200);
+  assert.equal(direct.request().redirectedFrom(), null);
+  await guest.getByRole('heading', { name: 'Same-origin fixture', exact: true }).waitFor();
+  assert.equal(await guest.locator('iframe').count(), 0);
+  assert.equal(new URL(guest.url()).hostname.endsWith('.preview.localhost'), true);
+  await guest.getByRole('link', { name: 'Open detail' }).click();
+  await guest.getByText('standalone works', { exact: true }).waitFor();
+  await app.close();
+  app = await createApp(config);
+  await app.listen({ host: '127.0.0.1', port: Number(new URL(origin).port) });
+  await app.nativePreview.listen({ host: '127.0.0.1', port: previewPort });
+  assert.equal((await guest.goto(share.href)).status(), 200);
+  await guest.getByRole('link', { name: 'Open detail' }).click();
+  await guest.getByText('standalone works', { exact: true }).waitFor();
+  await app.inject({ method: 'DELETE', url: '/api/projects/' + project + '/share', headers: { origin, cookie } });
+  assert.equal((await guest.reload()).status(), 404);
+  assert.equal((await app.inject({ url: legacy })).statusCode, 404);
 });
 
 test('Chromium acceptance rejects a target background it cannot decode before screenshot', {

@@ -21,6 +21,7 @@ import { chromium } from "playwright-core";
 import { previewContentPolicy, previewFileType, previewPage } from "./native-preview.mjs";
 import { stopChromium } from "./candidate-chromium.mjs";
 import { Guest } from "./preview.mjs";
+import { buildProjectBackend } from "./project-backend.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import {
   applySourceEdits,
@@ -30,9 +31,8 @@ import {
   validateSourceEditShape,
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
-import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
-  maxWorkspaceImagesPerCall, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
-import { describeProjectFiles, globWorkspaceFiles, grepWorkspaceFiles, measureWorkspaceFiles, readWorkspaceFile, readWorkspaceFiles, validateWorkspaceFileCall, workspaceFileChanges } from './workspace-file-tools.mjs';
+import { isBackendPath, isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
+  maxBackendBundleBytes, maxWorkspaceImagesPerCall, projectDirectoryPath, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
@@ -90,8 +90,11 @@ async function readProjectFile(root, name) {
   }
 }
 
-async function* projectPaths(root, { bounded = false, includeBackend = false } = {}) {
-  async function* walk(prefix, depth) {
+async function collectFiles(root, { bounded = false, includeBackend = false } = {}) {
+  const files = Object.create(null);
+  let size = 0;
+  let count = 0;
+  async function walk(prefix, depth) {
     for (const entry of await readdir(join(root, prefix), {
       withFileTypes: true,
     })) {
@@ -101,32 +104,29 @@ async function* projectPaths(root, { bounded = false, includeBackend = false } =
       if (
         entry.isDirectory() &&
         depth < 3 &&
-        /^[a-z0-9_-]{1,32}$/i.test(entry.name)
+        projectDirectoryPath.test(name)
       )
-        yield* walk(name + "/", depth + 1);
+        await walk(name + "/", depth + 1);
       else if (
         entry.isFile() &&
-        (includeBackend || name !== "server.js") &&
+        (includeBackend || !isBackendPath(name)) &&
         projectPath.test(name)
       ) {
-        yield name;
+        const source = await readProjectFile(root, name);
+        if (source !== null) {
+          if (
+            bounded &&
+            (++count > maxWorkspaceFiles ||
+              (size += projectFileSize(source)) > maxWorkspaceSourceBytes)
+          ) {
+            throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
+          }
+          files[name] = source;
+        }
       }
     }
   }
-  yield* walk("", 0);
-}
-
-async function publicFiles(root, { bounded = false } = {}) {
-  const files = Object.create(null);
-  let size = 0;
-  let count = 0;
-  for await (const name of projectPaths(root, { bounded })) {
-    const source = await readProjectFile(root, name);
-    if (source === null) continue;
-    if (bounded && (++count > maxWorkspaceFiles || (size += projectFileSize(source)) > maxWorkspaceSourceBytes))
-      throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
-    files[name] = source;
-  }
+  await walk("", 0);
   return files;
 }
 
@@ -344,46 +344,19 @@ export async function createCandidateWorkspace(
   const errors = [];
   const api = [];
   let loaded;
+  let builtBackend;
   let queue = Promise.resolve();
+  function enqueue(work) {
+    const job = queue.then(work);
+    queue = job.catch(() => {});
+    return job;
+  }
   async function snapshotFiles() {
-    const files = await publicFiles(root, { bounded: true });
-    const backend = await readProjectFile(root, "server.js");
-    if (backend !== null) files["server.js"] = backend;
+    const files = await collectFiles(root, { bounded: true, includeBackend: true });
     if (!workspaceSnapshotFits(files)) {
       throw new Error("项目源码快照超出 256 个文件或 12 MB 的限制。");
     }
     return files;
-  }
-  function commitSource(inputForSnapshot, reportChanges = false) {
-    const job = queue.then(async () => {
-      const previous = await snapshotFiles();
-      const { input, downloads } = await inputForSnapshot(previous);
-      const diff = applySourceEdits(previous, input, downloads);
-      if (!setupBackend && typeof diff['server.js'] === 'string') {
-        await guest.send({ type: 'check', source: diff['server.js'] }, 7000);
-      }
-      const written = [];
-      try {
-        const entries = Object.entries(diff);
-        // Delete first so case-only moves work on both Windows and Linux.
-        for (const [name, value] of [...entries.filter(([, value]) => value === null), ...entries.filter(([, value]) => value !== null)]) {
-          await writeProjectFile(root, name, value);
-          written.push(name);
-        }
-        if (Object.hasOwn(diff, 'server.js')) await loadBackend();
-      } catch (error) {
-        for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
-        throw error;
-      }
-      return { status: 'passed', files: written, ...(reportChanges && {
-        changes: written.map(path => ({
-          path,
-          action: diff[path] === null ? 'deleted' : Object.hasOwn(previous, path) ? 'modified' : 'added'
-        }))
-      }) };
-    });
-    queue = job.catch(() => {});
-    return job;
   }
   async function close() {
     if (env) await stopChromium(env.CDP).catch(() => {});
@@ -400,11 +373,18 @@ export async function createCandidateWorkspace(
       retryDelay: 150,
     });
   }
+  async function compileBackend() {
+    builtBackend = await buildProjectBackend(path => readProjectFile(root, path), builtBackend);
+    return builtBackend.source;
+  }
+  function backendSize() {
+    return { bytes: Buffer.byteLength(builtBackend.source), limitBytes: maxBackendBundleBytes };
+  }
   async function loadBackend() {
-    const source = await readProjectFile(root, "server.js");
-    if (source === null) throw new Error("缺少 server.js。");
-    if (loaded === source) return;
+    let source;
     try {
+      source = await compileBackend();
+      if (loaded === source) return;
       await guest.send({ type: "load", source, setup: setupBackend }, 7000);
     } catch (error) {
       error.code = "BACKEND_START_FAILED";
@@ -417,11 +397,10 @@ export async function createCandidateWorkspace(
   }
   async function dispatch(value) {
     const input = previewInput(value);
-    const job = queue.then(async () => {
+    const job = enqueue(async () => {
       await loadBackend();
       return guest.send({ type: "request", input });
     });
-    queue = job.catch(() => {});
     const result = await job.catch((error) => {
       if (errors.length < 5)
         errors.push("Backend request failed: " + error.message.slice(0, 260));
@@ -471,7 +450,7 @@ export async function createCandidateWorkspace(
       return res.end(JSON.stringify(body));
     }
     const name = decodeURIComponent(address.pathname.slice(1)) || 'index.html';
-    if (['GET', 'HEAD'].includes(req.method) && projectPath.test(name) && name.toLowerCase() !== 'server.js') {
+    if (['GET', 'HEAD'].includes(req.method) && projectPath.test(name) && !isBackendPath(name)) {
       const asset = await readProjectFile(root, name);
       if (asset !== null) {
         res.setHeader('Content-Type', previewFileType(name));
@@ -504,7 +483,7 @@ export async function createCandidateWorkspace(
     }
     if (persistentDirectory && (setup || !(await lstat(nativeFiles).catch(error => { if (error.code !== 'ENOENT') throw error; })))) {
       if (!setup) {
-        for (const [name, bytes] of Object.entries(await publicFiles(root, { bounded: true }))) {
+        for (const [name, bytes] of Object.entries(await collectFiles(root, { bounded: true }))) {
           if (!legacyBitmapPath.test(name) || !isBinaryFile(bytes)) continue;
           const decoded = legacyBitmapBytes(name, bytes.toString('latin1'));
           if (decoded) await writeProjectFile(root, name, decoded);
@@ -616,72 +595,66 @@ export async function createCandidateWorkspace(
         browserControl: env.BROWSER_CTL,
       }),
       async writeFiles(next) {
-        if (!next || typeof next !== "object" || Array.isArray(next))
-          throw new Error("候选文件格式错误。");
-        const keep = new Set();
-        for (const [name, content] of Object.entries(next)) {
-          if (!projectPath.test(name) || !(typeof content === "string" || isBinaryFile(content)))
+        return enqueue(async () => {
+          if (!next || typeof next !== "object" || Array.isArray(next))
             throw new Error("候选文件格式错误。");
-          keep.add(name);
-          await writeProjectFile(root, name, legacyBitmapBytes(name, content) ?? content);
-        }
-        async function prune(prefix, depth) {
-          for (const entry of await readdir(join(root, prefix), {
-            withFileTypes: true,
-          })) {
-            const name = prefix + entry.name;
-            if (entry.isSymbolicLink() && projectPath.test(name))
-              throw new Error("源码路径不能是符号链接。");
-            if (
-              entry.isDirectory() &&
-              depth < 3 &&
-              /^[a-z0-9_-]{1,32}$/i.test(entry.name)
-            )
-              await prune(name + "/", depth + 1);
-            else if (
-              entry.isFile() &&
-              projectPath.test(name) &&
-              !keep.has(name)
-            )
-              await rm(join(root, name));
+          const keep = new Set();
+          for (const [name, content] of Object.entries(next)) {
+            if (!projectPath.test(name) || !(typeof content === "string" || isBinaryFile(content)))
+              throw new Error("候选文件格式错误。");
+            keep.add(name);
+            await writeProjectFile(root, name, legacyBitmapBytes(name, content) ?? content);
           }
-        }
-        await prune("", 0);
-        if (next["server.js"] !== undefined) await loadBackend();
+          async function prune(prefix, depth) {
+            for (const entry of await readdir(join(root, prefix), {
+              withFileTypes: true,
+            })) {
+              const name = prefix + entry.name;
+              if (entry.isSymbolicLink() && projectPath.test(name))
+                throw new Error("源码路径不能是符号链接。");
+              if (
+                entry.isDirectory() &&
+                depth < 3 &&
+                /^[a-z0-9_-]{1,32}$/i.test(entry.name)
+              )
+                await prune(name + "/", depth + 1);
+              else if (
+                entry.isFile() &&
+                projectPath.test(name) &&
+                !keep.has(name)
+              )
+                await rm(join(root, name));
+            }
+          }
+          await prune("", 0);
+          if (next["server.js"] !== undefined) await loadBackend();
+        });
       },
       async applySource(input) {
         validateSourceEditShape(input);
-        return commitSource(async () => {
-          const attempts = await Promise.allSettled((input.downloads ?? []).map(downloadProjectFile));
-          const errors = attempts.filter(result => result.status === 'rejected');
-          if (errors.length) throw new Error(errors.map(result => result.reason.message).join('\n') + '\n本批未写入。');
-          return { input, downloads: new Map(attempts.map(result => result.value)) };
-        });
-      },
-      async fileTool(name, args) {
-        if (name === 'read') {
-          const { paths, file_path, ...range } = validateWorkspaceFileCall(name, args);
-          return paths
-            ? readWorkspaceFiles(paths, path => readProjectFile(root, path), range)
-            : readWorkspaceFile(await readProjectFile(root, file_path), { file_path, ...range });
-        }
-        validateWorkspaceFileCall(name, args);
-        if (name === 'glob' || name === 'grep' || name === 'get_project_files') {
-          const paths = [];
-          for await (const path of projectPaths(root, { bounded: true, includeBackend: true })) {
-            if (paths.length >= maxWorkspaceFiles) throw new Error('项目文件超过 256 个。');
-            paths.push(path);
+        const attempts = await Promise.allSettled((input.downloads ?? []).map(downloadProjectFile));
+        const errors = attempts.filter(result => result.status === "rejected");
+        if (errors.length) throw new Error(errors.map(result => result.reason.message).join("\n") + "\n本批未写入。");
+        const downloads = new Map(attempts.map(result => result.value));
+        return enqueue(async () => {
+          const previous = await snapshotFiles();
+          const diff = applySourceEdits(previous, input, downloads);
+          const backendChanged = Object.keys(diff).some(isBackendPath);
+          const written = [];
+          try {
+            const entries = Object.entries(diff);
+            // Delete first so case-only moves work on both Windows and Linux.
+            for (const [name, value] of [...entries.filter(([, value]) => value === null), ...entries.filter(([, value]) => value !== null)]) {
+              await writeProjectFile(root, name, value);
+              written.push(name);
+            }
+            if (backendChanged) await loadBackend();
+          } catch (error) {
+            for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
+            throw error;
           }
-          paths.sort();
-          if (name === 'grep') return grepWorkspaceFiles(paths, path => readProjectFile(root, path), args);
-          const overview = name === 'get_project_files';
-          const measured = await measureWorkspaceFiles(paths, args, path => readProjectFile(root, path), {
-            withLines: overview, limit: overview ? Infinity : 100
-          });
-          if (name === 'glob') return globWorkspaceFiles(paths, args, measured.sizes);
-          return describeProjectFiles(measured.files);
-        }
-        return commitSource(files => ({ input: { changes: workspaceFileChanges(name, args, files) } }), true);
+          return { status: "passed", files: written, ...(backendChanged && { backendSize: backendSize() }) };
+        });
       },
       async readFiles(paths) {
         if (!Array.isArray(paths) || !paths.length || paths.length > 256)
@@ -706,14 +679,12 @@ export async function createCandidateWorkspace(
           allFiles: snapshotFiles,
         });
       },
-      async checkBackend(source) {
-        const job = queue.then(() =>
-          guest.send({ type: "check", source }, 7000),
-        );
-        queue = job.catch(() => {});
+      async checkBackend() {
         try {
-          await job;
-          return { status: "passed" };
+          return await enqueue(async () => {
+            await guest.send({ type: "check", source: await compileBackend() }, 7000);
+            return { status: "passed", backendSize: backendSize() };
+          });
         } catch (error) {
           return { status: "failed", error: error.message };
         }
@@ -763,6 +734,16 @@ export async function createCandidateWorkspace(
           ? Math.min(Math.max(timeoutMs, 100), 60000)
           : 20000;
         return executeShell(command, root, env, limit);
+      },
+      runBrowserScript(runner, input) {
+        const windows = process.platform === "win32";
+        const child = spawn(process.execPath, ["-e", runner], {
+          cwd: root, env, detached: !windows, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+        });
+        const result = shellResult(child, windows, 20000);
+        child.stdin.on("error", () => {});
+        child.stdin.end(JSON.stringify(input));
+        return result;
       },
     };
   } catch (error) {

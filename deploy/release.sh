@@ -95,10 +95,15 @@ ln -s "$app/node_modules" "$stage/node_modules"
 "$runtime" -e 'import(process.argv[1])' "$stage/server/app.mjs"
 
 # Keep Chromium and its installed dependencies from the current image.
+mkdir -p "$stage/backend-dependencies/@esbuild"
+backend_platform=$("$runtime" -p 'process.platform + "-" + process.arch')
+cp -a -- "$app/node_modules/esbuild" "$app/node_modules/es-module-lexer" "$stage/backend-dependencies/"
+cp -a -- "$app/node_modules/@esbuild/$backend_platform" "$stage/backend-dependencies/@esbuild/"
 sudo -n docker image tag "$browser_image" "$previous_browser_image"
 sudo -n docker build --network=none --pull=false -t "$next_browser_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_browser_image
-COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/tool-json.mjs server/workspace-source.mjs server/workspace-file-tools.mjs server/workspace-grep.mjs server/workspace-patch.mjs server/workspace-wire.mjs server/project-files.mjs server/native-preview.mjs /runner/server/
+COPY backend-dependencies/ /runner/node_modules/
+COPY server/browser-runner.mjs server/candidate-workspace.mjs server/candidate-chromium.mjs server/generation-browser.mjs server/guest.mjs server/preview.mjs server/preview-requests.mjs server/models.mjs server/deepseek-tools.mjs server/tool-json.mjs server/workspace-source.mjs server/workspace-wire.mjs server/project-files.mjs server/project-backend.mjs server/native-preview.mjs /runner/server/
 COPY src/preview-document.js /runner/src/
 RUN command -v git && command -v curl && install -d -o pwuser -g pwuser -m 0700 /task && touch /task/.volume
 DOCKERFILE
@@ -107,7 +112,7 @@ DOCKERFILE
 sudo -n docker image tag "$preview_image" "$previous_preview_image"
 sudo -n docker build --network=none --pull=false -t "$next_preview_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_preview_image
-COPY server/guest.mjs /runner/guest.mjs
+COPY server/guest.mjs server/project-files.mjs /runner/
 DOCKERFILE
 
 # Exercise the actual preview image with a backend above the old 24 KB limit.

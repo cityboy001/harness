@@ -5,7 +5,7 @@ import {
 } from 'lucide-vue-next';
 import { buildSourceTree, type SourceTreeNode } from './sourceFiles';
 
-const props = defineProps<{ files: string[]; selected: string }>();
+const props = defineProps<{ files: string[]; fileSizes: Record<string, string>; selected: string }>();
 const emit = defineEmits<{ select: [path: string] }>();
 
 interface SourceTreeRow {
@@ -103,12 +103,13 @@ function iconClass(row: SourceTreeRow) {
         role="treeitem"
         :aria-pressed="selected === row.path"
         :aria-label="row.path"
+        :title="row.path + ' · ' + fileSizes[row.path]"
         :style="{ paddingLeft: (row.depth * 16 + 8) + 'px' }"
         @click="emit('select', row.path)"
       >
         <span class="source-tree-spacer"></span>
         <component :is="iconFor(row)" :size="16" class="source-tree-icon" :class="iconClass(row)" />
-        <span class="source-tree-name" :title="row.path">{{ row.name }}</span>
+        <span class="source-tree-name">{{ row.name }}</span>
       </button>
     </template>
   </div>

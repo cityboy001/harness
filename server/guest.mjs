@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import { getQuickJS } from 'quickjs-emscripten';
+import { maxBackendBundleBytes } from './project-files.mjs';
 
 const engine = await getQuickJS();
 const database = new DatabaseSync(process.argv[2]);
@@ -182,7 +183,9 @@ for await (const line of lines) {
       if (command.type === 'load' || command.type === 'check') {
         if (typeof command.source !== 'string') throw new Error('server.js 源码必须是字符串。');
         const sourceBytes = Buffer.byteLength(command.source);
-        if (sourceBytes > 240000) throw new Error(`server.js 源码为 ${sourceBytes} 字节，超过项目 240000 字节上限。`);
+        if (sourceBytes > maxBackendBundleBytes) {
+          throw new Error(`后端打包产物为 ${sourceBytes} 字节，超过 ${maxBackendBundleBytes} 字节上限。长篇资料可独立保存并按需读取，避免将全文嵌入后端包。`);
+        }
         if (command.setup || command.type === 'check') evaluate(command.source);
         if (command.type === 'load') websiteSource = command.source;
         output = { ok: true };

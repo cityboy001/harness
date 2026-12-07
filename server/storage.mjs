@@ -57,6 +57,11 @@ export function openStore(root, encryptionKey) {
       revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
       path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (revision_id, path)
     );
+    CREATE TABLE IF NOT EXISTS project_agent_materials (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, content BLOB NOT NULL, fingerprint TEXT NOT NULL,
+      PRIMARY KEY (project_id, path)
+    );
     CREATE TABLE IF NOT EXISTS project_chats (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       title TEXT, created INTEGER NOT NULL, through_rowid INTEGER, summary TEXT
@@ -88,6 +93,10 @@ export function openStore(root, encryptionKey) {
     CREATE TABLE IF NOT EXISTS generation_runs (
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
       base_revision TEXT, draft_id TEXT, draft_files TEXT
+    );
+    CREATE TABLE IF NOT EXISTS web_agent_history (
+      message_id TEXT NOT NULL REFERENCES generation_runs(message_id) ON DELETE CASCADE,
+      sequence INTEGER NOT NULL, messages TEXT NOT NULL, PRIMARY KEY (message_id, sequence)
     );
     CREATE TABLE IF NOT EXISTS draft_binary_files (
       message_id TEXT NOT NULL REFERENCES generation_runs(message_id) ON DELETE CASCADE,
@@ -295,6 +304,12 @@ export function openStore(root, encryptionKey) {
       run('INSERT INTO revisions VALUES (?, ?, ?, ?)', id, project, version, reference);
     },
     readRevisionFiles: revisionFiles,
+    readAgentMaterials(projectId) {
+      return all('SELECT path, content, fingerprint FROM project_agent_materials WHERE project_id = ? ORDER BY path', projectId)
+        .map(({ path, content, fingerprint }) => ({
+          path, content: typeof content === 'string' ? content : Buffer.from(content), fingerprint
+        }));
+    },
     readDraftFiles: draftFiles,
     saveDraftFiles(messageId, draftId, files) {
       return this.transaction(() => {

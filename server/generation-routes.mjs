@@ -43,13 +43,13 @@ export function registerGenerationRoutes({
   attachmentParser, modelConfig, completeText, knowledgeBlobRoot, loadKnowledgeImage,
   knowledgeVectorStore, knowledgeEmbedder, knowledgeReranker, quota, ownedProject,
   projectChat, documentExists, savedDraft,
-  config, log, store, preview, completion,
-  openWebWorkspace, prefix, id, project, revision,
+  config, log, store, preview, completion, testBrowser, openPlaywright,
+  openWebWorkspace, prefix, id, project, revision, activeDraft,
   openProjectPreview, closeProjectPreview, startDraft,
 }) {
   const generateWebsite = createWebsiteGenerator({
-    config, log, store, preview, completion,
-    openWebWorkspace, prefix, id, project, revision,
+    config, log, store, preview, completion, testBrowser, openPlaywright,
+    openWebWorkspace, prefix, id, project, revision, activeDraft,
     openProjectPreview, closeProjectPreview, startDraft,
   });
   route("POST", "/projects/:id/generate", async (request, reply) => {
@@ -255,6 +255,14 @@ export function registerGenerationRoutes({
       );
     }
     const model = modelConfig(modelId, item.user_id);
+    const { thinking = true, reasoningEffort } = request.body ?? {};
+    if (typeof thinking !== "boolean")
+      throw new PublicError(422, "思考模式必须为开启或关闭。");
+    if (reasoningEffort !== undefined && !["low", "high", "max"].includes(reasoningEffort))
+      throw new PublicError(422, "思考强度须为低、高或最高。");
+    const websiteThinking = item.kind === "website" && isDeepSeek(model)
+      ? { thinking, ...(thinking && { reasoningEffort: reasoningEffort ?? "low" }) }
+      : undefined;
     const webKey = isDeepSeek(model) ? model.key : config.deepseekKey;
     const web = webKey ? deepSeekWebTools(webKey) : undefined;
     const search = config.searchWeb === undefined ? web?.search : config.searchWeb;
@@ -280,6 +288,7 @@ export function registerGenerationRoutes({
           startedAt,
           messageId,
         );
+        store.run("UPDATE agent_run_context SET context = json_remove(context, '$.failure') WHERE message_id = ?", messageId);
         store.run(
           "UPDATE projects SET updated = ? WHERE id = ?",
           Date.now(),
@@ -327,12 +336,12 @@ export function registerGenerationRoutes({
           chat,
         );
       }
-      if (modelId !== "demo" && item.kind === "website") {
+      if (item.kind === "website") {
         store.run(
           "INSERT INTO generation_runs (message_id, base_revision, checkpoint) VALUES (?, ?, ?)",
           messageId,
           item.active_revision,
-          JSON.stringify({ taskId: messageId }),
+          modelId === "demo" ? null : JSON.stringify({ taskId: messageId }),
         );
       }
       if (chat)
@@ -490,11 +499,20 @@ export function registerGenerationRoutes({
         };
         let ocrFallback;
         async function completeWithUsage(selected, messages, maxTokens, options) {
-          const result = await completion(selected, addUserContext(messages, userContext), maxTokens, options);
-          const inputTokens = result?.usage?.prompt_tokens;
+          const { websiteHistory, ...requestOptions } = options ?? {};
+          const result = await completion(selected, addUserContext(messages, userContext, { firstUser: websiteHistory }), maxTokens, {
+            ...requestOptions,
+            ...(websiteHistory && { contextDate: resume?.created ?? startedAt }),
+          });
+          const usage = result?.usage;
+          const inputTokens = usage?.prompt_tokens;
           if (!signal.aborted && Number.isSafeInteger(inputTokens) && inputTokens >= 0) {
+            const cacheHitTokens = usage.prompt_cache_hit_tokens;
+            const cacheMissTokens = usage.prompt_cache_miss_tokens;
+            const hasCacheUsage = isDeepSeek(selected) && Number.isSafeInteger(cacheHitTokens) && cacheHitTokens >= 0 &&
+              Number.isSafeInteger(cacheMissTokens) && cacheMissTokens >= 0 && cacheHitTokens + cacheMissTokens === inputTokens;
             store.run("UPDATE messages SET context_usage = ? WHERE id = ? AND state = 'running'",
-              JSON.stringify({ model: selected.model, inputTokens }), messageId);
+              JSON.stringify({ model: selected.model, inputTokens, ...(hasCacheUsage && { cacheHitTokens, cacheMissTokens }) }), messageId);
             notify();
           }
           return result;
@@ -505,6 +523,7 @@ export function registerGenerationRoutes({
           maxTokens,
           options,
         ) => {
+          if (websiteThinking) options = { ...options, ...websiteThinking };
           if (ocrFallback) await ocrFallback;
           try {
             return await completeWithUsage(selected, messages, maxTokens, options);

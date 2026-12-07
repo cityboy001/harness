@@ -5,7 +5,7 @@ import { join } from "node:path";
 import Fastify, { LogController } from "fastify";
 import { registerAgentTraceRoutes } from "./agent-trace-routes.mjs";
 import { registerAttachmentRoutes } from "./attachments.mjs";
-import { makeWebWorkspace } from "./browser-tester.mjs";
+import { makeBrowserSession, makeBrowserTester, makeWebWorkspace } from "./browser-tester.mjs";
 import { makeDocumentParser } from "./document-parser.mjs";
 import { registerGeneratedFileRoutes } from "./generated-file-routes.mjs";
 import { registerGenerationRoutes } from "./generation-routes.mjs";
@@ -18,7 +18,7 @@ import { chatCompletion, PublicError, retryModelCompletion } from "./models.mjs"
 import { closePptBrowser } from "./ppt-browser.mjs";
 import { makeNativePreview } from "./native-preview.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
-import { describeProjectFiles, projectFileMime, projectFilePath } from "./project-files.mjs";
+import { describeProjectFiles, isAgentMaterialPath, isPrivateProjectPath, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import { makePreviewAccess, sendPreviewSiteFile } from "./preview-site.mjs";
 import { makePreviews } from "./preview.mjs";
@@ -65,7 +65,8 @@ export async function createApp(config) {
     logController: new LogController({ disableRequestLogging: true }),
   });
   const store = openStore(config.data, config.encryptionKey);
-  const nativePreview = config.previewOrigin && makeNativePreview(config.previewOrigin, config.origin);
+  const nativePreview = config.previewOrigin && makeNativePreview(config.previewOrigin, config.origin, accessToken =>
+    sharePreviewSession(accessToken, publicShare(accessToken), true));
   if (nativePreview) {
     app.decorate("nativePreview", nativePreview.server);
     app.addHook("onClose", () => nativePreview.server.close());
@@ -73,7 +74,7 @@ export async function createApp(config) {
   const workspaceEvents = makeWorkspaceEvents(app.log);
   const preview = makePreviews(join(config.data, "previews"), {
     launcher: config.launcher,
-    readBackend: revision => store.readProjectFile(revision, 'server.js'),
+    readBackend: (revision, path) => store.readPreviewFile(revision, path),
     max: config.maxPreviews ?? 2,
     idleMs: config.idleMs ?? 900000,
     log: app.log,
@@ -90,7 +91,7 @@ export async function createApp(config) {
   });
   const sharedPreview = makePreviews(join(config.data, "previews"), {
     launcher: config.launcher,
-    readBackend: revision => store.readProjectFile(revision, 'server.js'),
+    readBackend: (revision, path) => store.readPreviewFile(revision, path),
     max: config.maxSharedPreviews ?? 2,
     idleMs: config.idleMs ?? 900000,
     log: app.log,
@@ -129,6 +130,10 @@ export async function createApp(config) {
     model: config.rerankModel,
     request: config.rerankFetch,
   });
+  const testBrowser =
+    config.testBrowser ?? makeBrowserTester(config.browserLauncher);
+  const openPlaywright =
+    config.openPlaywright ?? makeBrowserSession(config.browserLauncher);
   const openWebWorkspace =
     config.openWebWorkspace ?? makeWebWorkspace(config.browserLauncher);
   const prefix = config.basePath ?? "";
@@ -265,8 +270,13 @@ export async function createApp(config) {
     return current;
   }
   function previewFrameMetadata(version, root) {
-    const pages = store.listProjectFiles(version.files).filter(path => projectFilePath.test(path) && path.endsWith('.html'));
+    const pages = store.listProjectFiles(version.files).filter(path =>
+      projectFilePath.test(path) && path.endsWith('.html') && !isPrivateProjectPath(path));
     return { revision: version.id, root, pages };
+  }
+  function encodedFilename(path) {
+    return encodeURIComponent(path.split('/').at(-1)).replace(/['()*]/g, character =>
+      '%' + character.charCodeAt(0).toString(16).toUpperCase());
   }
   function sendProjectBinary(reply, path, version, messageId) {
     const bytes = typeof path === 'string' && projectFilePath.test(path)
@@ -277,7 +287,7 @@ export async function createApp(config) {
     const disposition = mime.startsWith('image/') ? 'inline' : 'attachment';
     return reply.header('Cache-Control', 'private, no-store')
       .header('X-Content-Type-Options', 'nosniff')
-      .header('Content-Disposition', disposition + '; filename="' + path.split('/').at(-1) + '"')
+      .header('Content-Disposition', `${disposition}; filename*=UTF-8''${encodedFilename(path)}`)
       .type(mime).send(bytes);
   }
   const shareProject = (row) => ({
@@ -307,7 +317,7 @@ export async function createApp(config) {
     const url = new URL(prefix + "/", config.origin);
     url.searchParams.set("share", value);
     return {
-      url: url.href,
+      url: nativePreview ? nativePreview.shareUrl(value) : url.href,
       expires: row.expires,
       version: row.version,
       current: row.revision_id === item.active_revision,
@@ -691,12 +701,27 @@ export async function createApp(config) {
     return { ok: true };
   });
   route("GET", "/projects/:id/source", async (request) => {
-    const rev = revision(ownedProject(request));
+    const item = ownedProject(request);
+    const rev = item.active_revision ? revision(item) : null;
+    const materials = store.all(`SELECT path, fingerprint, length(CAST(content AS BLOB)) AS bytes,
+      typeof(content) = 'text' AS text FROM project_agent_materials WHERE project_id = ? ORDER BY path`, item.id);
     return {
-      revision: rev.id,
-      version: rev.version,
-      ...describeProjectFiles(store.readRevisionFiles(rev), { includeBackend: true }),
+      revision: rev?.id ?? null,
+      version: rev?.version ?? null,
+      ...describeProjectFiles(rev ? store.readRevisionFiles(rev) : {}, { includeBackend: true }),
+      materials,
     };
+  });
+  route("GET", "/projects/:id/source/material", async (request, reply) => {
+    const item = ownedProject(request);
+    const path = request.query?.path;
+    const row = typeof path === 'string' && isAgentMaterialPath(path) && projectFilePath.test(path)
+      ? store.get('SELECT content FROM project_agent_materials WHERE project_id = ? AND path = ?', item.id, path) : null;
+    if (!row) throw new PublicError(404, '找不到该项目资料。');
+    reply.header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff');
+    if (request.query?.view === '1') return { text: typeof row.content === 'string' ? row.content : null };
+    return reply.header('Content-Disposition', "attachment; filename*=UTF-8''" + encodedFilename(path))
+      .type('application/octet-stream').send(Buffer.from(row.content));
   });
   route("GET", "/projects/:id/data", async (request) => {
     const item = ownedProject(request);
@@ -741,8 +766,8 @@ export async function createApp(config) {
     draftPreviews, attachmentParser, modelConfig, completeText, knowledgeBlobRoot,
     loadKnowledgeImage, knowledgeVectorStore, knowledgeEmbedder, knowledgeReranker,
     quota, ownedProject, projectChat, documentExists, savedDraft,
-    config, log: app.log, store, preview, completion,
-    openWebWorkspace, prefix, id, project, revision,
+    config, log: app.log, store, preview, completion, testBrowser, openPlaywright,
+    openWebWorkspace, prefix, id, project, revision, activeDraft,
     openProjectPreview, closeProjectPreview, startDraft,
   });
   route("POST", "/projects/:id/preview/start", async (request) =>
@@ -754,30 +779,59 @@ export async function createApp(config) {
   function nativeFiles(revision) {
     return { file: path => store.readPreviewFile(revision, path) };
   }
+  function ownerPreviewUrl(request, item, draft, rev, standalone = false) {
+    const key = draft?.key ?? item.id;
+    const files = nativeFiles(rev);
+    const ownerSession = sessionKey(request);
+    function resolve() {
+      const account = store.session(ownerSession);
+      if (!account) throw new PublicError(401, "请先登录。");
+      const current = project(item.id, account.id);
+      if ((activeDraft(current)?.id ?? current.active_revision) !== rev.id)
+        throw new PublicError(409, "预览版本已更新。");
+      preview.touch(key, rev.id);
+      return files;
+    }
+    return nativePreview.open({
+      resolve, standalone, references: !standalone,
+      request(input) {
+        limit("preview:" + item.id, 240, 60000);
+        return preview.request(key, rev.id, input, resolve);
+      },
+    });
+  }
+  function standaloneRedirect(reply, url) {
+    return reply.header("Cache-Control", "no-store")
+      .header("Referrer-Policy", "no-referrer")
+      .header("X-Robots-Tag", "noindex, nofollow, noarchive")
+      .redirect(url);
+  }
+  function requireStandalonePreview() {
+    if (!nativePreview) throw new PublicError(503, "独立预览域名尚未配置。");
+  }
+  app.get(prefix + "/preview/:id", async (request, reply) => {
+    const site = request.headers["sec-fetch-site"];
+    if (site && !["same-origin", "none"].includes(site)) {
+      throw new PublicError(403, "请从工作台打开私有预览。");
+    }
+    let item = ownedProject(request);
+    requireStandalonePreview();
+    const useDraft = request.query.draft === '1';
+    const draft = activeDraft(item);
+    if (useDraft ? !draft : draft || preview.status(item.id) !== 'running') {
+      await openProjectPreview(item, useDraft);
+      item = ownedProject(request);
+    }
+    const currentDraft = activeDraft(item);
+    const rev = runningRevision(item, currentDraft);
+    return standaloneRedirect(reply, ownerPreviewUrl(request, item, currentDraft, rev, true));
+  });
   route("GET", "/projects/:id/preview", async (request) => {
     const item = ownedProject(request);
     const draft = activeDraft(item);
     const rev = runningRevision(item, draft);
     if (request.query.frame === '1' && nativePreview) {
-      const key = draft?.key ?? item.id;
-      const files = nativeFiles(rev);
-      const ownerSession = sessionKey(request);
-      function resolve() {
-        const account = store.session(ownerSession);
-        if (!account) throw new PublicError(401, "请先登录。");
-        const current = project(item.id, account.id);
-        if ((activeDraft(current)?.id ?? current.active_revision) !== rev.id)
-          throw new PublicError(409, "预览版本已更新。");
-        preview.touch(key, rev.id);
-        return files;
-      }
-      return { revision: rev.id, version: rev.version ?? 0, previewUrl: nativePreview.open({
-        resolve, references: true,
-        request(input) {
-          limit("preview:" + item.id, 240, 60000);
-          return preview.request(key, rev.id, input, resolve);
-        },
-      }) };
+      return { revision: rev.id, version: rev.version ?? 0, previewUrl: ownerPreviewUrl(request, item, draft, rev) };
     }
     if (request.query.frame === '1') {
       const access = previewAccess.issue(item.id, rev.id, digest(sessionKey(request)));
@@ -878,20 +932,31 @@ export async function createApp(config) {
     }
     return { ok: true };
   });
+  function sharePreviewSession(accessToken, row, standalone = false) {
+    const files = nativeFiles(row);
+    return {
+      standalone,
+      expires: row.expires,
+      resolve() {
+        if (!standalone && publicShare(accessToken).id !== row.id) throw new PublicError(409, "分享版本已更新。");
+        return files;
+      },
+      request: input => requestShare(accessToken, row, input),
+    };
+  }
+  function openSharedPreview(request, reply, token) {
+    limit("share-view:" + request.ip, 120, 60000);
+    publicShare(token);
+    requireStandalonePreview();
+    return standaloneRedirect(reply, nativePreview.shareUrl(token));
+  }
   route("GET", "/shares/:token", async (request, reply) => {
     reply.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     limit("share-view:" + request.ip, 120, 60000);
     const row = publicShare(request.params.token);
     if (request.query.frame === '1' && nativePreview) {
-      const accessToken = request.params.token;
-      const files = nativeFiles(row);
-      function resolve() {
-        if (publicShare(accessToken).id !== row.id) throw new PublicError(409, "分享版本已更新。");
-        return files;
-      }
-      return { name: row.name, revision: row.id, version: row.version, previewUrl: nativePreview.open({
-        resolve, request: input => requestShare(accessToken, row, input),
-      }) };
+      const previewUrl = nativePreview.open(sharePreviewSession(request.params.token, row));
+      return { name: row.name, revision: row.id, version: row.version, previewUrl };
     }
     if (request.query.frame === '1') {
       const root = apiRoot + '/shares/' + request.params.token + '/site/' + row.id + '/';
@@ -916,6 +981,9 @@ export async function createApp(config) {
     reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     const row = publicShare(request.params.token);
     if (request.query.revision !== row.id) throw new PublicError(409, '分享版本已更新。');
+    if (typeof request.query.path === 'string' && isPrivateProjectPath(request.query.path)) {
+      throw new PublicError(404, '找不到该版本的文件。');
+    }
     return sendProjectBinary(reply, request.query.path, { id: row.revision_id, files: row.files });
   });
   async function requestShare(accessToken, row, input) {
@@ -954,11 +1022,8 @@ export async function createApp(config) {
     if (prefix)
       app.get(prefix, async (_request, reply) => reply.redirect(prefix + "/"));
     app.get(prefix + "/", async (request, reply) => {
-      if (Object.hasOwn(request.query, "share")) {
-        reply
-          .header("X-Robots-Tag", "noindex, nofollow, noarchive")
-          .header("Cache-Control", "no-store");
-      } else reply.header("Cache-Control", "no-cache");
+      if (Object.hasOwn(request.query, "share")) return openSharedPreview(request, reply, request.query.share);
+      reply.header("Cache-Control", "no-cache");
       return reply
         .type("text/html; charset=utf-8")
         .send(readFileSync(join(config.assets, "index.html")));

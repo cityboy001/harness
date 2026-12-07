@@ -44,7 +44,7 @@ export type ProjectKind = 'website' | 'research' | 'ppt' | 'word' | 'knowledge';
 export interface Project { id: string; name: string; kind: ProjectKind; defaultKnowledge?: boolean; updated: number; revision: string | null; draftRevision?: string | null; hasSavedDraft?: boolean; preview: 'starting' | 'running' | 'stopped' }
 export type ImageInputMode = 'auto' | 'native' | 'ocr';
 export const imageOnlyPrompt = '请描述本轮发来的图片内容。';
-export interface Model { id: string; name: string; model: string; source: 'platform' | 'custom' | 'demo'; available: boolean; baseUrl?: string; imageInput?: ImageInputMode; contextWindow?: number }
+export interface Model { id: string; name: string; model: string; source: 'platform' | 'custom' | 'demo'; available: boolean; baseUrl?: string; imageInput?: ImageInputMode; contextWindow?: number; deepSeekCache?: boolean }
 export type AgentRole = 'central' | 'frontend' | 'backend' | 'browser' | 'direct' | 'analyze' | 'read_project' | 'edit_project';
 export type AgentState = 'waiting' | 'running' | 'done' | 'failed';
 export type AcceptanceStatus = 'passed' | 'failed' | 'unverified' | 'not_run';
@@ -93,7 +93,7 @@ interface GeneratedDocumentSelection {
 }
 export interface WebsiteSelection { artifactId: string; kind: 'website'; page: string; text: string; label: string }
 export type ArtifactSelection = GeneratedDocumentSelection | WebsiteSelection;
-export interface Conversation { id: string; context_usage?: { model: string; inputTokens: number }; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; agent_question?: AgentQuestion; artifact_selection?: ArtifactSelection; document_selection?: KnowledgeDocumentSelection; attachments?: ChatAttachment[] }
+export interface Conversation { id: string; context_usage?: { model: string; inputTokens: number; cacheHitTokens?: number; cacheMissTokens?: number }; prompt: string; model_id: string; model_name: string; state: 'running' | 'failed' | 'complete' | 'stopped'; response: string | null; created: number; has_reasoning: 0 | 1; has_checkpoint?: 0 | 1; result_type: 'answer' | 'revision' | 'report' | 'ppt' | 'word' | null; agent_progress: string | null; agent_events?: AgentEvent[]; agent_elapsed_ms?: number | null; agent_question?: AgentQuestion; artifact_selection?: ArtifactSelection; document_selection?: KnowledgeDocumentSelection; attachments?: ChatAttachment[] }
 export interface AgentToolCall {
   id: string; name: string; arguments: string; result: string | null; error: string | null;
   state: 'running' | 'complete' | 'failed' | 'stopped' | 'interrupted'; startedAt: number; elapsedMs: number | null;
@@ -211,6 +211,8 @@ export interface ChatAttachment {
 }
 export interface ProjectBinaryFile { bytes: number; mime: string }
 export interface Revision { revision: string; version: number; files: Record<string, string>; binaryFiles?: Record<string, ProjectBinaryFile> }
+export interface ProjectMaterial { path: string; fingerprint: string; bytes: number; text: 0 | 1 }
+export type ProjectSource = Omit<Revision, 'revision' | 'version'> & { revision: string | null; version: number | null; materials: ProjectMaterial[] };
 export type PreviewSite = { revision: string } & (
   { previewUrl: string; root?: never; pages?: never } |
   { root: string; pages: string[]; previewUrl?: never }

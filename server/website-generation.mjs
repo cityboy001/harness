@@ -1,14 +1,18 @@
+import { join } from "node:path";
 import { imageSize } from "image-size";
 import { demoCompletion } from "./demo.mjs";
 import { maxScreenshotBytes } from "./generation-browser.mjs";
 import { buildWebsite } from "./generation.mjs";
 import { isDeepSeek, PublicError, retryModelCompletion, supportsImageInput } from "./models.mjs";
+import { inspectPreviewData } from "./preview-data.mjs";
 import { loadProjectMemory } from "./project-memory.mjs";
+import { isAgentMaterialPath, workspaceSnapshotFits } from "./project-files.mjs";
 import { runWebAgent } from "./web-agent.mjs";
+import { workspaceSourceDigest } from "./workspace-source.mjs";
 
 export function createWebsiteGenerator({
-  config, log, store, preview, completion,
-  openWebWorkspace, prefix, id, project, revision,
+  config, log, store, preview, completion, testBrowser, openPlaywright,
+  openWebWorkspace, prefix, id, project, revision, activeDraft,
   openProjectPreview, closeProjectPreview, startDraft,
 }) {
   return async function generateWebsite({
@@ -20,6 +24,30 @@ export function createWebsiteGenerator({
   }) {
     const prior = item.active_revision ? revision(item) : undefined;
     const baseline = prior ? store.readRevisionFiles(prior) : undefined;
+    let previewDatabase;
+    function sandboxContext(context) {
+      if (!prior) return context;
+      if (previewDatabase === undefined) {
+        if (project(item.id, item.user_id).active_revision !== prior.id) {
+          throw new PublicError(409, "项目版本已变化，请重新提交修改。");
+        }
+        previewDatabase = preview.snapshotDatabase(prior.id);
+      }
+      return { ...context, database: previewDatabase };
+    }
+    const previousAttempt = resume
+      ? { state: resume.state, response: resume.response }
+      : modelId === "demo"
+        ? undefined
+        : store.get(
+            `
+      SELECT state, substr(response, 1, 1200) AS response FROM messages
+      WHERE project_id = ? AND chat_id IS ? AND prompt = ? AND state IN ('failed', 'stopped')
+      ORDER BY created DESC LIMIT 1`,
+            item.id,
+            chat,
+            prompt,
+          );
     if (modelId !== "demo") setProgress("正在整理项目上下文…");
     const memory =
       modelId === "demo"
@@ -39,9 +67,9 @@ export function createWebsiteGenerator({
             chat,
           );
     signal.throwIfAborted();
-    if (modelId !== "demo") {
-      const savedDraft = resume?.draft_files && !checkpoint?.workspaceOpened
-        ? store.readDraftFiles(messageId, resume.draft_id, resume.draft_files) : undefined;
+    if (modelId !== "demo" && (!resume || continuingWebAgent)) {
+      const materials = Object.keys(baseline ?? {}).some(isAgentMaterialPath)
+        ? undefined : store.readAgentMaterials(item.id);
       let testDatabase;
       function startingDatabase() {
         if (!prior) return undefined;
@@ -68,8 +96,42 @@ export function createWebsiteGenerator({
         prompt,
         supplement,
         files: baseline,
-        initialFiles: savedDraft ?? baseline,
-        checkpoint: continuingWebAgent ? checkpoint : undefined,
+        checkpoint,
+        materials,
+        saveMaterials(changes) {
+          store.transaction(() => {
+            const current = new Map(store.readAgentMaterials(item.id).map(entry => [entry.path, entry]));
+            for (const change of changes) {
+              const fingerprint = current.get(change.path)?.fingerprint ?? null;
+              if (fingerprint !== change.before && fingerprint !== change.fingerprint) {
+                throw new PublicError(409, "资料 " + change.path + " 已被另一轮更新。请在新一轮读取最新文件后再修改。");
+              }
+              if (change.content === null) current.delete(change.path);
+              else current.set(change.path, change);
+            }
+            if (!workspaceSnapshotFits(Object.fromEntries([...current].map(([path, entry]) => [path, entry.content])))) {
+              throw new PublicError(422, "项目资料超过 256 个文件或 12 MB 的限制。请清理 agent-materials 后再保存。");
+            }
+            for (const { path, content, fingerprint } of changes) {
+              if (content === null) store.run("DELETE FROM project_agent_materials WHERE project_id = ? AND path = ?", item.id, path);
+              else store.run(`INSERT INTO project_agent_materials VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, fingerprint = excluded.fingerprint`,
+                item.id, path, content, fingerprint);
+            }
+          });
+        },
+        fullHistory: store.all(
+          "SELECT messages FROM web_agent_history WHERE message_id = ? ORDER BY sequence",
+          messageId,
+        ).flatMap(({ messages }) => JSON.parse(messages)),
+        appendHistory(messages) {
+          store.run(
+            "INSERT INTO web_agent_history SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM web_agent_history WHERE message_id = ?",
+            messageId,
+            JSON.stringify(messages),
+            messageId,
+          );
+        },
         signal,
         timeoutMs: config.generationTimeoutMs,
         maxTokens: isDeepSeek(model)
@@ -82,10 +144,17 @@ export function createWebsiteGenerator({
             model,
             messages,
             maxTokens,
-            options,
+            { ...options, websiteHistory: true },
             (attempt, reason) =>
               onActivity("正在第 " + attempt + " 次重试模型请求…", reason),
           );
+        },
+        reviewProgress(messages, toolSignal) {
+          setProgress("正在评估建站任务是否继续…");
+          return retryModelCompletion(completion, model, messages, 800, {
+            signal: toolSignal,
+            thinking: false,
+          });
         },
         reviewScreenshot: vision ? (messages, toolSignal) => {
           setProgress("正在读取浏览器截图…");
@@ -99,11 +168,27 @@ export function createWebsiteGenerator({
           ((toolSignal, options) =>
             openWebWorkspace(
               messageId,
-              savedDraft ?? baseline,
+              materials?.length && !options.reopen
+                ? { ...baseline, ...Object.fromEntries(materials.map(({ path, content }) => [path, content])) }
+                : baseline,
               options.reopen ? undefined : startingDatabase(),
               toolSignal,
               options,
             )),
+        verifyBrowser:
+          testBrowser &&
+          ((files, actions, toolSignal, context) => {
+            const stage = "正在验收网站快照…";
+            setProgress(stage);
+            recordEvent({ kind: "progress", detail: stage });
+            return testBrowser(files, actions, toolSignal, {
+              ...context,
+              database:
+                context.database === undefined
+                  ? startingDatabase()
+                  : context.database,
+            });
+          }),
         async publish(files, summary, toolSignal) {
           await generationPreview.discard();
           toolSignal.throwIfAborted();
@@ -111,7 +196,7 @@ export function createWebsiteGenerator({
           if (active.active_revision !== item.active_revision)
             throw new PublicError(409, "项目版本已变化，请重新提交修改。");
           const next = id();
-          setProgress("正在启用网站版本…");
+          setProgress("正在启用验收后的版本…");
           await preview.activate(
             active,
             next,
@@ -253,7 +338,9 @@ export function createWebsiteGenerator({
       signal.throwIfAborted();
       store.transaction(() => {
         store.run(
-          "UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+          "UPDATE messages SET state = ?, result_type = ?, response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
+          output.paused ? "stopped" : "complete",
+          output.paused ? null : "answer",
           withWebReadErrors(output.summary),
           elapsed(),
           messageId,
@@ -266,21 +353,181 @@ export function createWebsiteGenerator({
       });
       return;
     }
-    const output = await buildWebsite(model, prompt, baseline, demoCompletion, {
-      signal,
-      timeoutMs: config.generationTimeoutMs,
-      maxTokens: config.maxTokens ?? 10000,
-      onProgress(stage) {
-        if (signal.aborted) return;
-        setProgress(stage);
-        if (stage) recordEvent({ kind: "progress", detail: stage });
+    const draftFiles = resume?.draft_files ? store.readDraftFiles(messageId, resume.draft_id, resume.draft_files) : undefined;
+    const before = draftFiles ?? baseline;
+    let candidateDigest = draftFiles ? workspaceSourceDigest(draftFiles) : undefined;
+    const context = previousAttempt?.response
+      ? "\n\n上次执行结果（供参考）：" +
+        previousAttempt.response.slice(0, 1200)
+      : "";
+    const request =
+      prompt +
+      (draftFiles
+        ? "\n\n当前文件是上次保存的未发布候选，已登记为本轮候选。继续完成原需求；若已完成修改，直接用 run_playwright 的 checks 重新验收，无需重复保存。验收通过后系统自动交付。"
+        : "") +
+      context;
+    let modelTurns = 0;
+    const provider =
+      modelId === "demo"
+        ? demoCompletion
+        : (model, messages, maxTokens, options) => {
+            const stage =
+              ++modelTurns === 1
+                ? "正在等待模型返回首个结果…"
+                : "正在等待模型返回下一步结果…";
+            setProgress(stage);
+            if (modelTurns === 1)
+              recordEvent({ kind: "progress", detail: stage });
+            return retryModelCompletion(
+              turnCompletion,
+              model,
+              messages,
+              maxTokens,
+              options,
+              (attempt, reason) => {
+                const detail = `正在第 ${attempt} 次重试模型请求…`;
+                setProgress(detail);
+                onActivity(detail, reason);
+              },
+            );
+          };
+    const output = await buildWebsite(
+      model,
+      request,
+      before,
+      provider,
+      {
+        autoRoute: config.autoRoute ?? true,
+        memory,
+        attachments,
+        signal,
+        timeoutMs: config.generationTimeoutMs,
+        react: true,
+        search,
+        readWebPage: read,
+        webPages,
+        askUser,
+        testBrowser:
+          testBrowser &&
+          ((files, actions, toolSignal, context) =>
+            testBrowser(
+              files,
+              actions,
+              toolSignal,
+              sandboxContext(context),
+            )),
+        openPlaywright:
+          openPlaywright &&
+          ((files, context, toolSignal) =>
+            openPlaywright(files, sandboxContext(context), toolSignal)),
+        requireBrowser: Boolean(testBrowser) && modelId !== "demo",
+        checkpoint: resume?.checkpoint
+          ? JSON.parse(resume.checkpoint)
+          : undefined,
+        onCheckpoint(value) {
+          signal.throwIfAborted();
+          store.run(
+            "UPDATE generation_runs SET checkpoint = ? WHERE message_id = ?",
+            JSON.stringify(value),
+            messageId,
+          );
+        },
+        resumeDraft: Boolean(draftFiles),
+        comparisonFiles: baseline ?? null,
+        async readPreviewData(args, toolSignal) {
+          await generationPreview.startPromise;
+          toolSignal.throwIfAborted();
+          const current = project(item.id, item.user_id);
+          const draft = activeDraft(current);
+          const data = inspectPreviewData(
+            join(config.data, "previews"),
+            draft?.id ?? current.active_revision,
+            args,
+          );
+          return { ...data, version: draft ? "draft" : "published" };
+        },
+        async controlPreview(action, useDraft, toolSignal) {
+          await generationPreview.startPromise;
+          toolSignal.throwIfAborted();
+          const current = project(item.id, item.user_id);
+          const view =
+            action === "open"
+              ? await openProjectPreview(current, useDraft, toolSignal)
+              : await closeProjectPreview(current);
+          generationPreview.manuallyClosed = action === "close";
+          return {
+            status: view.draftRevision ? "running" : view.preview,
+            version: view.draftRevision
+              ? "draft"
+              : view.revision
+                ? "published"
+                : null,
+          };
+        },
+        onCandidate(files) {
+          if (generationPreview.signal.aborted) return;
+          const digest = workspaceSourceDigest(files);
+          if (digest !== candidateDigest) {
+            store.saveDraftFiles(messageId, id(), files);
+            candidateDigest = digest;
+          }
+          notify();
+          if (
+            generationPreview.manuallyClosed ||
+            item.active_revision ||
+            generationPreview.startPromise ||
+            activeDraft(item)
+          )
+            return;
+          const saved = store.get(
+            "SELECT message_id, draft_id AS id, draft_files AS files FROM generation_runs WHERE message_id = ?",
+            messageId,
+          );
+          generationPreview.startPromise = startDraft(item, saved, generationPreview.signal)
+            .then((value) => {
+              generationPreview.draft = value;
+            })
+            .catch((error) => {
+              if (!(error instanceof PublicError) && !generationPreview.signal.aborted)
+                log.warn(
+                  { name: error.name },
+                  "Could not start draft preview",
+                );
+            })
+            .finally(() => {
+              if (!generationPreview.draft) generationPreview.startPromise = undefined;
+            });
+        },
+        maxTokens: isDeepSeek(model)
+          ? (config.deepseekMaxTokens ?? 64000)
+          : (config.maxTokens ?? 10000),
+        onProgress(stage) {
+          if (signal.aborted) return;
+          setProgress(stage);
+          if (stage)
+            return recordEvent({ kind: "progress", detail: stage });
+        },
+        onActivity({ detail, decision, execution }) {
+          return onActivity(detail, decision, execution);
+        },
+        onReasoning,
+        onToolEvent,
       },
-    });
+    );
     signal.throwIfAborted();
     flushReasoning();
     await generationPreview.discard();
     signal.throwIfAborted();
     if (!output.files) {
+      const saved = store.get(
+        "SELECT draft_id FROM generation_runs WHERE message_id = ?",
+        messageId,
+      );
+      if (saved?.draft_id)
+        throw new PublicError(
+          422,
+          "本轮未提交已验证的版本，已保留候选。\n\n" + output.summary,
+        );
       store.transaction(() => {
         store.run(
           "UPDATE messages SET state = 'complete', result_type = 'answer', response = ?, agent_progress = NULL, agent_elapsed_ms = ? WHERE id = ?",
@@ -299,6 +546,7 @@ export function createWebsiteGenerator({
     if (active.active_revision !== item.active_revision)
       throw new PublicError(409, "项目版本已变化，请重新提交修改。");
     const next = id();
+    if (modelId !== "demo") setProgress("正在启用验收后的版本…");
     await preview.activate(
       active,
       next,

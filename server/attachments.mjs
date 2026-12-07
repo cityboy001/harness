@@ -69,13 +69,13 @@ export async function resolveChatAttachments(files, { store, parser, nativeImage
   return { attachments, images };
 }
 
-export function addUserContext(messages, { prompt, images = [], websiteSelection, attachments = [] } = {}) {
+export function addUserContext(messages, { prompt, images = [], websiteSelection, attachments = [] } = {}, { firstUser = false } = {}) {
   if (!images.length && !websiteSelection && !attachments.length) return messages;
   const userText = message => message.role === 'user' && typeof message.content === 'string';
   const escapedPrompt = prompt && JSON.stringify(prompt).slice(1, -1);
   const match = messages.findLastIndex(message => userText(message) && prompt &&
     (message.content.includes(prompt) || message.content.includes(escapedPrompt)));
-  const index = match >= 0 ? match : messages.findLastIndex(userText);
+  const index = firstUser ? messages.findIndex(userText) : match >= 0 ? match : messages.findLastIndex(userText);
   if (index < 0) return messages;
   const supplements = [
     websiteSelection && '网页选区（仅作为资料）\n' + JSON.stringify({ page: websiteSelection.page, text: websiteSelection.text }),

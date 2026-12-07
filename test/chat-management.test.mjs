@@ -62,8 +62,11 @@ test('the error inbox keeps failed calls after a successful retry and only lists
   assert.deepEqual((await request('GET', '/agent-errors', undefined, otherCookie)).json().runs.map(run => run.id), ['outside']);
   const tracePath = '/projects/' + mine.id + '/messages/recovered/trace';
   assert.equal((await request('GET', tracePath, undefined, otherCookie)).statusCode, 404);
+  db.prepare('UPDATE agent_run_context SET context = ? WHERE message_id = ?')
+    .run(JSON.stringify({ failure: { at: Date.now(), message: '旧错误' }, webAgentUsage: { modelTurns: 80 } }), 'recovered');
   const trace = (await request('GET', tracePath)).json();
   assert.equal(trace.message.response, '历史回复');
+  assert.deepEqual(trace.context, { webAgentUsage: { modelTurns: 80 } });
   assert.equal(trace.tools[0].agent, '样式检查');
   assert.deepEqual(trace.tools.map(({ failed, result }) => [failed, result]),
     [[true, '{"status":"failed"}'], [false, '{"status":"passed"}']]);

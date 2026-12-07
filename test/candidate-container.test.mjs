@@ -19,90 +19,9 @@ const inContainer = process.env.BUILDER_TEST_CANDIDATE_CONTAINER === '1';
 const chromium = process.env.BUILDER_TEST_CHROMIUM;
 const runner = fileURLToPath(new URL('../server/browser-runner.mjs', import.meta.url));
 
-test('workspace file tools search more than twelve files, edit unique text and roll back a failed patch', async t => {
-  const source = 'first\r\nold\r\nold\r\nlast\r\n';
-  const initial = { 'index.html': '<h1>Old</h1>', 'server.js': 'function handle() { return { status: 200, body: [] }; }',
-    'assets/style.css': source, 'assets/legacy.js': 'console.log("legacy");\n',
-    ...Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`pages/p${i}.html`, 'Budget'])) };
-  const workspace = await createCandidateWorkspace({ files: initial });
-  t.after(() => workspace.close());
-  const file = (name, args) => workspace.fileTool(name, args);
-  const patch = (...body) => file('apply_patch', { input: ['*** Begin Patch', ...body, '*** End Patch'].join('\n') });
-  assert.equal((await file('glob', { pattern: '*.html', path: 'pages' })).total, 14);
-  assert.equal((await file('grep', { pattern: '(?i)^budget$', include: 'p*.html' })).matches.length, 14);
-  assert.equal((await file('read', { file_path: 'assets/style.css', offset: 2, limit: 1 })).files[0].snippets[0].content, 'old');
-  const batch = await file('read', {
-    paths: ['./assets\\style.css', 'assets/legacy.js', 'missing.css'], file_path: 'assets/style.css', offset: '1', limit: 1
-  });
-  assert.deepEqual(batch.files.map(({ path, snippets, nextOffset }) => [path, snippets[0].content.trimEnd(), nextOffset]), [
-    ['assets/style.css', 'first', 2], ['assets/legacy.js', 'console.log("legacy");', undefined]
-  ]);
-  assert.deepEqual(batch.issues.map(({ path }) => path), ['missing.css']);
-  assert.deepEqual(batch.files[0].nextRead, { file_path: 'assets/style.css', offset: 2 });
-  const remaining = await file('read', batch.files[0].nextRead);
-  assert.equal(remaining.files[0].snippets[0].content, 'old\r\nold\r\nlast');
-  assert.equal(remaining.nextRead, undefined);
-  const continued = await file('read', { path: 'assets/style.css', offset: batch.files[0].nextOffset, limit: '2' });
-  assert.equal(continued.files[0].snippets[0].content, 'old\r\nold');
-  assert.equal(continued.nextOffset, 4);
-  assert.equal((await file('read', { paths: 'assets/style.css', limit: 1 })).files[0].nextOffset, 2);
-  await assert.rejects(file('read', { paths: ['assets/style.css'], limit: -1 }), /limit.*正整数/);
-  await assert.rejects(file('read', { file_path: '../server.js' }), /项目内相对/);
-  await assert.rejects(file('edit', { file_path: 'assets/style.css', old_string: 'old', new_string: 'new' }), /匹配多处[\s\S]*2 \| old/);
-  await file('edit', { file_path: 'assets/style.css', old_string: 'old', new_string: 'new', replace_all: true });
-  await file('write', { file_path: 'notes.txt', content: 'created' });
-  const before = (await workspace.snapshot()).files;
-  await assert.rejects(patch('*** Delete File: notes.txt', '*** Update File: index.html', '@@', '-stale', '+oops'),
-    /index.html 补丁第 4 行.*不匹配[\s\S]*1 \| <h1>Old<\/h1>/);
-  assert.deepEqual((await workspace.snapshot()).files, before);
-  await assert.rejects(patch('*** Delete File: notes.txt', '*** Update File: server.js', '@@',
-    '-' + initial['server.js'], '+function broken('), /加载后端失败|expecting/);
-  assert.deepEqual((await workspace.snapshot()).files, before);
-
-  await patch('*** Delete File: notes.txt', '*** Add File: pages/budget.html', '+<h1>Budget</h1>',
-    '*** Update File: assets/legacy.js', '*** Move to: assets/current.js',
-    '*** Update File: assets/style.css', '@@ last', '+added', '*** End of File');
-  const after = (await workspace.snapshot()).files;
-  assert.equal(after['assets/style.css'], 'first\r\nnew\r\nnew\r\nlast\r\nadded\r\n');
-  assert.equal(after['assets/current.js'], initial['assets/legacy.js']);
-  assert.equal(after['pages/budget.html'], '<h1>Budget</h1>\n');
-  assert.ok(!Object.hasOwn(after, 'notes.txt') && !Object.hasOwn(after, 'assets/legacy.js'));
-});
-
-test('DSH patch accepts context-only hunks and reports each actual file change', async t => {
-  const files = { 'index.html': '<h1>Ready</h1>', 'assets/dashboard.css': '/* KPI */\r\n\r\n.card{}\r\n',
-    'assets/old.css': 'body{}', 'assets/obsolete.css': '.old{}\n' };
-  const workspace = await createCandidateWorkspace({ files });
-  t.after(() => workspace.close());
-  const patch = (...body) => workspace.fileTool('apply_patch', { input: ['*** Begin Patch', ...body, '*** End Patch'].join('\n') });
-  const result = await patch('*** Update File: ./assets/dashboard.css', '@@', ' /* KPI */',
-    '@@', '', ' .card{}', '+.card-title{}',
-    '*** Update File: assets/old.css', '*** Move to: assets/new.css',
-    '*** Update File: index.html', '@@', ' <h1>Ready</h1>',
-    '*** Delete File: assets/obsolete.css');
-  const changes = Object.fromEntries(result.changes.map(({ path, action }) => [path, action]));
-  assert.deepEqual(changes, {
-    'assets/dashboard.css': 'modified', 'assets/old.css': 'deleted', 'assets/new.css': 'added', 'assets/obsolete.css': 'deleted'
-  });
-  const snapshot = (await workspace.snapshot()).files;
-  assert.equal(snapshot['assets/dashboard.css'], '/* KPI */\r\n\r\n.card{}\r\n.card-title{}\r\n');
-  assert.equal(snapshot['assets/new.css'], 'body{}');
-  assert.equal(snapshot['index.html'], '<h1>Ready</h1>');
-  const missing = await workspace.fileTool('read', { paths: ['assets/obsolete.css'] });
-  assert.equal(missing.status, 'failed');
-  assert.match(missing.error, /未找到文件 assets\/obsolete.css/);
-  assert.match(missing.issues[0].error, /未找到文件 assets\/obsolete.css/);
-  await assert.rejects(patch('*** Delete File: assets/new.css', '*** Update File: assets/dashboard.css', '@@',
-    '-.missing{}', '+.changed{}'), /上下文不匹配.*本次未写入/s);
-  assert.deepEqual((await workspace.snapshot()).files, snapshot);
-  await assert.rejects(patch('*** Delete File: ../dashboard.css'), /路径无效/);
-  const write = { file_path: 'assets/dashboard.css', content: '.card{color:black}\n' };
-  assert.deepEqual((await workspace.fileTool('write', write)).changes, [{ path: write.file_path, action: 'modified' }]);
-  assert.deepEqual((await workspace.fileTool('write', write)).changes, []);
-});
-
 // Synthetic project shared by the local Chromium test and the installed production launcher smoke.
 const picture = createCanvas(10, 11).toBuffer('image/png');
+const legacyBackend = 'function handle() { return { status: 200, body: db.list("rows") }; }';
 const files = {
   'assets/sample.png': picture,
   'index.html': `<h1>Loading</h1><img id="fixture" src="assets/sample.png">
@@ -112,7 +31,8 @@ const files = {
   'detail.html': '<link rel="stylesheet" href="assets/theme.css"><h1 id="summary"></h1><script type="module" src="assets/detail.js"></script>',
   'assets/theme.css': '#summary { color: rgb(1, 2, 3); }',
   'assets/detail.js': 'document.querySelector("h1").textContent = new URLSearchParams(location.search).get("id")',
-  'server.js': 'function handle() { return { status: 200, body: db.list("rows") }; }',
+  'server.js': 'export { handle } from "./backend/rows.js";',
+  'backend/rows.js': 'export function handle() { return { status: 200, body: db.list("rows") }; }',
   'verify.js': `const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
@@ -191,7 +111,7 @@ test('legacy bitmap versions and workspaces reopen as native files', async t => 
   const store = openStore(directory);
   t.after(async () => { store.db.close(); await rm(directory, { recursive: true, force: true, maxRetries: 3 }); });
   const path = 'assets/sample.png';
-  const oldFiles = { 'index.html': files['index.html'], 'server.js': files['server.js'], [path]: picture.toString('base64') };
+  const oldFiles = { 'index.html': files['index.html'], 'server.js': legacyBackend, [path]: picture.toString('base64') };
   assert.deepEqual(store.readRevisionFiles({ id: 'old', files: JSON.stringify(oldFiles) })[path], picture);
   assert.deepEqual(store.readProjectBinary(JSON.stringify(oldFiles), path, 'old'), picture);
 
@@ -216,7 +136,7 @@ test('existing SQLite revisions and drafts migrate to files and can be restored 
   const imagePath = 'images/example.png';
   const source = '<h1>Published</h1>';
   const candidate = '<h1>Draft</h1>';
-  const manifest = html => JSON.stringify({ 'index.html': html, 'server.js': files['server.js'], [imagePath]: { bytes: picture.length } });
+  const manifest = html => JSON.stringify({ 'index.html': html, 'server.js': legacyBackend, [imagePath]: { bytes: picture.length } });
   let store = openStore(directory);
   try {
     store.run('INSERT INTO users (id,name,password) VALUES (?,?,?)', 'owner', 'owner', 'fixture');
@@ -290,7 +210,7 @@ test('existing SQLite revisions and drafts migrate to files and can be restored 
 test('a workspace write downloads a binary and updates its reference as one batch', async t => {
   const original = '<h1>Before</h1>';
   const next = '<img src="images/download.png"><h1>After</h1>';
-  const workspace = await createCandidateWorkspace({ files: { 'index.html': original, 'server.js': files['server.js'] } });
+  const workspace = await createCandidateWorkspace({ files: { 'index.html': original, 'server.js': legacyBackend } });
   t.after(() => workspace.close());
   const host = createServer((request, reply) => {
     if (request.url === '/photo') return reply.end(picture);

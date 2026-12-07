@@ -113,6 +113,11 @@ export function registerAgentTraceRoutes(app, {
     );
     if (!entry) throw new PublicError(404, "找不到该条对话。");
     const { context, reasoning, agent_events, ...message } = entry;
+    const runContext = context ? JSON.parse(context) : null;
+    if (runContext?.failure && (message.state === "complete" || message.state === "running" ||
+      (message.agent_started_at != null && runContext.failure.at < message.agent_started_at))) {
+      delete runContext.failure;
+    }
     const tools = store
       .all(
         `SELECT t.*, ${reportedToolFailure} AS is_failure
@@ -146,7 +151,7 @@ export function registerAgentTraceRoutes(app, {
       );
     return {
       message,
-      context: context ? JSON.parse(context) : null,
+      context: runContext,
       reasoning: reasoning ?? "",
       events: agent_events ? JSON.parse(agent_events) : [],
       tools,

@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DomUtils, parseDocument } from 'htmlparser2';
 import { installPreviewReference, installPreviewStorage, previewSiteBridge } from '../src/preview-document.js';
-import { projectFileMime, projectFilePath, textProjectFile } from './project-files.mjs';
+import { isPrivateProjectPath, projectFileMime, projectFilePath, textProjectFile } from './project-files.mjs';
 import { PublicError } from './models.mjs';
 import { previewFileType } from './native-preview.mjs';
 
@@ -70,7 +70,7 @@ function previewHtml(html, { root, path, origin, nonce, references }) {
 }
 
 export async function sendPreviewSiteFile(reply, store, version, { root, path, origin, references = false }) {
-  if (!projectFilePath.test(path) || path.toLowerCase() === 'server.js') {
+  if (!projectFilePath.test(path) || isPrivateProjectPath(path)) {
     throw new PublicError(404, '找不到该版本的文件。');
   }
   const file = await store.readPreviewFile(version, path);
