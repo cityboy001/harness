@@ -5,6 +5,10 @@ import AgentArtifacts from './AgentArtifacts.vue';
 import type { CommandLog } from './agent-command';
 
 const props = defineProps<{ log: CommandLog; elapsed?: string }>();
+const emit = defineEmits<{ open: [] }>();
+function onToggle(event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) emit('open');
+}
 const labels = { running: '运行中', complete: '成功', failed: '失败', stopped: '已停止', interrupted: '已中断' };
 const preview = computed(() => {
   const script = props.log.command?.trim();
@@ -30,7 +34,7 @@ async function copyPatch() {
 </script>
 
 <template>
-  <details class="agent-command" :data-state="log.state">
+  <details class="agent-command" :data-state="log.state" @toggle.self="onToggle">
     <summary>
       <TerminalSquare v-if="log.command" :size="15" aria-hidden="true" />
       <FileDiff v-else-if="log.patch" :size="15" aria-hidden="true" />

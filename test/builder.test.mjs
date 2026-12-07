@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createApp } from '../server/app.mjs';
 import { browserTest } from '../server/browser-runner.mjs';
+import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { demoCompletion } from '../server/demo.mjs';
 import { isPublicAddress, parseEndpoint } from '../server/models.mjs';
 import { inspectPreviewData } from '../server/preview-data.mjs';
@@ -45,6 +47,85 @@ function workspaceFixture(onCommand) {
     };
   };
 }
+
+test('project materials survive a failed task and stay out of the next published site', async (t) => {
+  const data = await mkdtemp(join(tmpdir(), 'site-builder-materials-'));
+  const path = 'agent-materials/原始资料/工程手册（全文）.wiki';
+  const original = '供下一轮读取的原文';
+  const download = createServer((_request, response) => response.end(original));
+  await new Promise(resolve => download.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => download.close(resolve)));
+  const url = 'http://127.0.0.1:' + download.address().port + '/original.txt';
+  const app = await createApp({
+    data, origin, deepseekKey: 'fixture',
+    async openWebWorkspace(_id, files, database) {
+      const workspace = await createCandidateWorkspace({ files, database });
+      return { ...workspace, stop: workspace.close, async remove() {} };
+    },
+    async completion(_model, messages) {
+      const request = messages.find(({ role }) => role === 'user').content;
+      const previous = toolResult(messages);
+      if (request.startsWith('先下载资料')) {
+        if (!previous) return modelCall('workspace_files', { operation: 'write', downloads: [{ url, path }] });
+        assert.deepEqual(JSON.parse(previous.content).savedMaterials, [path]);
+        return modelAnswer('');
+      }
+      if (!previous) {
+        assert.ok(request.includes('可跨轮复用的资料：' + path));
+        return modelCall('workspace_files', { operation: 'read', paths: [path] });
+      }
+      const result = JSON.parse(previous.content);
+      if (result.evidenceCallIds) return deliverSource(previous);
+      if (result.files?.some(file => file.path === path)) {
+        assert.ok(JSON.stringify(messages).includes(original));
+        return modelCall('workspace_files', { operation: 'write', changes: { 'index.html': '<h1>课本</h1>', 'server.js': backend } });
+      }
+      return verifySource('课本');
+    },
+    testBrowser(files, actions) {
+      assert.equal(Object.hasOwn(files, path), false);
+      return passed(actions);
+    }
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  let cookie;
+  const request = (method, path, payload) => app.inject({
+    method, url: '/api/' + path, payload, headers: { origin, ...(cookie && { cookie }) }
+  });
+  const signup = await request('POST', 'register', { name: 'material-owner', password: 'material-test' });
+  cookie = signup.headers['set-cookie'].split(';')[0];
+  const project = 'projects/' + (await request('POST', 'projects', { name: '资料工作区' })).json().id;
+  async function run(prompt) {
+    const started = await request('POST', project + '/generate', { prompt });
+    assert.equal(started.statusCode, 202, started.body);
+    const { id } = started.json();
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const result = (await request('GET', project)).json().messages.find(message => message.id === id);
+      if (result?.state !== 'running') return result;
+      await delay(25);
+    }
+    assert.fail('Expected task to finish');
+  }
+  assert.equal((await run('先下载资料')).state, 'failed');
+  const beforePublish = await request('GET', project + '/source');
+  assert.equal(beforePublish.statusCode, 200);
+  assert.equal(beforePublish.json().revision, null);
+  assert.deepEqual(beforePublish.json().materials.map(({ path, bytes, text }) => ({ path, bytes, text })),
+    [{ path, bytes: Buffer.byteLength(original), text: 1 }]);
+  const material = project + '/source/material?' + new URLSearchParams({ path });
+  assert.deepEqual((await request('GET', material + '&view=1')).json(), { text: original });
+  const downloadResponse = await request('GET', material);
+  assert.equal(downloadResponse.body, original);
+  assert.match(downloadResponse.headers['content-disposition'], /attachment; filename\*=UTF-8''/);
+  assert.equal((await app.inject({ url: '/api/' + material })).statusCode, 401);
+  const complete = await run('复用资料并建站');
+  assert.equal(complete.state, 'complete', complete.response);
+  const source = (await request('GET', project + '/source')).json();
+  assert.deepEqual(Object.keys(source.files).sort(), ['index.html', 'server.js']);
+});
 
 test('generation timeouts report the interrupted stage and preserve any saved candidate', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-timeout-'));
@@ -103,18 +184,20 @@ test('generation timeouts report the interrupted stage and preserve any saved ca
   assert.match((await app.inject(draftFrame.root + 'index.html')).body, /可继续的候选/);
 });
 
-test('a failed browser check preserves a private candidate and resumes the same run after reopening SQLite', async (t) => {
+test('a browser check failure pauses the candidate and resumes the same run after reopening SQLite', async (t) => {
   const data = await mkdtemp(join(tmpdir(), 'site-builder-resume-'));
   let app;
   let writes = 0;
   let checks = 0;
+  let resuming = false;
   const config = {
     data, origin, deepseekKey: 'fixture', dailyUser: 1, openWebWorkspace: workspaceFixture(),
     async completion(_model, messages) {
       const previous = toolResult(messages);
       if (previous?.tool_call_id === 'call-run_command' && checks > 0) {
         return JSON.parse(previous.content).status === 'passed'
-          ? deliverSource(previous, '继续使用已保存页面') : modelAnswer('等待复测。');
+          ? deliverSource(previous, '继续使用已保存页面')
+          : resuming ? verifySource('测试候选') : modelAnswer('等待复测。');
       }
       if (previous?.tool_call_id === 'call-open_preview' || checks > 0) return verifySource('测试候选');
       if (previous) return modelCall('open_preview');
@@ -150,11 +233,11 @@ test('a failed browser check preserves a private candidate and resumes the same 
     }
     assert.fail('Missing generation state ' + state);
   }
-  const failed = await waitFor('failed');
-  assert.equal(failed.messages[0].has_checkpoint, 1);
-  assert.ok(Number.isInteger(failed.messages[0].agent_elapsed_ms));
-  assert.equal(failed.project.revision, null);
-  assert.equal(failed.project.hasSavedDraft, true);
+  const paused = await waitFor('stopped');
+  assert.equal(paused.messages[0].has_checkpoint, 1);
+  assert.ok(Number.isInteger(paused.messages[0].agent_elapsed_ms));
+  assert.equal(paused.project.revision, null);
+  assert.equal(paused.project.hasSavedDraft, true);
   await app.close();
   app = await createApp({ ...config, autoRoute: false });
 
@@ -162,6 +245,7 @@ test('a failed browser check preserves a private candidate and resumes the same 
   assert.equal(draft.statusCode, 200, draft.body);
   assert.ok(draft.json().draftRevision);
   assert.match((await request('GET', project + '/preview')).json().files['index.html'], /测试候选/);
+  resuming = true;
   const resumed = await request('POST', project + '/generate', { resumeMessageId: id });
   assert.equal(resumed.statusCode, 202, resumed.body);
   assert.equal(resumed.json().id, id);
@@ -817,7 +901,7 @@ test('the agent opens and closes the workspace preview without changing the publ
   assert.equal(updated.project.preview, 'stopped');
 });
 
-test('an answer after editing unfinished source preserves the workspace and exposes the continue action', async t => {
+test('an undelivered answer is shown as stopped with a checkpoint, including legacy records', async t => {
   const data = await mkdtemp(join(tmpdir(), 'builder-unfinished-candidate-'));
   const app = await createApp({ data, origin, deepseekKey: 'fixture', openWebWorkspace: workspaceFixture(),
     async completion(_model, messages) {
@@ -833,14 +917,27 @@ test('an answer after editing unfinished source preserves the workspace and expo
   const path = 'projects/' + (await request('POST', 'projects', { name: '候选测试' })).json().id;
   await request('POST', path + '/generate', { prompt: '生成网页' });
   for (let i = 0; i < 120; i++) {
-    const data = (await request('GET', path)).json();
-    const message = data.messages[0];
+    const snapshot = (await request('GET', path)).json();
+    const message = snapshot.messages[0];
     if (message.state === 'running') { await delay(25); continue; }
-    assert.equal(message.state, 'failed');
-    assert.match(message.response, /源码变更已保留/);
+    assert.equal(message.state, 'stopped');
+    assert.equal(message.result_type, null);
+    assert.match(message.response, /源码改动已保留，等待正式交付/);
     assert.equal(message.has_checkpoint, 1);
-    assert.equal(data.project.hasSavedDraft, false);
-    assert.equal(data.project.revision, null);
+    assert.equal(snapshot.project.hasSavedDraft, false);
+    assert.equal(snapshot.project.revision, null);
+    const database = new DatabaseSync(join(data, 'platform.sqlite'));
+    try {
+      database.prepare("UPDATE messages SET state = 'complete', result_type = 'answer', response = ? WHERE id = ?")
+        .run('验收已完成。', message.id);
+      const legacy = (await request('GET', path)).json().messages[0];
+      assert.equal(legacy.state, 'stopped');
+      assert.equal(legacy.result_type, null);
+      assert.equal(legacy.has_checkpoint, 1);
+      assert.match(legacy.response, /尚未完成正式交付/);
+    } finally {
+      database.close();
+    }
     return;
   }
   assert.fail('Generation did not finish');

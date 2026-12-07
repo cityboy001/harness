@@ -1,8 +1,7 @@
 import {
-  alignmentMetrics, browserActionSchema, browserTool, insetMetrics, maxAcceptanceActions, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
+  alignmentMetrics, browserActionSchema, browserDestination, browserTool, insetMetrics, maxAcceptanceActions, normalizeBrowserContext, previewActionError, previewActions, relativeLayout
 } from './generation-browser.mjs';
 import { PublicError } from './models.mjs';
-import { webSourcePath } from './workspace-source.mjs';
 
 const browserExample = {
   verification: 'browser', checks: { page: 'index.html', actions: [
@@ -29,16 +28,17 @@ const shellCompatibility = '命令由 Linux 容器的 /bin/sh 按 POSIX sh 语�
 
 export const commandInstructions = [
   '用户明确说业务规则未决定时，先用 ask_user 问这个决定；用户已列出选项时沿用这些选项。页面或选择器不清楚时，用起始文件清单和相关源码定位。多个页面都符合描述时，只列符合的候选再询问。只读检查有足够证据后直接简答。',
-  '每次 run_command 只选一种用途。普通 Shell 的 command 是交给 /bin/sh 的脚本，用于下载素材、处理临时文件或执行普通诊断，可加 timeoutMs。verification:"backend" 只用于检验当前项目的后端 API，平台先打包并在 QuickJS 中检查当前后端，然后执行 regression.script 中的 Node.js 断言。regression 是已保存的后端回归脚本的输入，首次填 script，修改后才用空对象复用，绝不能和 command 同传。verification:"browser" 用 checks 做正式页面验收，需要逐步观察或操作页面时用 browser_operate。文件读取使用 workspace_files read，搜索可用 rg，列目录可用 ls，文件查看类 Shell 命令会被拒绝。失败时保留实际退出码。',
+  '每次 run_command 只选一种用途。普通 Shell 的 command 是交给 /bin/sh 的脚本，用于文件操作、处理临时文件或执行普通诊断，可加 timeoutMs。verification:"backend" 只用于检验当前项目的后端 API，平台先打包并在 QuickJS 中检查当前后端，然后执行 regression.script 中的 Node.js 断言。regression 是已保存的后端回归脚本的输入，首次填 script，修改后才用空对象复用，绝不能和 command 同传。verification:"browser" 用 checks 做正式页面验收，逐步观察或操作页面时优先用 browser_operate。文件读取、搜索和列目录优先使用 workspace_files read，也可按需使用 Shell。失败时保留实际退出码。',
   '修复后端问题时，用 {"verification":"backend","regression":{"script":"...Node.js 断言脚本..."}} 集中复现一次。用同一条测试记录验证入口、接口结果和后续状态；仅当接口与存储状态需要对照时，在同一个脚本中按测试 ID 查一次只读 SQLite。断言中同时报告预期值和实测值。拿到证据后直接修改。修改后传 {"verification":"backend","regression":{}} 复用原脚本。每次运行用唯一测试记录，避免残留数据影响结果。有页面交互时再用浏览器验收。无需另外创建、重写或查看临时脚本。',
   '检查后端 API 用 node 的 fetch 从 $PROJECT_URL 解析项目地址。Shell 调用 curl 时先从 $PROJECT_URL 取 origin，再拼 /api/ 路径。可用 head 或 tail 截取管道输出。别用 require() 加载项目 server.js，也别添加 module.exports。例：node -e \'(async()=>{const r=await fetch(new URL("/api/health",process.env.PROJECT_URL)); const data=await r.json(); require("node:assert/strict").equal(r.status,200); require("node:assert/strict").equal(data.ok,true)})().catch(e=>{console.error(e);process.exitCode=1})\'。请替换成项目实际 API 和预期响应。',
-  shellCompatibility + '每次从项目根目录开始。读取项目文件调用 workspace_files read，搜索可用 rg，列目录可用 ls，修改、移动或删除可用 workspace_files write；用 Shell 运行程序、转换文件或执行诊断。Node 命令可用带引号的 heredoc。可用 curl、Git、Node.js、playwright-core 和 node:sqlite。',
+  shellCompatibility + '每次从项目根目录开始。读取、搜索和列出项目文件优先使用 workspace_files read，修改、移动或删除优先使用 workspace_files write；按需也可使用 Shell 操作文件。用 Shell 运行程序、转换文件或执行诊断。Node 命令可用带引号的 heredoc。可用 curl、Git、Node.js、playwright-core 和 node:sqlite。',
   '公开素材优先用 workspace_files write.downloads 和 view。需要 Shell 下载时用 curl --fail --location --silent --show-error --max-time 20 --output images/candidate.jpg "图片网址"，失败后结束命令，避免后续成功命令掩盖失败。下载后立即用 workspace_files view 看候选。',
   '新项目可能还没有源码。检查排序时按业务规则构造对照数据，失败时打印实际顺序。后端 db.insert、db.get 和 db.list 返回扁平记录，例如 {id:"…", title:"示例"}。db.update 合并字段并返回更新后的扁平记录。只有使用 node:sqlite 直接查询底层 records 表时，才解析 value 字段。',
   'Node 脚本用引用定界符的 heredoc，避免 shell 二次解析引号。平台数据都在 records(collection,id,value)。例如查 todos 数量：\nnode <<\'NODE\'\nconst {DatabaseSync} = require("node:sqlite");\nconst db = new DatabaseSync(process.env.DATABASE, {readOnly:true});\nconsole.log(db.prepare("SELECT count(*) AS total FROM records WHERE collection = ?").get("todos").total);\ndb.close();\nNODE\n$PROJECT_URL 已含页面名；API 请求用 fetch(new URL("/api/health", process.env.PROJECT_URL))，检查 HTTP 状态和 JSON。',
   'run_command 浏览器验收每次用独立浏览器和新的测试数据库副本，从 checks.page 指定的 HTML 文件开始。每次至少有一个 assert_text、assert_value、assert_count 或 assert_layout。把准备数据、打开抽屉、填写等前置操作写进同一组 checks.actions。checks 只接受 page、viewport、actions。只有 checks 时可省略 verification。deliverSummary 与 checks 并列，写在 run_command 顶层。actions 里用 click 跟随页面链接、用 assert_text 等待文本。元素是否可见用 assert_count，minCount 至少为 1。支持 inspect、click、fill、select、press、scroll、scroll_until、wait_for、assert_text、assert_value、assert_count、assert_layout、screenshot。最小完整示例：' + JSON.stringify(browserExample),
   'click、fill、select 只能作用在当前视口里已经可见的控件上。编辑器、抽屉或对话框默认隐藏时，先 click 打开它的按钮，再 fill 里面的输入框。不要对 display:none 容器里的 input 直接填写，否则会在 2200 毫秒后超时。隐藏表单示例：' + JSON.stringify(hiddenFormExample),
   '移动端布局示例：' + JSON.stringify(layoutExample),
+  'checks.page 可带查询参数和锚点，例如 herb.html?id=shigao#details。等待任意一条列表项可见用 {"action":"wait_for","selector":".row","match":"any"}。',
   '测量对齐用 {"action":"assert_layout","selector":".trash-link","reference":".nav","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}。对齐指标可以省略 comparison 和 limit，分别默认为 equals 和 0。间距、Inset 和宽度差需要写出 min/max/equals 以及实际要求的阈值。截图在工具结果中直接返回，只有明确需要重新取回时才用已有 artifactId。',
   'Inset 用在目标元素位于容器内部的场景。四种 Inset 都用 selector 指目标、scope 指容器，省略 reference。例如检查 .nav 没有超出 .sidebar 的底边，用 bottomInset 与 min:0（comparison:"min",limit:0）。两个独立元素之间的间距用 verticalSpacing 或 horizontalSpacing，以 reference 指定另一个元素。若 .search 位于 .sidebar 外，应用 verticalSpacing。',
   '样式改动按用户要求在相关视口验收。先用 inspect 确认可见性及父子关系。仅在用户要求贴边时检查边距接近零。日期页可能自动选中今天，先看实际状态，再断言所需行为。',
@@ -59,7 +59,7 @@ export const runCommandTool = {
   type: 'function',
   function: {
     name: 'run_command',
-    description: '运行程序、后端测试或独立浏览器验收。读取项目文件使用 workspace_files read，搜索可用 rg，列目录可用 ls，Shell 文件查看命令会被拒绝。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图用 browser_operate。',
+    description: '运行程序、后端测试或独立浏览器验收。项目文件操作优先使用 workspace_files，需要时也可使用 Shell。checks 至少需要一个 assert_text、assert_value、assert_count 或 assert_layout，每次新开页面。逐步浏览、点击、查看 DOM 或截图优先用 browser_operate。',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -75,7 +75,7 @@ export const runCommandTool = {
           type: 'object', additionalProperties: false, required: ['actions'],
           description: '独立浏览器验收步骤。每次从新的页面和测试数据库副本开始。actions 必须至少有一个 assert_text、assert_value、assert_count 或 assert_layout。deliverSummary 写在 run_command 顶层。',
           properties: {
-            page: { ...page, description: '项目内的 HTML 文件，默认 index.html。' },
+            page: { ...page, description: '项目内的 HTML 文件，可带查询参数和锚点，默认 index.html。' },
             viewport: { ...viewport, description: '验收视口，默认 1050 × 730。' },
             actions: { ...actions, maxItems: maxAcceptanceActions, items: browserActionSchema(actionProperties, true) }
           }
@@ -101,20 +101,6 @@ export function ensureObject(value, allowed, field) {
     return JSON.stringify(key.slice(0, 60)) + (replacement ? ' 请改用 ' + replacement : '');
   });
   throw new CommandArgumentError(field + ' 不支持字段 ' + fixes.join('、') + '。可用字段：' + Object.keys(allowed).join('、') + '。');
-}
-
-function rejectShellFileReads(script) {
-  // Match command positions, including paths, wrappers and nested shells. This is
-  // a tool-routing guard, not an isolation boundary for arbitrary programs.
-  const fileCommand = /(?:^|[\n;&|()\x60]|\$\(|\b(?:sudo|env|command|exec|busybox)\s+|\b(?:bash|sh)\s+-c\s+["'])\s*(?:["']?(?:\/[\w.-]+)*\/)?["']?(?:cat(?!\s*(?:>{1,2}\s*[^\s;&|<>]+\s*)?<<)|tac|sed|awk|gawk|mawk|grep|egrep|fgrep|head|tail|less|more|find|tree|od|hexdump|xxd|strings)["']?(?=\s|$)/m;
-  const fileApi = /\b(?:readFileSync|readFile|createReadStream|readTextFile|read_text|read_bytes)\s*\(|\b(?:open|io\.open)\s*\([^\n)]*\)\s*\.\s*(?:read|readline|readlines)\s*\(/;
-  const pythonRead = /\bopen\s*\(\s*(['"])[^'"]+\1\s*(?:\)|,\s*['"]r[bt]?['"]\s*\))/;
-  const inputFile = /(?:^|\s)<\s*(?!<)(?:["']|[./$]|[\w-]+\.[\w.-]+(?:\s|$))/m;
-  const stdinLimiter = /(\|[ \t]*)(?:\/(?:[\w.-]+\/)*?)?(?:head|tail)(?:[ \t]+(?:-[0-9]+|-[cn][ \t]*[+-]?\d+|--(?:bytes|lines)(?:=|[ \t]+)[+-]?\d+|--))*(?:[ \t]+-)?[ \t]*(?=$|[\r\n;|&)]|>{1,2}[ \t]*[^\s<>;&|]+[ \t]*(?:$|[\r\n;|&)]))/gm;
-  const directFileCommands = script.replace(stdinLimiter, '$1');
-  if (fileCommand.test(directFileCommands) || fileApi.test(script) || pythonRead.test(script) || inputFile.test(script)) {
-    throw new CommandArgumentError('此 Shell 文件查看方式已禁用，搜索可用 rg，列目录可用 ls。请使用 workspace_files：列出文件 {"operation":"read"}；读取全文 {"operation":"read","paths":["server.js"]}；搜索 {"operation":"read","search":{"terms":["handleTransactions"],"paths":["server.js"],"contextLines":2}}。已提供的源码直接使用，修改用 write。');
-  }
 }
 
 const actionAliases = { type: 'action', text: 'value', count: 'minCount/maxCount', timeout: 'run_command 的 timeoutMs（仅限 shell）' };
@@ -152,8 +138,6 @@ export function validateCommand(args) {
     throw new CommandArgumentError('command 必须是非空 shell 字符串。');
   }
   if (command?.includes('[历史命令正文已省略')) throw new CommandArgumentError('这是已完成命令的历史摘要。请按当前源码编写本次需要执行的命令。');
-  if (command) rejectShellFileReads(command);
-  if (regression?.script) rejectShellFileReads(regression.script);
   if (!command && verification === undefined) {
     throw new CommandArgumentError('请提供 command。若要正式验证页面，请传 verification:"browser" 和 checks。');
   }
@@ -178,11 +162,12 @@ export function validateCommand(args) {
     checks[field] ??= args[field];
   }
   const targetPage = checks.page ?? 'index.html';
-  if (typeof targetPage !== 'string' || !targetPage.endsWith('.html') || !webSourcePath.test(targetPage)) {
-    throw new CommandArgumentError('checks.page 填项目内的 HTML 文件名，例如 "index.html"；首页可省略。');
+  const destination = browserDestination(targetPage);
+  if (!destination) {
+    throw new CommandArgumentError('checks.page 填项目内的 HTML 文件名，例如 "index.html" 或 "herb.html?id=shigao"；首页可省略。');
   }
   if (checks.viewport !== undefined) ensureObject(checks.viewport, viewport.properties, 'checks.viewport');
-  const launch = normalizeBrowserContext(checks, { [targetPage]: true });
+  const launch = normalizeBrowserContext(checks, { [destination.page]: true });
   if (launch.error) throw new CommandArgumentError(launch.error);
   if (Array.isArray(checks.actions) && checks.actions.length <= maxAcceptanceActions) {
     const normalized = [];

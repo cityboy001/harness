@@ -6,6 +6,7 @@ import { buildWebsite } from "./generation.mjs";
 import { isDeepSeek, PublicError, retryModelCompletion, supportsImageInput } from "./models.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
 import { loadProjectMemory } from "./project-memory.mjs";
+import { isAgentMaterialPath, workspaceSnapshotFits } from "./project-files.mjs";
 import { runWebAgent } from "./web-agent.mjs";
 import { workspaceSourceDigest } from "./workspace-source.mjs";
 
@@ -67,6 +68,8 @@ export function createWebsiteGenerator({
           );
     signal.throwIfAborted();
     if (modelId !== "demo" && (!resume || continuingWebAgent)) {
+      const materials = Object.keys(baseline ?? {}).some(isAgentMaterialPath)
+        ? undefined : store.readAgentMaterials(item.id);
       let testDatabase;
       function startingDatabase() {
         if (!prior) return undefined;
@@ -94,20 +97,41 @@ export function createWebsiteGenerator({
         supplement,
         files: baseline,
         checkpoint,
-        ...(isDeepSeek(model) && {
-          fullHistory: store.all(
-            "SELECT messages FROM web_agent_history WHERE message_id = ? ORDER BY sequence",
+        materials,
+        saveMaterials(changes) {
+          store.transaction(() => {
+            const current = new Map(store.readAgentMaterials(item.id).map(entry => [entry.path, entry]));
+            for (const change of changes) {
+              const fingerprint = current.get(change.path)?.fingerprint ?? null;
+              if (fingerprint !== change.before && fingerprint !== change.fingerprint) {
+                throw new PublicError(409, "资料 " + change.path + " 已被另一轮更新。请在新一轮读取最新文件后再修改。");
+              }
+              if (change.content === null) current.delete(change.path);
+              else current.set(change.path, change);
+            }
+            if (!workspaceSnapshotFits(Object.fromEntries([...current].map(([path, entry]) => [path, entry.content])))) {
+              throw new PublicError(422, "项目资料超过 256 个文件或 12 MB 的限制。请清理 agent-materials 后再保存。");
+            }
+            for (const { path, content, fingerprint } of changes) {
+              if (content === null) store.run("DELETE FROM project_agent_materials WHERE project_id = ? AND path = ?", item.id, path);
+              else store.run(`INSERT INTO project_agent_materials VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content, fingerprint = excluded.fingerprint`,
+                item.id, path, content, fingerprint);
+            }
+          });
+        },
+        fullHistory: store.all(
+          "SELECT messages FROM web_agent_history WHERE message_id = ? ORDER BY sequence",
+          messageId,
+        ).flatMap(({ messages }) => JSON.parse(messages)),
+        appendHistory(messages) {
+          store.run(
+            "INSERT INTO web_agent_history SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM web_agent_history WHERE message_id = ?",
             messageId,
-          ).flatMap(({ messages }) => JSON.parse(messages)),
-          appendHistory(messages) {
-            store.run(
-              "INSERT INTO web_agent_history SELECT ?, coalesce(max(sequence), 0) + 1, ? FROM web_agent_history WHERE message_id = ?",
-              messageId,
-              JSON.stringify(messages),
-              messageId,
-            );
-          },
-        }),
+            JSON.stringify(messages),
+            messageId,
+          );
+        },
         signal,
         timeoutMs: config.generationTimeoutMs,
         maxTokens: isDeepSeek(model)
@@ -120,7 +144,7 @@ export function createWebsiteGenerator({
             model,
             messages,
             maxTokens,
-            options,
+            { ...options, websiteHistory: true },
             (attempt, reason) =>
               onActivity("正在第 " + attempt + " 次重试模型请求…", reason),
           );
@@ -144,7 +168,9 @@ export function createWebsiteGenerator({
           ((toolSignal, options) =>
             openWebWorkspace(
               messageId,
-              baseline,
+              materials?.length && !options.reopen
+                ? { ...baseline, ...Object.fromEntries(materials.map(({ path, content }) => [path, content])) }
+                : baseline,
               options.reopen ? undefined : startingDatabase(),
               toolSignal,
               options,

@@ -5,9 +5,12 @@ import { isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxTextFileBytes, ma
 
 export const webSourcePath = projectFilePath;
 export const maxWorkspaceSourceFiles = maxWorkspaceFiles;
-// 不超过此大小的源码一律返回全文，避免按行截断后再反复读取。
 export const maxFullSourceBytes = maxTextFileBytes;
 export const maxWorkspaceSourceBytes = maxWorkspaceFileBytes;
+const sourceReadBudget = 48 * 1024;
+const sourceReplyBudget = 128 * 1024;
+const sourcePageLines = 400;
+const maxSourceSearchTerms = 20;
 export function workspaceSourceDigest(files) {
   const entries = Object.entries(files ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return createHash('sha256').update(JSON.stringify(entries.map(([path, content]) => isBinaryFile(content)
@@ -21,23 +24,24 @@ const line = { type: 'integer', minimum: 1 };
 export const sourceSearchExample = JSON.stringify({ search: { terms: ['.grid{'], paths: ['app.css'], contextLines: 1 } });
 
 const readProperties = {
-  paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '一次读取所列文件的全文，例如 ["index.html","app.css"]。' },
+  paths: { type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles, items: path, description: '批量读取指定文件。小文件可返回全文，长文件返回一页及继续读取的位置。' },
   search: {
     type: 'object', additionalProperties: false, required: ['terms'],
     description: '在 search 内填写 terms、可选的 paths 和 contextLines。',
     properties: {
-      terms: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string', minLength: 1, maxLength: 120 },
-        description: '区分大小写的字面字符串。返回每个关键词最多 10 个匹配位置。' },
+      terms: { type: 'array', minItems: 1, maxItems: maxSourceSearchTerms, items: { type: 'string', minLength: 1, maxLength: 120 },
+        description: `可传 1 至 ${maxSourceSearchTerms} 个区分大小写的字面关键词。每个关键词最多返回 10 个匹配位置。` },
       paths: { type: 'array', minItems: 1, maxItems: 12, items: path, description: '省略时查整个项目。' },
       contextLines: { type: 'integer', minimum: 0, maximum: 8, description: '命中行前后的行数，默认 2。设为 0 时只返回匹配位置。' }
     }
   },
-  refresh: { type: 'boolean', description: '源码未变但确实需要重新查看同一批片段时设为 true。' },
+  refresh: { type: 'boolean', description: '设为 true 可重新检查磁盘上的文件版本。' },
   reads: {
     type: 'array', minItems: 1, maxItems: maxWorkspaceSourceFiles,
     items: { type: 'object', additionalProperties: false, required: ['path'],
       properties: { path, startLine: { ...line, description: '含起始行，省略时从第 1 行开始。' },
-        endLine: { ...line, description: '含结束行。不超过 3MB 的文件会忽略行号并返回全文。' } } }
+        endLine: { ...line, description: '含结束行。省略时读取一页。' },
+        startColumn: { ...line, description: '从超长单行的该列继续，使用回包 nextReads 中的位置。' } } }
   }
 };
 
@@ -140,7 +144,7 @@ export const workspaceFilesTool = {
   type: 'function',
   function: {
     name: 'workspace_files',
-    description: '操作项目工作区的文本和二进制文件。read 列出、读取或搜索，例如 ' + sourceSearchExample +
+    description: '操作项目工作区的文本和二进制文件。read 无参数时列文件信息，search 定位，reads 读指定行，paths 批量读小文件。例如 ' + sourceSearchExample +
       '。用 read 查询源码，优先一次查多个文件或关键词。view 按项目路径看图。write 可同时新增、修改、移动、删除不同文件，并用 read 查询或 view 看写入后的文件。删除用 changes 中的 null。' +
       '先下载到候选路径并看图：' + candidateExample + '。选定后原子更新引用并清理：' + commitImageExample +
       '。transfers 可直接覆盖已有目标，每个目标只能写一次，不要先用 changes 删除它。原样移动保持扩展名类型。edits 可对同一文件顺序提交多条。读写示例：{"operation":"write","changes":{"notes.txt":"新内容","unused.svg":null},"read":{"paths":["index.html","notes.txt"]}}。',
@@ -209,9 +213,9 @@ export function validateSourceInspection(input) {
   let contextLines;
   if (search !== undefined) {
     if (!hasOnly(search, ['terms', 'paths', 'contextLines']) || !Array.isArray(search.terms) ||
-        !search.terms.length || search.terms.length > 8 || search.terms.some(term =>
+        !search.terms.length || search.terms.length > maxSourceSearchTerms || search.terms.some(term =>
           typeof term !== 'string' || !term.trim() || term.length > 120 || /[\r\n]/.test(term))) {
-      bad('search.terms 需要 1 至 8 个非空的单行关键词，每个最多 120 字符。');
+      bad(`search.terms 需要 1 至 ${maxSourceSearchTerms} 个非空的单行关键词，每个最多 120 字符。`);
     }
     if (search.paths !== undefined && (!Array.isArray(search.paths) || !search.paths.length ||
         search.paths.length > 12 || !search.paths.every(validPath))) bad('search.paths 需要 1 至 12 个项目内的源码路径。');
@@ -224,8 +228,9 @@ export function validateSourceInspection(input) {
     }
   }
   if (sections !== undefined && (!Array.isArray(sections) || !sections.length || sections.length > maxWorkspaceSourceFiles || sections.some(read =>
-    !hasOnly(read, ['path', 'startLine', 'endLine']) || !validPath(read.path) ||
+    !hasOnly(read, ['path', 'startLine', 'endLine', 'startColumn']) || !validPath(read.path) ||
     (read.startLine !== undefined && !validLine(read.startLine)) ||
+    (read.startColumn !== undefined && !validLine(read.startColumn)) ||
     (read.endLine !== undefined && (!validLine(read.endLine) || read.endLine < (read.startLine ?? 1)))))) {
     bad('reads 需要项目内路径和有效的行号区间，结束行须大于或等于起始行。');
   }
@@ -377,6 +382,46 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
   return diff;
 }
 
+function readSourcePage(lines, { startLine, endLine, startColumn = 1 }, budget) {
+  const page = [];
+  const lastLine = Math.min(endLine, startColumn > 1 ? startLine : startLine + sourcePageLines - 1);
+  let line = startLine;
+  let column = startColumn;
+  for (; line <= lastLine; line++, column = 1) {
+    const text = omitEncodedImages(lines[line - 1]).slice(column - 1);
+    const delimiterBytes = page.length ? 2 : 0;
+    const bytes = Buffer.byteLength(JSON.stringify(text)) - 2;
+    if (bytes + delimiterBytes > budget) {
+      if (!page.length && budget > 0) {
+        let end = 0;
+        for (const character of text) {
+          const size = Buffer.byteLength(JSON.stringify(character)) - 2;
+          if (size > budget) break;
+          budget -= size;
+          end += character.length;
+        }
+        if (end) {
+          page.push(text.slice(0, end));
+          column += end;
+        }
+      }
+      break;
+    }
+    budget -= bytes + delimiterBytes;
+    page.push(text);
+  }
+  const partialLine = startColumn > 1 || column > 1 && line === startLine;
+  return { budget,
+    ...(page.length && { snippet: { startLine, endLine: partialLine && line === startLine ? line : line - 1,
+      ...(partialLine && { partialLine: true, startColumn }), content: page.join('\n') } }),
+    ...(line <= endLine && { next: { startLine: line, endLine, ...(column > 1 && { startColumn: column }) } }) };
+}
+
+export function boundSourceInspection(result) {
+  if (Buffer.byteLength(JSON.stringify(result)) <= sourceReplyBudget) return result;
+  return { status: 'failed', error: '读取结果超过单次 128 KiB 上限。请减少本次的文件、搜索范围或读取区间。' };
+}
+
 export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
   const { all, search, reads } = validateSourceInspection(input);
   const sources = all || (search && !search.paths) ? new Map(Object.entries(await allFiles())) : new Map();
@@ -388,11 +433,11 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
   const lines = new Map([...sources].filter(([name, source]) => typeof source === 'string' && !legacyBitmapPath.test(name)).map(([name, source]) =>
     [name, source ? source.replace(/\r?\n$/, '').split(/\r?\n/) : []]));
   const ranges = new Map();
-  const fullPaths = new Set(all ? sources.keys() :
-    reads.filter(read => read.startLine === undefined && read.endLine === undefined).map(read => read.path));
-  function addRange(name, startLine, endLine) {
+  const fullPaths = new Set(reads.filter(read => read.startLine === undefined && read.endLine === undefined &&
+    read.startColumn === undefined).map(read => read.path));
+  function addRange(name, startLine, endLine, startColumn) {
     if (!ranges.has(name)) ranges.set(name, []);
-    ranges.get(name).push({ startLine, endLine });
+    ranges.get(name).push({ startLine, endLine, ...(startColumn > 1 && { startColumn }) });
   }
   for (const read of reads) {
     if (fullPaths.has(read.path)) continue;
@@ -401,7 +446,9 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     const from = read.startLine ?? 1;
     const end = Math.min(read.endLine ?? sourceLines.length, sourceLines.length);
     if (from > end) issues.push({ path: read.path, startLine: from, totalLines: sourceLines.length, error: '请求范围内没有源码行。' });
-    else addRange(read.path, from, end);
+    else if ((read.startColumn ?? 1) > omitEncodedImages(sourceLines[from - 1]).length + 1) {
+      issues.push({ path: read.path, startLine: from, error: '起始列超过该行范围。' });
+    } else addRange(read.path, from, end, read.startColumn);
   }
   const matches = search?.terms.map(term => ({ term, locations: [], truncated: false })) ?? [];
   if (search) {
@@ -423,8 +470,11 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     }
   }
   const files = [];
-  const imagePaths = all ? sources.keys() : [...reads.map(read => read.path), ...(search?.paths ?? [])];
-  for (const name of new Set([...fullPaths, ...ranges.keys(), ...[...imagePaths].filter(name => !textProjectFile.test(name))])) {
+  const nextReads = [];
+  let budget = sourceReadBudget;
+  const requestedPaths = all ? sources.keys() : [...reads.map(read => read.path), ...ranges.keys(),
+    ...(search?.paths ?? []).filter(name => !textProjectFile.test(name))];
+  for (const name of new Set(requestedPaths)) {
     const source = sources.get(name);
     const bytes = isBinaryFile(source) ? source : legacyBitmapBytes(name, source);
     if (bytes) {
@@ -435,11 +485,28 @@ export async function inspectWorkspaceSource(input, { readFile, allFiles }) {
     const sourceLines = lines.get(name);
     if (!sourceLines) continue;
     const revision = createHash('sha256').update(source).digest('hex');
-    const complete = fullPaths.has(name) || Buffer.byteLength(source) <= maxFullSourceBytes;
-    const snippets = complete ? [{ startLine: 1, endLine: sourceLines.length, content: omitEncodedImages(source) }]
-      : mergeLineRanges(ranges.get(name)).map(({ startLine, endLine }) =>
-        ({ startLine, endLine, content: omitEncodedImages(sourceLines.slice(startLine - 1, endLine).join('\n')) }));
-    files.push({ path: name, revision, totalLines: sourceLines.length, ...(complete && { complete }), snippets });
+    const file = { path: name, revision, size: Buffer.byteLength(source), totalLines: sourceLines.length, snippets: [] };
+    files.push(file);
+    const whole = fullPaths.has(name);
+    if (whole && sourceLines.length <= sourcePageLines) {
+      const content = omitEncodedImages(source);
+      const bytes = Buffer.byteLength(JSON.stringify(content)) - 2;
+      if (bytes <= budget) {
+        budget -= bytes;
+        file.complete = true;
+        file.snippets.push({ startLine: 1, endLine: sourceLines.length, content });
+        continue;
+      }
+    }
+    const selected = ranges.get(name) ?? [];
+    const pages = whole ? [{ startLine: 1, endLine: sourceLines.length }]
+      : [...mergeLineRanges(selected.filter(range => !range.startColumn)), ...selected.filter(range => range.startColumn)];
+    for (const range of pages) {
+      const page = readSourcePage(sourceLines, range, budget);
+      budget = page.budget;
+      if (page.snippet) file.snippets.push(page.snippet);
+      if (page.next) nextReads.push({ path: name, ...page.next });
+    }
   }
-  return { status: 'passed', matches, files, ...(issues.length && { issues }) };
+  return boundSourceInspection({ status: 'passed', matches, files, ...(nextReads.length && { nextReads }), ...(issues.length && { issues }) });
 }

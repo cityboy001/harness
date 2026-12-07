@@ -59,6 +59,10 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
       store.run('INSERT INTO projects VALUES (?, ?, ?, ?, NULL)', project, signup.json().user.id, '移动预览', Date.now());
       store.insertRevision(revision, project, 1, files);
       store.run('UPDATE projects SET active_revision = ? WHERE id = ?', revision, project);
+      store.run(`INSERT INTO messages (id,project_id,prompt,model_id,model_name,state,response,created,result_type,context_usage)
+        VALUES (?,?,?,'platform','DeepSeek','complete',?,?,'answer',?)`, '44444444444444444444444444444444',
+        project, '先前的问题', '先前的回复', Date.now(),
+        JSON.stringify({ model: 'deepseek-flash', inputTokens: 32600, cacheHitTokens: 24450, cacheMissTokens: 8150 }));
     });
   } finally { store.db.close(); }
   const previewDatabase = join(data, 'previews', revision);
@@ -176,6 +180,10 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
   assert.equal(await desktop.getByRole('navigation', { name: '建站工作区视图' }).isVisible(), false);
 
   const slider = desktop.getByRole('slider', { name: '思考强度' });
+  const contextUsage = desktop.locator('.composer-context');
+  assert.match(await contextUsage.innerText(), /32\.6K \/ 1M token/);
+  assert.match(await contextUsage.innerText(), /剩余 96\.7%/);
+  assert.match(await contextUsage.innerText(), /DeepSeek 缓存命中率\s+75%/);
   assert.equal(await desktop.getByText('思考模式', { exact: true }).count(), 0);
   const sent = [];
   await desktop.route('**' + projectApi + '/generate', async route => {
@@ -208,17 +216,18 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
   });
   assert.equal(generation.statusCode, 202, generation.body);
   const id = generation.json().id;
-  const generationStore = openStore(data);
+  const generationStore = new DatabaseSync(join(data, 'platform.sqlite'), { readOnly: true });
   try {
+    const generationState = generationStore.prepare('SELECT state, response, result_type FROM messages WHERE id = ?');
     let result;
     for (let attempt = 0; attempt < 60; attempt++) {
-      result = generationStore.get('SELECT state, response, result_type FROM messages WHERE id = ?', id);
+      result = generationState.get(id);
       if (result?.state !== 'running') break;
       await delay(100);
     }
     assert.equal(result?.state, 'complete', result?.response);
     assert.equal(result.result_type, 'revision', result?.response);
-  } finally { generationStore.db.close(); }
+  } finally { generationStore.close(); }
   await embedded.getByRole('heading', { name: '每日待办' }).waitFor({ timeout: 12000 });
   assert.notEqual(await frame.getAttribute('src'), firstPreview.href);
   assert.equal(await frame.getAttribute('data-retained'), 'preview');

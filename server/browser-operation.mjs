@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { browserActionSchema, browserTool, normalizeBrowserContext, previewActionError, previewActions } from './generation-browser.mjs';
+import { browserActionSchema, browserDestination, browserTool, normalizeBrowserContext, previewActionError, previewActions } from './generation-browser.mjs';
 import { CommandArgumentError, ensureObject } from './web-command.mjs';
-import { webSourcePath } from './workspace-source.mjs';
 
 export const browserOperationInstructions = readFileSync(new URL('./browser-operation.md', import.meta.url), 'utf8').trim();
 
@@ -11,7 +10,8 @@ const actionFields = {
   action: { type: 'string', enum: actionNames },
   selector: actions.items.properties.selector,
   value: actions.items.properties.value,
-  timeoutMs: actions.items.properties.timeoutMs
+  timeoutMs: actions.items.properties.timeoutMs,
+  match: actions.items.properties.match,
 };
 const operations = {
   open: ['page', 'viewport', 'actions'],
@@ -24,7 +24,7 @@ const properties = {
   operation: { type: 'string', enum: Object.keys(operations), description: 'open 启动 Chromium 或新开页面，list 查看标签页，act 在已有页执行步骤，navigate 切换项目 HTML，close 关闭指定标签页或整个 Chromium。' },
   tabId: { type: 'string', description: 'act 和 navigate 必填。close 省略时关闭任务的 Chromium，下一次 open 可重新启动。复制 open 结果的 browserPage.current.tabId 或 list 结果的 pages[].tabId。' },
   documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
-  page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，open 默认为 index.html，navigate 必填。' },
+  page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，可带查询参数和锚点，例如 herb.html?id=shigao。open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
   actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。断言用 run_command 的 checks。',
     items: browserActionSchema(actionFields) }
@@ -69,16 +69,19 @@ export function validateBrowserOperation(input) {
   if (documentId !== undefined && (typeof documentId !== 'string' || !documentId.trim())) {
     throw new CommandArgumentError('documentId 请复制 browserPage.current.id 或 pages[].id。');
   }
-  if ((target !== undefined || operation === 'navigate') &&
-      (typeof target !== 'string' || !target.endsWith('.html') || !webSourcePath.test(target))) {
-    throw new CommandArgumentError('page 必须是项目内的 HTML 路径，例如 "index.html"。');
+  let destination;
+  if (target !== undefined || operation === 'navigate') {
+    destination = browserDestination(target);
+    if (!destination) {
+      throw new CommandArgumentError('page 必须是项目内的 HTML 路径，可带查询参数，例如 "herb.html?id=shigao"。');
+    }
   }
   if (size !== undefined) {
     ensureObject(size, viewport.properties, 'viewport');
     const launch = normalizeBrowserContext({ viewport: size }, { 'index.html': true });
     if (launch.error) throw new CommandArgumentError(launch.error);
   }
-  if (steps === undefined && operation !== 'act') return input;
+  if (steps === undefined && operation !== 'act') return { ...input, ...destination };
   if (Array.isArray(steps)) {
     for (const [index, step] of steps.entries()) {
       if (!actionNames.includes(step?.action)) {
@@ -89,5 +92,5 @@ export function validateBrowserOperation(input) {
   }
   const error = previewActionError(steps);
   if (error) throw new CommandArgumentError('actions 无效。' + error.replace(/^tests/u, 'actions'));
-  return { ...input, actions: previewActions(steps) };
+  return { ...input, ...destination, actions: previewActions(steps) };
 }

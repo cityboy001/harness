@@ -81,9 +81,12 @@ test('saved previews and Agent workspaces load the same private backend modules'
     'index.html': '<h1>Modular backend</h1>',
     'server.js': entry,
     'backend/routes.js': 'import { table } from "./data/table.mjs";' +
+      'import content from "./资料/原文.txt"; import metadata from "./资料/索引.json";' +
       'export function setup() { db.insert(table, { name: "initial" }); }' +
-      'export function handle() { return { status: 200, body: db.list(table) }; }',
+      'export function handle({ path }) { return { status: 200, body: path.endsWith("/book") ? { content, metadata } : db.list(table) }; }',
     'backend/data/table.mjs': source,
+    'backend/资料/原文.txt': '工程手册原文',
+    'backend/资料/索引.json': '{"chapters":3}',
   };
   const { cookie, url } = await startPreviewFixture(app, root, origin, projectFiles);
   const preview = await app.inject({ url: url + '?frame=1', headers: { cookie } });
@@ -91,7 +94,9 @@ test('saved previews and Agent workspaces load the same private backend modules'
   const pageRequest = path => app.nativePreview.inject({ url: path, headers: { host } });
   assert.equal((await pageRequest('/api/rows')).statusCode, 200);
   assert.deepEqual((await pageRequest('/api/rows')).json(), []);
+  assert.deepEqual((await pageRequest('/api/book')).json(), { content: '工程手册原文', metadata: { chapters: 3 } });
   assert.equal((await pageRequest('/backend/routes.js')).statusCode, 404);
+  assert.equal((await pageRequest(encodeURI('/backend/资料/原文.txt'))).statusCode, 404);
 
   const workspace = await createCandidateWorkspace({ files: projectFiles });
   t.after(() => workspace.close());
@@ -102,6 +107,7 @@ test('saved previews and Agent workspaces load the same private backend modules'
   };
   assert.equal((await rows())[0].name, 'initial');
   assert.equal((await workspace.checkBackend()).status, 'passed');
+  assert.deepEqual(await (await fetch(workspace.url + '/api/book')).json(), { content: '工程手册原文', metadata: { chapters: 3 } });
   assert.equal((await fetch(workspace.url + '/backend/data/table.mjs')).status, 404);
   assert.equal((await workspace.snapshot()).files['backend/data/table.mjs'], source);
 

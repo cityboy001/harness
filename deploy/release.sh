@@ -112,7 +112,7 @@ DOCKERFILE
 sudo -n docker image tag "$preview_image" "$previous_preview_image"
 sudo -n docker build --network=none --pull=false -t "$next_preview_image" -f - "$stage" <<DOCKERFILE
 FROM $previous_preview_image
-COPY server/guest.mjs /runner/guest.mjs
+COPY server/guest.mjs server/project-files.mjs /runner/
 DOCKERFILE
 
 # Exercise the actual preview image with a backend above the old 24 KB limit.

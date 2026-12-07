@@ -8,6 +8,7 @@ import {
 import { ApiError, api, imageOnlyPrompt, message, type ChatChange, type Conversation, type Model, type Project, type ProjectChat, type ProjectKind, type ProjectWorkspace, type ShareLink, type User, type KnowledgeDocumentSelection, type ArtifactSelection, type ImageInputMode } from './api';
 import PreviewFrame from './PreviewFrame.vue';
 import ProjectDataPane from './ProjectDataPane.vue';
+import ComposerContext from './ComposerContext.vue';
 import AgentRunDetails from './AgentRunDetails.vue';
 import AgentErrors from './AgentErrors.vue';
 import ChatSwitcher from './ChatSwitcher.vue';
@@ -109,7 +110,8 @@ const {
 });
 
 const {
-  tab, source, sourceFile, fileNames, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
+  tab, source, sourceFile, fileNames, fileSizes, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
+  material, materialText, materialError, materialDownloadUrl,
   preview, activePreviewRevision, previewError, starting, dataOpened,
   loadPreview, loadSource, resetWebsitePreview, setTab, startPreview, stopPreview
 } = useWebsitePreview(currentProject, workspaceError);
@@ -527,6 +529,7 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     void loadAttachments(true);
   }
   const changed = result.project.revision !== currentProject.value?.revision;
+  const generationFinished = activeGeneration.value !== null && result.activeGeneration === null;
   if (partial) {
     if (!result.messages.length && !changed) result.messages = conversation.value;
     else {
@@ -565,7 +568,8 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     }
   }
   if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
-  if (changed && tab.value === 'source') void loadSource();
+  if (generationFinished && (tab.value === 'source' || source.value)) void loadSource(true);
+  else if (changed && tab.value === 'source') void loadSource();
 }
 function sendOnEnter(event: KeyboardEvent) {
   if (event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -930,7 +934,7 @@ onUnmounted(() => {
                   :project-id="currentProject.id" :item="item" :web-timeline="currentProject.kind === 'website'" />
                 <p v-if="item.state === 'running'" v-show="!item.agent_question" class="in-progress"><LoaderCircle class="spin" :size="16" /> {{ item.agent_progress || '正在处理你的请求…' }}</p>
                 <p v-else-if="item.state !== 'failed' && item.response">{{ item.response }}</p>
-                <button v-if="item.state === 'stopped' || (item.state === 'complete' && item.result_type === 'answer' && item.has_checkpoint)"
+                <button v-if="item.state === 'stopped'"
                   class="quiet retry" :disabled="running || sending" @click="generate(item.prompt, item.model_id, item.has_checkpoint ? item.id : undefined, undefined, undefined, undefined, item.artifact_selection)"><RotateCw :size="14" /> {{ item.has_checkpoint ? '继续任务' : '重试' }}</button>
               </div>
             </div>
@@ -996,6 +1000,7 @@ onUnmounted(() => {
               <button v-else class="primary send" type="submit" :disabled="(!prompt.trim() && !hasReadyImage) || !activeModel?.available || sending || loadingChat || hasPendingAttachments"><Send :size="15" /> 发送</button>
             </div>
           </form>
+          <ComposerContext :model="activeModel" :history="conversation" />
         </div>
       </aside>
       <div class="workspace-divider" role="separator" tabindex="0" aria-orientation="vertical"
@@ -1042,18 +1047,27 @@ onUnmounted(() => {
           </div>
         </div>
         <ProjectDataPane v-if="dataOpened" v-show="tab === 'data'" :project-id="currentProject.id" :revision="currentProject.revision" />
-        <div v-if="source" v-show="tab === 'source'" class="source-stage">
+        <div v-if="source && fileNames.length" v-show="tab === 'source'" class="source-stage">
           <nav aria-label="项目文件">
             <span class="source-nav-label">文件</span>
-            <SourceFileTree :files="fileNames" :selected="sourceFile" @select="sourceFile = $event" />
+            <SourceFileTree :files="fileNames" :file-sizes="fileSizes" :selected="sourceFile" @select="sourceFile = $event" />
           </nav>
           <section class="source-editor" aria-label="源码查看器">
             <header class="source-file-heading">
               <ImageIcon v-if="previewImage" :size="15" aria-hidden="true" />
               <FileCode2 v-else :size="15" aria-hidden="true" />
               <span>{{ sourceFile }}</span>
+              <span v-if="fileSizes[sourceFile]" class="source-file-size">· {{ fileSizes[sourceFile] }}</span>
             </header>
-            <div v-if="previewImage && binaryFileUrl" class="source-image-pane">
+            <div v-if="material" class="source-file-meta">
+              <span>Agent 资料</span>
+              <a :href="materialDownloadUrl" :download="sourceDownloadName">下载文件</a>
+            </div>
+            <p v-if="materialError" class="error notice" role="alert">{{ materialError }}</p>
+            <div v-else-if="material && (!material.text || materialText === null)" class="source-file-meta">
+              <span>{{ material.text ? '正在读取资料…' : '下载查看文件内容' }}</span>
+            </div>
+            <div v-else-if="previewImage && binaryFileUrl" class="source-image-pane">
               <div class="source-file-meta">
                 <span>{{ binaryFile?.mime }} · {{ formatFileSize(binaryFile?.bytes ?? 0) }}</span>
                 <a :href="binaryFileUrl" :download="sourceDownloadName">下载文件</a>
@@ -1071,7 +1085,7 @@ onUnmounted(() => {
           </section>
         </div>
         <div v-else v-show="tab === 'source'" class="empty-preview">
-          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ currentProject.revision ? '正在读取源码' : '还没有源码' }}</h2>
+          <span class="large-icon"><Code2 :size="26" /></span><h2>{{ source ? '还没有文件' : '正在读取文件' }}</h2>
         </div>
       </section>
     </main>

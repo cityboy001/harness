@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
-import { createBrowserOperations } from '../server/browser-runner.mjs';
+import { browserTest, createBrowserOperations } from '../server/browser-runner.mjs';
 import { validateDshBrowserCall } from '../server/dsh-browser-tools.mjs';
+import { validateBrowserOperation } from '../server/browser-operation.mjs';
+import { validateCommand } from '../server/web-command.mjs';
 
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
 const browserCall = (name, input) => validateDshBrowserCall('mcp__playwright-mcp__browser_' + name, input);
@@ -22,6 +24,41 @@ test('optional observation targets and screenshot scale accept null as omission'
   assert.deepEqual(browserCall('snapshot', { target: '#qaPanel' }), { dsh: 'snapshot', target: '#qaPanel' });
   assert.throws(() => browserCall('click', {}), /缺少参数 target/);
   assert.throws(() => browserCall('click', { target: null }), /target 格式无效/);
+});
+
+test('browser operations accept local query and hash while keeping click targets unique', {
+  skip: !executablePath,
+}, async t => {
+  const files = {
+    'index.html': '<button hidden class="row">Hidden</button><button class="row">Visible</button><button class="row">Another</button>' +
+      '<output id="destination"></output><script>document.querySelector("#destination").textContent = location.search + location.hash</script>',
+    'server.js': 'function handle() { return {status:200,body:{ok:true}} }',
+  };
+  const workspace = await createCandidateWorkspace({ files }, { executablePath });
+  const browser = createBrowserOperations(workspace, { executablePath });
+  t.after(async () => { await browser.close(); await workspace.close(); });
+  const browse = input => browser.browse(validateBrowserOperation(input));
+  assert.throws(() => validateBrowserOperation({ operation: 'open', page: 'https://example.com/index.html?q=x' }), /项目内/);
+  const open = await browse({ operation: 'open', page: 'index.html?id=shigao#read',
+    actions: [{ action: 'wait_for', selector: '.row', match: 'any' }] });
+  assert.equal(open.status, 'passed', open.error);
+  assert.equal(open.browserPage.current.search, '?id=shigao');
+  assert.equal(open.browserPage.current.hash, '#read');
+  const tabId = open.browserPage.current.tabId;
+  const wrong = await browse({ operation: 'act', tabId, actions: [{ action: 'click', selector: '.row' }] });
+  assert.equal(wrong.status, 'failed');
+  assert.match(wrong.error ?? wrong.steps[0].error, /匹配到/);
+  const navigate = await browse({ operation: 'navigate', tabId, page: 'index.html?id=longgu' });
+  assert.equal(navigate.browserPage.current.search, '?id=longgu');
+  assert.equal(navigate.browserPage.current.hash, undefined);
+  const checks = validateCommand({ checks: { page: 'index.html?id=longgu#read', actions: [
+    { action: 'wait_for', selector: '.row', match: 'any' }, { action: 'assert_text', value: 'Visible' },
+    { action: 'assert_text', selector: '#destination', value: '?id=longgu#read', exact: true },
+  ] } });
+  assert.equal(checks.launch.search, '?id=longgu');
+  assert.equal(checks.launch.hash, '#read');
+  const acceptance = await browserTest({ ...checks.launch, files, actions: checks.steps }, { workspace, executablePath });
+  assert.equal(acceptance.status, 'passed', acceptance.error);
 });
 
 test('DSH can fill a form and run a script on the selected tab without replacing it', {

@@ -32,7 +32,7 @@ import {
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
 import { isBackendPath, isBinaryFile, legacyBitmapBytes, legacyBitmapPath, maxWorkspaceFiles,
-  maxWorkspaceImagesPerCall, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
+  maxBackendBundleBytes, maxWorkspaceImagesPerCall, projectDirectoryPath, projectFileMime, projectFileSize, textProjectFile, workspaceSnapshotFits } from "./project-files.mjs";
 
 const maxBody = 80000;
 const exec = promisify(execFile);
@@ -104,7 +104,7 @@ async function collectFiles(root, { bounded = false, includeBackend = false } = 
       if (
         entry.isDirectory() &&
         depth < 3 &&
-        /^[a-z0-9_-]{1,32}$/i.test(entry.name)
+        projectDirectoryPath.test(name)
       )
         await walk(name + "/", depth + 1);
       else if (
@@ -377,6 +377,9 @@ export async function createCandidateWorkspace(
     builtBackend = await buildProjectBackend(path => readProjectFile(root, path), builtBackend);
     return builtBackend.source;
   }
+  function backendSize() {
+    return { bytes: Buffer.byteLength(builtBackend.source), limitBytes: maxBackendBundleBytes };
+  }
   async function loadBackend() {
     let source;
     try {
@@ -636,6 +639,7 @@ export async function createCandidateWorkspace(
         return enqueue(async () => {
           const previous = await snapshotFiles();
           const diff = applySourceEdits(previous, input, downloads);
+          const backendChanged = Object.keys(diff).some(isBackendPath);
           const written = [];
           try {
             const entries = Object.entries(diff);
@@ -644,12 +648,12 @@ export async function createCandidateWorkspace(
               await writeProjectFile(root, name, value);
               written.push(name);
             }
-            if (Object.keys(diff).some(isBackendPath)) await loadBackend();
+            if (backendChanged) await loadBackend();
           } catch (error) {
             for (const name of written.reverse()) await writeProjectFile(root, name, previous[name] ?? null);
             throw error;
           }
-          return { status: "passed", files: written };
+          return { status: "passed", files: written, ...(backendChanged && { backendSize: backendSize() }) };
         });
       },
       async readFiles(paths) {
@@ -677,8 +681,10 @@ export async function createCandidateWorkspace(
       },
       async checkBackend() {
         try {
-          await enqueue(async () => guest.send({ type: "check", source: await compileBackend() }, 7000));
-          return { status: "passed" };
+          return await enqueue(async () => {
+            await guest.send({ type: "check", source: await compileBackend() }, 7000);
+            return { status: "passed", backendSize: backendSize() };
+          });
         } catch (error) {
           return { status: "failed", error: error.message };
         }

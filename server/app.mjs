@@ -18,7 +18,7 @@ import { chatCompletion, PublicError, retryModelCompletion } from "./models.mjs"
 import { closePptBrowser } from "./ppt-browser.mjs";
 import { makeNativePreview } from "./native-preview.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
-import { describeProjectFiles, isBackendPath, projectFileMime, projectFilePath } from "./project-files.mjs";
+import { describeProjectFiles, isAgentMaterialPath, isPrivateProjectPath, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import { makePreviewAccess, sendPreviewSiteFile } from "./preview-site.mjs";
 import { makePreviews } from "./preview.mjs";
@@ -271,8 +271,12 @@ export async function createApp(config) {
   }
   function previewFrameMetadata(version, root) {
     const pages = store.listProjectFiles(version.files).filter(path =>
-      projectFilePath.test(path) && path.endsWith('.html') && !isBackendPath(path));
+      projectFilePath.test(path) && path.endsWith('.html') && !isPrivateProjectPath(path));
     return { revision: version.id, root, pages };
+  }
+  function encodedFilename(path) {
+    return encodeURIComponent(path.split('/').at(-1)).replace(/['()*]/g, character =>
+      '%' + character.charCodeAt(0).toString(16).toUpperCase());
   }
   function sendProjectBinary(reply, path, version, messageId) {
     const bytes = typeof path === 'string' && projectFilePath.test(path)
@@ -283,7 +287,7 @@ export async function createApp(config) {
     const disposition = mime.startsWith('image/') ? 'inline' : 'attachment';
     return reply.header('Cache-Control', 'private, no-store')
       .header('X-Content-Type-Options', 'nosniff')
-      .header('Content-Disposition', disposition + '; filename="' + path.split('/').at(-1) + '"')
+      .header('Content-Disposition', `${disposition}; filename*=UTF-8''${encodedFilename(path)}`)
       .type(mime).send(bytes);
   }
   const shareProject = (row) => ({
@@ -697,12 +701,27 @@ export async function createApp(config) {
     return { ok: true };
   });
   route("GET", "/projects/:id/source", async (request) => {
-    const rev = revision(ownedProject(request));
+    const item = ownedProject(request);
+    const rev = item.active_revision ? revision(item) : null;
+    const materials = store.all(`SELECT path, fingerprint, length(CAST(content AS BLOB)) AS bytes,
+      typeof(content) = 'text' AS text FROM project_agent_materials WHERE project_id = ? ORDER BY path`, item.id);
     return {
-      revision: rev.id,
-      version: rev.version,
-      ...describeProjectFiles(store.readRevisionFiles(rev), { includeBackend: true }),
+      revision: rev?.id ?? null,
+      version: rev?.version ?? null,
+      ...describeProjectFiles(rev ? store.readRevisionFiles(rev) : {}, { includeBackend: true }),
+      materials,
     };
+  });
+  route("GET", "/projects/:id/source/material", async (request, reply) => {
+    const item = ownedProject(request);
+    const path = request.query?.path;
+    const row = typeof path === 'string' && isAgentMaterialPath(path) && projectFilePath.test(path)
+      ? store.get('SELECT content FROM project_agent_materials WHERE project_id = ? AND path = ?', item.id, path) : null;
+    if (!row) throw new PublicError(404, '找不到该项目资料。');
+    reply.header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff');
+    if (request.query?.view === '1') return { text: typeof row.content === 'string' ? row.content : null };
+    return reply.header('Content-Disposition', "attachment; filename*=UTF-8''" + encodedFilename(path))
+      .type('application/octet-stream').send(Buffer.from(row.content));
   });
   route("GET", "/projects/:id/data", async (request) => {
     const item = ownedProject(request);
@@ -962,7 +981,7 @@ export async function createApp(config) {
     reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
     const row = publicShare(request.params.token);
     if (request.query.revision !== row.id) throw new PublicError(409, '分享版本已更新。');
-    if (typeof request.query.path === 'string' && isBackendPath(request.query.path)) {
+    if (typeof request.query.path === 'string' && isPrivateProjectPath(request.query.path)) {
       throw new PublicError(404, '找不到该版本的文件。');
     }
     return sendProjectBinary(reply, request.query.path, { id: row.revision_id, files: row.files });

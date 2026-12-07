@@ -6,6 +6,9 @@ import { maxWorkspaceFileBytes, maxWorkspaceFiles, projectFilePath } from './pro
 
 await init();
 
+const textModule = /\.(?:txt|md|csv|wiki)$/i;
+const backendModule = /\.(?:m?js|json|txt|md|csv|wiki)$/i;
+
 export async function buildProjectBackend(readFile, previous) {
   const inputs = new Map();
   async function read(path) {
@@ -45,6 +48,7 @@ export async function buildProjectBackend(readFile, previous) {
       write: false,
       platform: 'neutral',
       format: 'iife',
+      charset: 'utf8',
       globalName: '__projectBackend',
       footer: { js: 'var handle = __projectBackend.handle, setup = __projectBackend.setup;' },
       logLevel: 'silent',
@@ -56,10 +60,10 @@ export async function buildProjectBackend(readFile, previous) {
             if (kind === 'entry-point') return { path: 'server.js', namespace: 'project' };
             const target = posix.normalize(posix.join(posix.dirname(importer), path));
             if (kind === 'import-statement' && /^\.\.?\//.test(path) &&
-                target.startsWith('backend/') && projectFilePath.test(target) && /\.m?js$/i.test(target)) {
+                target.startsWith('backend/') && projectFilePath.test(target) && backendModule.test(target)) {
               return { path: target, namespace: 'project' };
             }
-            return { errors: [{ text: `${importer}：仅支持静态导入 backend/ 内的项目 JavaScript 文件，请检查 ${path}。` }] };
+            return { errors: [{ text: `${importer}：仅支持静态导入 backend/ 内的 JavaScript、JSON 和文本资料，请检查 ${path}。` }] };
           });
           builder.onLoad({ filter: /.*/, namespace: 'project' }, async ({ path }) => {
             const contents = await read(path);
@@ -68,11 +72,12 @@ export async function buildProjectBackend(readFile, previous) {
             if (usedInputs.size >= maxWorkspaceFiles || sourceBytes > maxWorkspaceFileBytes) {
               return { errors: [{ text: '后端模块超过工作区的文件数量或大小限制。' }] };
             }
-            if (parse(contents, path)[0].some(item => item.type === 'dynamic')) {
+            const loader = textModule.test(path) ? 'text' : /\.json$/i.test(path) ? 'json' : 'js';
+            if (loader === 'js' && parse(contents, path)[0].some(item => item.type === 'dynamic')) {
               return { errors: [{ text: path + '：后端仅支持静态 import。' }] };
             }
             usedInputs.set(path, contents);
-            return { contents, loader: 'js' };
+            return { contents, loader };
           });
         },
       }],

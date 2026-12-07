@@ -790,6 +790,7 @@ button.kb-pptx-thumb[aria-current="page"] {
 .source-file-heading { display: flex; align-items: center; gap: 7px; padding: 8px 11px; border-bottom: 1px solid var(--line); color: var(--muted); font: .75rem/1.5 var(--mono); }
 .source-file-heading svg { flex-shrink: 0; }
 .source-file-heading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-file-heading .source-file-size { flex-shrink: 0; }
 .source-file-meta {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 11px; border-bottom: 1px solid var(--line); color: var(--muted); font: .75rem/1.5 var(--mono);

@@ -251,8 +251,8 @@ const builderDateFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long'
 });
 
-function deepSeekChineseMessages(messages) {
-  const { year, month, day, weekday } = Object.fromEntries(builderDateFormat.formatToParts().map(({ type, value }) => [type, value]));
+function deepSeekChineseMessages(messages, contextDate) {
+  const { year, month, day, weekday } = Object.fromEntries(builderDateFormat.formatToParts(contextDate).map(({ type, value }) => [type, value]));
   const reminder = { role: 'latest_reminder', content: `${year}-${month}-${day},${weekday},,Web,中文` };
   return messages.flatMap((message) => message.role === 'user' ? [reminder, message] : [message]);
 }
@@ -291,7 +291,7 @@ export async function chatCompletion(config, messages, maxTokens, options = {}) 
     ['deepseek-flash', 'deepseek-v4-pro'].includes(config.model);
   const payload = JSON.stringify({
     model: config.model,
-    messages: useChineseMetadata ? deepSeekChineseMessages(messages) : messages,
+    messages: useChineseMetadata ? deepSeekChineseMessages(messages, options.contextDate) : messages,
     max_tokens: maxTokens,
     ...(isDeepSeek(config) ? {
       thinking: { type: options.thinking ? 'enabled' : 'disabled' },

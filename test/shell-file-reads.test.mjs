@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateCommand } from '../server/web-command.mjs';
 
-test('shell file inspection is rejected with file tool examples before execution', () => {
+test('shell file inspection remains allowed when workspace_files is preferred', () => {
   for (const command of [
     "sed -n '30,60p' server.js",
     'pwd && grep -n handle server.js',
     'echo ready; /usr/bin/cat index.html',
     'node test.js | head -20 server.js',
     'head -n 20 server.js',
+    'head -c 1200 /tmp/zx/book.html',
+    'mkdir -p /tmp/zx && curl -fsSL "$PROJECT_URL" -o /tmp/zx/book.html && ls -l /tmp/zx && head -c 1200 /tmp/zx/book.html',
     'curl -fsS "$PROJECT_URL" | head -c 600 < server.js',
     'curl -fsS "$PROJECT_URL" | tail -20 server.js',
     'curl -fsS "$PROJECT_URL" | head -20 > out.txt server.js',
@@ -20,16 +22,10 @@ test('shell file inspection is rejected with file tool examples before execution
     'node -e "console.log(require(\'fs\').readFileSync(\'server.js\', \'utf8\'))"',
     'python -c "print(open(\'server.js\').read())"',
     'python -c "from pathlib import Path; print(Path(\'server.js\').read_text())"',
-  ]) {
-    assert.throws(() => validateCommand({ command }), error => {
-      assert.equal(error.code, 'INVALID_COMMAND_ARGUMENTS');
-      assert.match(error.message, /workspace_files.*server.js/);
-      return true;
-    }, command);
-  }
-  assert.throws(() => validateCommand({ verification: 'backend', regression: {
+  ]) assert.doesNotThrow(() => validateCommand({ command }), command);
+  assert.doesNotThrow(() => validateCommand({ verification: 'backend', regression: {
     script: "console.log(require('node:fs').readFileSync('server.js', 'utf8'))",
-  } }), /Shell 文件查看方式已禁用/);
+  } }));
 });
 
 test('API checks, database queries, writes and ordinary programs remain executable', () => {

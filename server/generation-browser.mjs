@@ -1,4 +1,5 @@
 import { PublicError } from "./models.mjs";
+import { isPrivateProjectPath, projectFilePath } from './project-files.mjs';
 
 const actionNames = [
   "inspect",
@@ -100,14 +101,29 @@ export function previewTestActions(actions) {
   });
 }
 
+export function browserDestination(target) {
+  if (typeof target !== 'string' || target.length > 2048 || /[\u0000-\u001f\u007f]/u.test(target)) return;
+  const match = /^([^?#]+)(\?[^#]*)?(#.*)?$/u.exec(target);
+  if (!match) return;
+  const [, page, search, hash] = match;
+  if (!page.endsWith('.html') || !projectFilePath.test(page) || isPrivateProjectPath(page)) return;
+  return { page, ...(search && { search }), ...(hash && { hash }) };
+}
+
 export function normalizeBrowserContext(value, files) {
-  const page = value?.page ?? "index.html";
+  let target = value?.page ?? 'index.html';
+  const { search = '', hash = '' } = value ?? {};
+  if (search || hash) {
+    if (typeof target !== 'string' || /[?#]/u.test(target) ||
+        typeof search !== 'string' || (search && !/^\?[^#]*$/u.test(search)) ||
+        typeof hash !== 'string' || (hash && !hash.startsWith('#'))) {
+      return { error: '页面查询参数或锚点不正确。' };
+    }
+    target += search + hash;
+  }
+  const destination = browserDestination(target);
   const viewport = value?.viewport ?? { width: 1050, height: 730 };
-  if (
-    typeof page !== "string" ||
-    !page.endsWith(".html") ||
-    !Object.hasOwn(files ?? {}, page)
-  ) {
+  if (!destination || !Object.hasOwn(files ?? {}, destination.page)) {
     return { error: "请选择候选文件清单中的 HTML 页面。" };
   }
   if (
@@ -121,7 +137,7 @@ export function normalizeBrowserContext(value, files) {
   ) {
     return { error: "视口宽度须为 280–1920，高度须为 240–1600（CSS 像素）。" };
   }
-  return { page, viewport: { width: viewport.width, height: viewport.height } };
+  return { ...destination, viewport: { width: viewport.width, height: viewport.height } };
 }
 
 export class BrowserValidationError extends PublicError {}
@@ -172,7 +188,7 @@ const interactionFields = {
   press: [['value'], ['selector']],
   scroll: [[], ['selector']],
   scroll_until: [['selector'], []],
-  wait_for: [['selector'], ['timeoutMs']],
+  wait_for: [['selector'], ['timeoutMs', 'match']],
 };
 const assertionFields = {
   assert_text: [['value'], ['selector', 'exact', 'acceptanceId', 'precondition']],
@@ -286,6 +302,7 @@ export const browserTool = {
                   "输入文字、select 的 option.value、按键或预期的可见文字。press 支持单个英文字母、数字和 Enter、Tab、Escape、Space、方向键。",
               },
               timeoutMs: { type: "integer", minimum: 500, maximum: 6000, description: "wait_for 的等待上限，默认 3500 毫秒。" },
+              match: { type: "string", enum: ["unique", "any"], description: "仅用于 wait_for。unique 等待唯一元素可见且稳定，any 等待至少一个匹配元素可见。" },
               exact: {
                 type: "boolean",
                 description: "assert_text 是否完全匹配预期文字。",
@@ -488,6 +505,9 @@ export function previewActionError(
         !Number.isInteger(step.timeoutMs) || step.timeoutMs < 500 || step.timeoutMs > 6000)) {
       return `${label}的 timeoutMs 仅用于 wait_for，须为 500 至 6000 毫秒的整数。`;
     }
+    if (step.match !== undefined && (step.action !== "wait_for" || !["unique", "any"].includes(step.match))) {
+      return `${label}的 match 仅用于 wait_for，可选 unique 或 any。`;
+    }
     if (step.action === "fill" && !text) {
       return `${label}的 fill.value 实际为${receivedType(step.value)}，需要最多 300 字符的输入文本。`;
     }
@@ -621,8 +641,10 @@ export function previewActions(value, limit, options) {
       limit,
       tolerance,
       timeoutMs,
+      match,
     }) => ({
       ...(timeoutMs !== undefined && { timeoutMs }),
+      ...(match !== undefined && { match }),
       ...(action === "assert_layout"
         ? {
             action,

@@ -10,7 +10,7 @@ import { createWebResearchTools, userWebPageInstructions, withWebPageContext } f
 import { askUserDefinition, askUserInstructions, makeAskUserHandler } from './agent-questions.mjs';
 import { historyCallLimit, historyContextInstructions, historyTool } from './project-memory.mjs';
 import { attachmentToolLimit, createAttachmentContext } from './attachments.mjs';
-import { isBackendPath, isBinaryFile, projectFileMime, projectFileSize, sameProjectFile, textProjectFile } from './project-files.mjs';
+import { isBackendPath, isBinaryFile, maxBackendBundleBytes, projectFileMime, projectFileSize, sameProjectFile, textProjectFile } from './project-files.mjs';
 import { omitEncodedImages, webSourcePath } from './workspace-source.mjs';
 
 const maxStaticFileBytes = 48000;
@@ -32,10 +32,10 @@ function browserToolResult(result, attachImages = true) {
 }
 
 export const filePath = webSourcePath;
-export const projectFileSizeInstructions = `平台以 UTF-8 字节限制文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端交给沙箱执行的源码最多 240000 字节，分文件时按打包产物计算。
+export const projectFileSizeInstructions = `平台以 UTF-8 字节限制文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端打包产物最多 ${maxBackendBundleBytes} 字节。
  每次提交的补丁最多 ${maxChangedBytes} 字节，按提交的 files、changes 或 edits 内容计量。继续旧任务时也使用这些限制。
  多功能网站的 index.html 应聚焦布局与导航，把共享 CSS 和功能脚本放在独立文件中，通过相对路径引用。`;
-const stageFileSizeInstructions = `平台以 UTF-8 字节限制项目文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端打包后的大小上限为 240000 字节。
+const stageFileSizeInstructions = `平台以 UTF-8 字节限制项目文件大小：每个静态文件最多 ${maxStaticFileBytes}。后端打包产物最多 ${maxBackendBundleBytes} 字节。
  stage_changes 不限制提交的文件数、edits 条数、补丁大小或调用次数。每次保存后的完整项目仍须符合单文件大小和路径规则。
  多功能网站的 index.html 应聚焦布局与导航，把共享 CSS 和功能脚本放在独立文件中，通过相对路径引用。`;
 const bytes = (value) => Buffer.byteLength(value, 'utf8');

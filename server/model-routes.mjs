@@ -1,5 +1,9 @@
-import { parseEndpoint, PublicError } from "./models.mjs";
+import { isDeepSeek, parseEndpoint, PublicError } from "./models.mjs";
 import { readTextField } from "./request-fields.mjs";
+
+function contextWindow(model) {
+  if (isDeepSeek(model) && /^deepseek-(?:flash|v4-flash(?:-vision-exp)?|v4-pro)$/.test(model.model)) return 1_000_000;
+}
 
 export function registerModelRoutes({ route, config, store, completion, limit, user, id }) {
   const platform = {
@@ -8,7 +12,9 @@ export function registerModelRoutes({ route, config, store, completion, limit, u
     model: config.deepseekModel || "deepseek-flash",
     source: "platform",
     available: Boolean(config.deepseekKey),
+    deepSeekCache: true,
   };
+  platform.contextWindow = contextWindow({ ...platform, platform: true });
   const demo = {
     id: "demo",
     name: "待办演示",
@@ -30,6 +36,8 @@ export function registerModelRoutes({ route, config, store, completion, limit, u
     name: row.name,
     baseUrl: row.base_url,
     model: row.model,
+    contextWindow: contextWindow({ model: row.model, baseUrl: row.base_url }),
+    deepSeekCache: Boolean(isDeepSeek({ baseUrl: row.base_url })),
     imageInput: row.image_input,
     source: "custom",
     available: true,

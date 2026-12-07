@@ -212,7 +212,9 @@ async function performAction(page, frame, step, { includeMarkup = false } = {}) 
       };
     }
     case 'wait_for':
-      await waitForStableTarget(target, step.timeoutMs ?? 3500);
+      if (step.match === 'any') {
+        await target.filter({ visible: true }).first().waitFor({ state: 'visible', timeout: step.timeoutMs ?? 3500 });
+      } else await waitForStableTarget(target, step.timeoutMs ?? 3500);
       break;
     case 'click':
       await target.click(options);
@@ -407,6 +409,9 @@ async function actionError(frame, step, error) {
   const count = await target.count().catch(() => undefined);
   if (count === 0 && step.selector && step.action !== 'assert_count') return `当前预览页找不到 ${selectorLabel}。`;
   if (count > 1 && message.includes('strict mode violation')) {
+    if (step.action === 'wait_for') {
+      return `${selectorLabel} 匹配到 ${count} 个元素。等待任意一项可见时用 wait_for 的 match:"any"。也可以缩小范围，定位唯一元素。`;
+    }
     return `${selectorLabel} 匹配到 ${count} 个元素。请结合控件样本缩小范围，使选择器只匹配一个元素。`;
   }
   if (['click', 'fill', 'select'].includes(step.action) && count > 0 && /Timeout \d+ms exceeded/.test(message)) {
@@ -449,7 +454,7 @@ async function withBrowserPreview(input, { executablePath, workspace: existing }
     page.on('pageerror', error => {
       if (workspace.errors.length < 5) workspace.errors.push(error.message.slice(0, 300));
     });
-    await page.goto(workspace.url + '/' + launch.page, { waitUntil: 'domcontentloaded', timeout: 5000 });
+    await page.goto(workspace.url + '/' + launch.page + (launch.search ?? '') + (launch.hash ?? ''), { waitUntil: 'domcontentloaded', timeout: 5000 });
     const frame = page.mainFrame();
     await frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
     return await run({ page, frame, errors: workspace.errors, api: workspace.api });

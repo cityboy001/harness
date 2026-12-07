@@ -57,6 +57,11 @@ export function openStore(root, encryptionKey) {
       revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
       path TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (revision_id, path)
     );
+    CREATE TABLE IF NOT EXISTS project_agent_materials (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      path TEXT NOT NULL, content BLOB NOT NULL, fingerprint TEXT NOT NULL,
+      PRIMARY KEY (project_id, path)
+    );
     CREATE TABLE IF NOT EXISTS project_chats (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       title TEXT, created INTEGER NOT NULL, through_rowid INTEGER, summary TEXT
@@ -66,7 +71,7 @@ export function openStore(root, encryptionKey) {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
       prompt TEXT NOT NULL, model_id TEXT NOT NULL, model_name TEXT NOT NULL, state TEXT NOT NULL,
       response TEXT, created INTEGER NOT NULL, result_type TEXT, agent_progress TEXT, agent_events TEXT,
-      agent_started_at INTEGER, agent_elapsed_ms INTEGER
+      agent_started_at INTEGER, agent_elapsed_ms INTEGER, context_usage TEXT
     );
     CREATE TABLE IF NOT EXISTS message_reasoning (
       message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -208,6 +213,7 @@ export function openStore(root, encryptionKey) {
   if (!messageColumns.has('agent_events')) db.exec('ALTER TABLE messages ADD COLUMN agent_events TEXT');
   if (!messageColumns.has('agent_started_at')) db.exec('ALTER TABLE messages ADD COLUMN agent_started_at INTEGER');
   if (!messageColumns.has('agent_elapsed_ms')) db.exec('ALTER TABLE messages ADD COLUMN agent_elapsed_ms INTEGER');
+  if (!messageColumns.has('context_usage')) db.exec('ALTER TABLE messages ADD COLUMN context_usage TEXT');
   if (!messageColumns.has('chat_id')) db.exec('ALTER TABLE messages ADD COLUMN chat_id TEXT REFERENCES project_chats(id) ON DELETE CASCADE');
   if (!db.prepare('PRAGMA table_info(agent_tool_calls)').all().some(({ name }) => name === 'agent')) {
     db.exec('ALTER TABLE agent_tool_calls ADD COLUMN agent TEXT');
@@ -298,6 +304,12 @@ export function openStore(root, encryptionKey) {
       run('INSERT INTO revisions VALUES (?, ?, ?, ?)', id, project, version, reference);
     },
     readRevisionFiles: revisionFiles,
+    readAgentMaterials(projectId) {
+      return all('SELECT path, content, fingerprint FROM project_agent_materials WHERE project_id = ? ORDER BY path', projectId)
+        .map(({ path, content, fingerprint }) => ({
+          path, content: typeof content === 'string' ? content : Buffer.from(content), fingerprint
+        }));
+    },
     readDraftFiles: draftFiles,
     saveDraftFiles(messageId, draftId, files) {
       return this.transaction(() => {

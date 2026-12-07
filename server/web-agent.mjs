@@ -8,23 +8,25 @@ import { commandInstructions, CommandArgumentError, isBrowserAssertion, runComma
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { prepareKnowledgeImage as prepareImageInput } from './knowledge-image.mjs';
 import { historyTool } from './project-memory.mjs';
-import { parseToolJson } from './tool-json.mjs';
-import { isBackendPath, isBinaryFile, legacyBitmapBytes, projectFileMime, sameProjectFile } from './project-files.mjs';
+import { parseWebToolJson } from './tool-json.mjs';
+import { isAgentMaterialPath, isBackendPath, isBinaryFile, legacyBitmapBytes, maxBackendBundleBytes, projectFileMime, sameProjectFile } from './project-files.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
 import { additionalProgressTurns, firstProgressReviewTurn, parseProgressReview, progressReviewInput, recordToolLoop } from './web-agent-progress.mjs';
-import { imageSourcePath, inspectWorkspaceSource, mergeLineRanges, omitEncodedImages, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, validateSourceInspection, webSourcePath, workspaceFileRequest, workspaceFilesTool, workspaceSourceDigest } from './workspace-source.mjs';
+import { boundSourceInspection, imageSourcePath, inspectWorkspaceSource, mergeLineRanges, omitEncodedImages, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, validateSourceInspection, webSourcePath, workspaceFileRequest, workspaceFilesTool, workspaceSourceDigest } from './workspace-source.mjs';
 
 const version = 1;
-const maxAutomaticSourceBytes = 128 * 1024;
+const maxAutomaticSourceBytes = 32 * 1024;
 const deliverExampleText = '正确示例：' + JSON.stringify({ summary: '按钮已改为已保存。', evidenceCallIds: ['browser-call-id'] })
   + '。browser-call-id 替换成该次通过的 run_command 结果里的 evidenceCallIds，原样复制，不要增删。'
   + '不要把 workspace_files、普通 shell、后端检查或失败调用的 callId 追加进数组；多一个无效 ID 整次交付失败。';
+const fileToolPreference = '文件读取、搜索和修改优先用 workspace_files，批量操作更省调用。也可以直接用 run_command 执行 Shell 文件操作。';
+const sourceReadPreference = '按需读取源码：不清楚位置时先列文件或用 search 定位，知道位置后用 reads 查看相关行。相关的小文件可用 paths 一批读完。大文件按 nextReads 中的行号和列号续读，只取任务需要的段落。已读且未变更的版本直接使用历史工具结果。';
 const instructions = [
   '你是工作台建站 Agent。用户可以请你回答项目问题，也可以请你创建或修改网站。先调查必要信息，再决定执行步骤。',
   '首次调用工具前，以及取得关键结果、遇到阻碍或改变方向时，在调用工具的同一条助理消息的正文（content）中写 1 至 2 句给用户看的进展。简述将做什么，或说明已确认的结果和下一步。连续的同类调用可以合成一次更新。只写适合直接发给用户的内容，避免内部推理、敏感值和重复的状态提示。',
   '简单任务直接执行。涉及多模块、多阶段验收或多个交付结果时，先调用 update_plan。每达成一个节点的条件就用 complete_plan_step 提交结果和证据。一次改动或验收覆盖多个连续节点时，用 complete_plan_step 的 steps 一次登记。所有节点标记 completed 后才能交付；如果最后一个节点依赖浏览器验收，先运行 checks，再完成节点并交付。只有需要调整计划时才再次调用 update_plan。',
-  '项目工作区是实际目录。统一用 workspace_files 操作文件：read 可列出、读取或搜索，文本可返回正文，二进制返回路径、类型和字节数。write 用 changes 新增或重写文本，null 删除文件；用 downloads 把实际文件网址下载到项目路径；用 edits 替换文本；用 transfers 复制或移动。可以在同一调用写入文件并更新页面引用。' + sourceEditExampleText,
-  '看到“已提供项目全部文本源码”时，直接使用下面的正文定位、修改或验收，跳过读取和搜索。否则一次用 workspace_files read 的 paths 读取所有相关文件全文，路径未知时合并关键词查询，避免逐文件或逐段读取。局部编辑、移动、删除、写后查询合成一次 write。必要时搜索可用 rg，列目录可用 ls。Shell 用于程序运行、诊断和转换；必须用 Shell 下载时，使用 curl --fail --show-error，下载失败立即结束命令。',
+  '项目工作区是实际目录。优先用 workspace_files 操作文件：read 可列出、读取或搜索，文本可返回正文，二进制返回路径、类型和字节数。write 用 changes 新增或重写文本，null 删除文件；用 downloads 把实际文件网址下载到项目路径；用 edits 替换文本；用 transfers 复制或移动。可以在同一调用写入文件并更新页面引用。' + sourceEditExampleText,
+  fileToolPreference + sourceReadPreference + '多个关键词可合并搜索，编辑和写后查询可合成一次 write。查看临时文件或配合脚本时可用 cat、sed、head、rg、ls。用 Shell 下载时可用 curl --fail --show-error 保留实际错误。',
   '找图按批次推进。优先使用用户提供的图；自主找图时一次搜索可直接下载的素材。每轮最多下载三张到不同的候选路径，并立即用同一次 workspace_files write 的 view 看图；已有候选用一次 view。下载成功、扩展名和素材标题都不代表画面匹配。根据实际画面选择，画面不符则清理本轮候选，再根据不符之处发起下一轮。连续两轮没有合适素材时，停止重复搜索，说明缺口或请用户提供素材。看图不可用时，创建临时候选页，用 browser_operate 截图并读取视觉结论；仍无法判断时说明原因。',
   '选定图片后停止搜索。用同一次 workspace_files write 的 transfers 移到正式路径、edits 更新所有引用、changes 删除未选素材和临时页。已有目标可覆盖；目标不要同时出现在删除和传送中。用 write.read 获取确实需要的写后信息。换背景后先在目标视口 inspect 图片是否解码并截图看构图，然后跑独立正式验收。临时文件不要交付。项目发布使用当前工作区中的文件。',
   '动手前先定位相关文件。已出现在“当前工作区源码”中的文本可直接使用。修改后复查实际页面，在相关视口完成正式验收；还有计划节点时先登记，再交付。项目须包含 index.html 和 server.js，项目 API 使用相对 /api/ 路径。',
@@ -33,6 +35,8 @@ const instructions = [
   '验收范围与本次改动一致。一个小功能优先用一条主流程覆盖改动，合并填写、点击和结果检查。只在改动涉及的边界或用户明确要求时补独立用例。计划节点完成时引用当前版本已有证据，交付前仅补未覆盖的断言或修改后失效的证据。布局或视觉外观无关时，用文字、值或数量断言核对结果；只有需要判断实际画面时才截图。',
   '项目后端在 QuickJS 沙箱运行，server.js 始终是入口。单文件可以继续直接声明同步 function handle({method,path,query,body})。需要分文件时，用静态 ESM import 从 backend/ 导入 .js 或 .mjs，入口命名导出同步 handle()，并返回 {status,body}。例如 server.js 写 import { list } from "./backend/transactions.js"; export function handle(request) { return list(request); }，在 backend/transactions.js 中写 export function list(request) { return {status: 200, body: db.list("transactions")}; }。一次写入入口和它引用的模块。预览和测试自动打包，模块只能导入 backend/ 内的相对路径，没有 npm 包、动态 import、require 或 Node.js API。',
   '可选 setup() 由平台初始化时调用，分文件入口用命名导出，别在文件顶层调用它。顶层代码每次请求都会重新执行。db.insert(collection,value) 由平台生成 id，后续 db.get/db.update/db.remove 使用返回的 id。需要稳定标识时保存独立字段，从 db.list 查到记录。测试 SQLite 与正式数据分离。',
+  '后端引用已下载资料时，先用 workspace_files transfers 将所需文件从 agent-materials/ 复制到 backend/，再在 server.js 或后端模块中静态 import。JSON 作为数据导入，txt、md、csv、wiki 作为字符串导入。backend/ 文件随版本发布并由后端使用，网站访客无法直接访问这些文件。',
+  `后端打包产物最多 ${maxBackendBundleBytes} UTF-8 字节，backendSize 返回实际值。页面展示的长文优先保存为独立静态数据，避免把全文重复嵌进后端。要求完整保留原文时，用 Shell 程序逐段比对资料原文与产出的数据，浏览器单独验证阅读和交互。`,
   '容器中的 $PROJECT_URL 直接打开项目 HTML。通过 CDP 连接 Chromium 后，在页面主文档里使用普通 Playwright 选择器和点击操作。可直接请求项目的 HTML、CSS、JS 和 /api/，用浏览器的控制台和网络事件排查问题。',
   ...commandInstructions,
   browserOperationInstructions,
@@ -154,14 +158,15 @@ function compactRecovery(record) {
   } catch { return record; }
 }
 
-function compactToolResult(name, result, { onlyComplete = false, sourceRead = false } = {}) {
+function compactToolResult(name, result, { onlyComplete = false, sourceRead = false, appendOnly = false } = {}) {
   if (name === 'workspace_files' && result.inspection) {
-    return { ...result, inspection: compactToolResult(name, result.inspection, { sourceRead: true, onlyComplete }) };
+    return { ...result, inspection: compactToolResult(name, result.inspection, { sourceRead: true, onlyComplete, appendOnly }) };
   }
   if (sourceRead && result.files?.length) {
     return { ...result, files: result.files.map(file => onlyComplete && !file.complete ? file :
       { ...file, snippets: file.snippets.map(({ content, ...range }) => range) }),
-      note: result.files.some(file => file.complete) ? '完整文件的正文见系统消息中的“当前工作区源码”。' : '历史区间仅保留文件名和行号。' };
+      note: appendOnly ? '对应版本的正文见较早的读取结果或起始源码。' : result.files.some(file => file.complete)
+        ? '完整文件的正文见系统消息中的“当前工作区源码”。' : '历史区间仅保留文件名和行号。' };
   }
   if (name === 'run_command' && result.output?.length > 1800) {
     return { ...result, output: result.output.slice(0, 600) + '\n[历史命令输出已省略，共 ' + Buffer.byteLength(result.output) + ' 字节]' };
@@ -186,8 +191,98 @@ function countSourceLines(coverage, files) {
   return { sourceLines, repeatedSourceLines };
 }
 
+function unseenRanges(ranges, startLine, endLine) {
+  const missing = [];
+  for (const range of ranges) {
+    if (range.endLine < startLine) continue;
+    if (range.startLine > endLine) break;
+    if (range.startLine > startLine) missing.push({ startLine, endLine: range.startLine - 1 });
+    startLine = range.endLine + 1;
+    if (startLine > endLine) break;
+  }
+  if (startLine <= endLine) missing.push({ startLine, endLine });
+  return missing;
+}
+
+function retainSourceLine(previous, line, startColumn, content) {
+  const selected = unseenRanges(previous.columns.get(line) ?? [], startColumn, startColumn + content.length - 1);
+  if (selected.length) previous.columns.set(line, mergeLineRanges([...(previous.columns.get(line) ?? []), ...selected]));
+  return selected.map(({ startLine, endLine }) => ({ startLine: line, endLine: line, partialLine: true,
+    startColumn: startLine, content: content.slice(startLine - startColumn, endLine - startColumn + 1) }));
+}
+
+function retainNewSource(result, seen, replay = false) {
+  let reusedSourceLines = 0;
+  let reusedPartialSource = false;
+  let hasNewText = false;
+  const updates = new Map();
+  const files = result.files.map(file => {
+    if (!file.revision || !file.snippets.some(snippet => typeof snippet.content === 'string')) return file;
+    const key = file.path + '\0' + file.revision;
+    const prior = updates.get(key) ?? seen.get(key);
+    const previous = { ranges: prior?.ranges ?? [], columns: new Map(prior?.columns), empty: prior?.empty ?? false };
+    const snippets = [];
+    const newRanges = [];
+    for (const snippet of file.snippets) {
+      if (typeof snippet.content !== 'string') continue;
+      const { startLine, endLine, startColumn, content } = snippet;
+      if (!endLine) {
+        if (!previous.empty) snippets.push(snippet);
+        else reusedPartialSource = true;
+        previous.empty = true;
+        continue;
+      }
+      if (snippet.partialLine) {
+        const fragments = unseenRanges(previous.ranges, startLine, startLine).length
+          ? retainSourceLine(previous, startLine, startColumn ?? 1, content) : [];
+        reusedPartialSource ||= fragments.reduce((sum, item) => sum + item.content.length, 0) < content.length;
+        snippets.push(...fragments);
+        continue;
+      }
+      const missing = unseenRanges(previous.ranges, startLine, endLine);
+      const partialLines = [...previous.columns.keys()].filter(line => line >= startLine && line <= endLine).sort((a, b) => a - b);
+      if (!partialLines.length && missing.length === 1 && missing[0].startLine === startLine && missing[0].endLine === endLine) {
+        snippets.push(snippet);
+      } else if (missing.length) {
+        const lines = content.split(/\r?\n/);
+        const add = (from, to) => {
+          if (from <= to) snippets.push({ startLine: from, endLine: to, content: lines.slice(from - startLine, to - startLine + 1).join('\n') });
+        };
+        for (const range of missing) {
+          let from = range.startLine;
+          for (const line of partialLines) {
+            if (line < from || line > range.endLine) continue;
+            add(from, line - 1);
+            snippets.push(...retainSourceLine(previous, line, 1, lines[line - startLine]));
+            previous.columns.delete(line);
+            from = line + 1;
+            reusedPartialSource = true;
+          }
+          add(from, range.endLine);
+        }
+      }
+      reusedSourceLines += endLine - startLine + 1 - missing.reduce((sum, range) => sum + range.endLine - range.startLine + 1, 0);
+      newRanges.push(...missing);
+    }
+    previous.ranges = mergeLineRanges([...previous.ranges, ...newRanges]);
+    updates.set(key, previous);
+    hasNewText ||= snippets.length > 0;
+    const { complete, ...metadata } = file;
+    return { ...metadata, ...(complete && snippets.length === 1 && snippets[0] === file.snippets[0] && { complete }), snippets };
+  });
+  const retained = { ...result, files, ...((reusedSourceLines || reusedPartialSource) && { ...(reusedSourceLines && { reusedSourceLines }),
+    note: '已读行的正文见较早的工具结果或起始源码。按路径和版本查找。',
+    ...(!hasNewText && { reusedSource: true, redundantSourceRead: true }) }) };
+  const output = replay ? retained : boundSourceInspection(retained);
+  if (output.status === 'passed') {
+    for (const [key, coverage] of updates) seen.set(key, coverage);
+  }
+  return output;
+}
+
 export async function runWebAgent({
   taskId, baseRevision, prompt, supplement, files = {}, checkpoint,
+  materials, saveMaterials,
   signal, timeoutMs = 0, maxTokens = 10000, complete, openWorkspace, verifyBrowser, publish,
   saveCheckpoint, onPlan, onToolEvent, onReasoning, onCommentary, onUsage, controlPreview, askUser,
   search, readWebPage, webPages, attachments, memory, saveArtifacts, vision, reviewScreenshot, reviewProgress,
@@ -230,6 +325,36 @@ export async function runWebAgent({
   let backendProbeCount = 0;
   let backendProbeDigest;
   const knownSources = new Map((state.sourcePaths ?? []).map(path => [path, undefined]));
+  const sourceVersions = state.sourceVersions ??= {};
+  const seenSource = new Map();
+  function sourceVersion(content) {
+    return content == null ? null : createHash('sha256').update(content).digest('hex');
+  }
+  function rememberInitialSources() {
+    const initial = fullHistory?.[0]?.content;
+    if (typeof initial !== 'string' || !initial.includes('\n当前工作区源码')) return;
+    for (const [path, content] of Object.entries(files)) {
+      if (typeof content !== 'string' ||
+          !initial.includes('<source path="' + path + '">\n' + omitEncodedImages(content) + '\n</source>')) continue;
+      const endLine = content ? content.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+      seenSource.set(path + '\0' + sourceVersion(content), { ranges: endLine ? [{ startLine: 1, endLine }] : [], columns: new Map(), empty: !endLine });
+    }
+  }
+  if (fullHistory?.length) {
+    rememberInitialSources();
+    for (const message of fullHistory) {
+      if (message.role !== 'tool' || typeof message.content !== 'string') continue;
+      let result;
+      try { result = JSON.parse(message.content); } catch { continue; }
+      const source = result?.inspection ?? result;
+      if (source?.status === 'passed' && Array.isArray(source.files) &&
+          source.files.every(file => typeof file?.path === 'string' && Array.isArray(file.snippets))) {
+        retainNewSource(source, seenSource, true);
+      }
+    }
+  }
+  const initialMaterials = Object.fromEntries((materials ?? []).map(({ path, fingerprint }) => [path, fingerprint]));
+  let materialFingerprints = state.materialFingerprints ?? (state.workspaceOpened ? {} : initialMaterials);
   function includeSmallProject(projectFiles) {
     const entries = Object.entries(projectFiles).map(([path, content]) =>
       [path, legacyBitmapBytes(path, content) ?? content]);
@@ -272,18 +397,52 @@ export async function runWebAgent({
   async function snapshot() {
     const result = await (await getWorkspace()).snapshot();
     if (result.status !== 'passed' || !result.files) throw invalid(result.error ?? '无法读取工作区快照。');
-    const digest = workspaceSourceDigest(result.files);
+    const source = Object.create(null);
+    const currentMaterials = Object.create(null);
+    for (const [path, content] of Object.entries(result.files)) {
+      (materials && isAgentMaterialPath(path) ? currentMaterials : source)[path] = content;
+    }
+    const savedMaterials = [];
+    if (materials) {
+      const fingerprints = Object.fromEntries(Object.entries(currentMaterials).map(([path, content]) =>
+        [path, workspaceSourceDigest({ [path]: content })]));
+      const changes = [];
+      for (const path of new Set([...Object.keys(materialFingerprints), ...Object.keys(fingerprints)])) {
+        const before = materialFingerprints[path] ?? null;
+        const fingerprint = fingerprints[path] ?? null;
+        if (before !== fingerprint) changes.push({ path, before, fingerprint, content: currentMaterials[path] ?? null });
+      }
+      if (changes.length) {
+        await saveMaterials(changes);
+        savedMaterials.push(...changes.map(change => change.path));
+      }
+      state.materialFingerprints = materialFingerprints = fingerprints;
+      if (changes.length) persist();
+    }
+    const digest = workspaceSourceDigest(source);
     knownWorkspacePaths = Object.keys(result.files);
     workspaceDigest = digest;
-    state.changed = changesFrom(files, result.files).map(change => change.path);
+    state.changed = changesFrom(files, source).map(change => change.path);
     const updatedSources = [];
-    for (const [path, content] of knownSources) {
+    const updatedSourceVersions = {};
+    for (const path of new Set([...knownSources.keys(), ...Object.keys(sourceVersions)])) {
+      const content = knownSources.get(path);
       const current = Object.hasOwn(result.files, path) ? legacyBitmapBytes(path, result.files[path]) ?? result.files[path] : null;
-      if (content !== undefined && !sameProjectFile(current, content)) updatedSources.push(path);
-      knownSources.set(path, current);
+      if (fullHistory) {
+        const revision = sourceVersion(current);
+        const changed = Object.hasOwn(sourceVersions, path) ? sourceVersions[path] !== revision
+          : content !== undefined && !sameProjectFile(current, content);
+        if (changed) {
+          updatedSources.push(path);
+          updatedSourceVersions[path] = revision;
+          sourceVersions[path] = revision;
+        }
+      } else if (content !== undefined && !sameProjectFile(current, content)) updatedSources.push(path);
+      if (knownSources.has(path)) knownSources.set(path, current);
     }
-    includeSmallProject(result.files);
-    return { files: result.files, digest, changed: state.changed.length > 0, updatedSources };
+    includeSmallProject(source);
+    knownWorkspacePaths = Object.keys(result.files);
+    return { files: source, digest, changed: state.changed.length > 0, updatedSources, updatedSourceVersions, savedMaterials };
   }
   async function stopWorkspace() {
     if (!workspace || workspace.stopped) return;
@@ -355,29 +514,36 @@ export async function runWebAgent({
     const requested = validateSourceInspection(input);
     const searchPaths = requested.all || (requested.search && !requested.search.paths)
       ? knownWorkspacePaths : requested.search?.paths ?? [];
+    let result;
     if (!input.refresh && !state.recovery && searchPaths &&
         [...searchPaths, ...requested.reads.map(read => read.path)].every(path => knownSources.get(path) != null)) {
-      const cached = await inspectWorkspaceSource(input, { readFile: async path => knownSources.get(path),
+      result = await inspectWorkspaceSource(input, { readFile: async path => knownSources.get(path),
         allFiles: async () => Object.fromEntries(searchPaths.map(path => [path, knownSources.get(path)])) });
-      return { ...compactToolResult('workspace_files', cached, { sourceRead: true }), reusedSource: true, redundantSourceRead: true,
-        reusedSourceLines: cached.files.flatMap(file => file.snippets)
+      if (!fullHistory) return { ...compactToolResult('workspace_files', result, { sourceRead: true }), reusedSource: true, redundantSourceRead: true,
+        reusedSourceLines: result.files.flatMap(file => file.snippets)
           .reduce((total, snippet) => total + snippet.endLine - snippet.startLine + 1, 0),
         note: '这些文件的最新完整正文已在“当前工作区源码”中，使用对应文件和行号即可。' };
     }
-    const session = await getWorkspace();
-    let result;
-    try {
-      result = await session.inspectSource(input);
-    } catch (error) {
-      if (error instanceof PublicError) throw error;
-      throw invalid(error instanceof Error && error.message ? error.message : '无法读取源码。');
+    if (!result) {
+      const session = await getWorkspace();
+      try {
+        result = await session.inspectSource(input);
+      } catch (error) {
+        if (error instanceof PublicError) throw error;
+        throw invalid(error instanceof Error && error.message ? error.message : '无法读取源码。');
+      }
     }
     if (result.status !== 'passed') return result;
     if (requested.all) knownWorkspacePaths = result.files.map(file => file.path);
     for (const file of result.files) {
-      if (file.complete) knownSources.set(file.path, file.snippets[0].content);
+      if (file.complete) {
+        const content = file.snippets[0].content;
+        if (!fullHistory || !file.revision || sourceVersion(content) === file.revision) knownSources.set(file.path, content);
+      }
+      if (fullHistory && file.revision) sourceVersions[file.path] = file.revision;
     }
     state.sourcePaths = [...knownSources.keys()];
+    if (fullHistory) return retainNewSource(result, seenSource);
     const signature = createHash('sha256').update(encode(result)).digest('hex');
     const previous = lastRead;
     if (previous?.signature === signature && result.files.length && !input.refresh) {
@@ -403,10 +569,20 @@ export async function runWebAgent({
     if (!applied.files.length) return { status: 'passed', files: [], unchanged: true,
       nextAction: '目标文件已处于请求的状态。继续下一步，无需重复提交。' };
     const current = await snapshot();
-    for (const path of applied.files) knownSources.set(path, Object.hasOwn(current.files, path) ? current.files[path] : null);
+    const updatedSourceVersions = {};
+    for (const path of applied.files) {
+      if (materials && isAgentMaterialPath(path)) continue;
+      const content = Object.hasOwn(current.files, path) ? current.files[path] : null;
+      knownSources.set(path, content);
+      if (fullHistory) updatedSourceVersions[path] = sourceVersions[path] = sourceVersion(content);
+    }
     state.sourcePaths = [...knownSources.keys()];
     const activePlanStep = planGuidance();
-    return { status: 'passed', files: applied.files, nextAction: activePlanStep
+    return { status: 'passed', files: applied.files,
+      ...(applied.backendSize && { backendSize: applied.backendSize }),
+      ...(Object.keys(updatedSourceVersions).length && { updatedSourceVersions }),
+      ...(current.savedMaterials.length && { savedMaterials: current.savedMaterials }),
+      nextAction: activePlanStep
       ? '若本次写入已满足当前节点 ' + activePlanStep.stepId + ' 的条件，用本次 callId 登记完成。'
       : '文件已写入当前工作区。检查页面引用和实际效果后，执行正式验收。' };
   }
@@ -503,10 +679,12 @@ export async function runWebAgent({
         previousStatus: lastRegression.status,
         nextAction: '这个版本已执行过同一个回归脚本。请根据上次的结果修改，或进入正式验收。' };
     }
+    let backendSize;
     if (before) {
       const backend = await session.checkBackend();
       if (backend.status !== 'passed') return { ...backend, errorCode: 'BACKEND_START_FAILED',
         retryHint: '先修复报错的后端文件，再验收。使用 $PROJECT_URL 请求真实的后端沙箱。' };
+      backendSize = backend.backendSize;
     }
     let run = { status: 'passed' };
     if (command) {
@@ -514,13 +692,16 @@ export async function runWebAgent({
       state.pending.shellStarted = true;
       persist();
       run = await session.runCommand(command, timeoutMs);
+      if (backendSize) run = { ...run, backendSize };
       deadline.throwIfAborted();
       if (run.timedOut || run.status === 'unavailable') return shellFailure(run);
       state.pending.shellStarted = false;
       if (!verification || run.status !== 'passed') {
         try {
-          const { updatedSources } = await snapshot();
+          const { updatedSources, updatedSourceVersions, savedMaterials } = await snapshot();
           if (updatedSources.length) run = { ...run, updatedSources };
+          if (Object.keys(updatedSourceVersions).length) run = { ...run, updatedSourceVersions };
+          if (savedMaterials.length) run = { ...run, savedMaterials };
         } catch (error) {
           deadline.throwIfAborted();
           knownWorkspacePaths = undefined;
@@ -560,7 +741,7 @@ export async function runWebAgent({
     onUsage?.({ browserChecks: 1, browserRetries: Number(Boolean(state.retryBrowserCheck)) });
     state.retryBrowserCheck = true;
     persist();
-    const result = await verifyBrowser(verified.files, actions, deadline, { page, viewport, database: data?.database });
+    const result = await verifyBrowser(verified.files, actions, deadline, { ...launch, database: data?.database });
     const browser = result ?? { status: 'unavailable', error: '浏览器未返回验收结果。' };
     const steps = browser.steps ?? [];
     const matches = actions.every((action, index) => steps[index]?.ok && steps[index].action === action.action);
@@ -583,6 +764,7 @@ export async function runWebAgent({
         : browser.status === 'unavailable' ? '浏览器验收服务未能完成本次检查，可在当前源码上重试。'
         : failure?.action === 'assert_layout' ? '先看失败步骤的候选选择器。布局目标与参照各填一个唯一 CSS 选择器，仅在需求涉及尺寸与位置时使用布局断言。'
         : failure?.action === 'click' ? '用控件样本提供的唯一选择器或 {role,name}；有动画时先 wait_for 再执行点击，保留结果断言。'
+        : failure?.action === 'assert_text' ? '先针对断言目标 inspect 当前页面，核对实际文字和可见状态。若文案是需求，修代码；若只验证状态，使用稳定的元素或属性配合 assert_count。复测保留触发该状态的操作。'
         : '正式验收每次新开页面并使用测试数据库副本。复测时请保留生成测试状态的操作，并依据实际控件类型和页面文字修正断言。';
       return { status: 'failed', errorCode: browser.errorCode === 'BACKEND_START_FAILED' ? browser.errorCode
         : browser.status === 'unavailable' ? 'BROWSER_UNAVAILABLE' : 'BROWSER_CHECK_FAILED',
@@ -591,7 +773,7 @@ export async function runWebAgent({
           : browser.error ?? browser.errors?.[0] ?? '浏览器没有返回全部通过的检查。', page, viewport, browserPage, steps, errors: browser.errors, dom: browser.dom, ...screenshotResult };
     }
     state.retryBrowserCheck = false;
-    const evidence = { kind: 'browser', fingerprint: verified.digest, page,
+    const evidence = { kind: 'browser', fingerprint: verified.digest, ...launch,
       assertions: actions.flatMap((step, index) => isBrowserAssertion(step)
         ? [{ ...step, page: steps[index]?.page ?? page, passed: true }] : []) };
     state.evidence[callId] = evidence;
@@ -703,16 +885,26 @@ export async function runWebAgent({
       '。请用一次 workspace_files write 删除未选图片并更新引用，然后验收并交付。');
     const evidence = evidenceCallIds.map(id => Object.hasOwn(state.evidence, id) ? state.evidence[id] : undefined);
     const usableBrowserEvidence = entry => entry?.kind === 'browser' && entry.fingerprint === activeSnapshot.digest;
-    if (evidence.some(entry => entry?.fingerprint !== activeSnapshot.digest) || !evidence.some(usableBrowserEvidence)) {
-      const usable = Object.entries(state.evidence).findLast(([, entry]) =>
-        usableBrowserEvidence(entry));
-      const reason = evidence.some(entry => !entry) ? '有 ID 来自普通命令、失败调用或其他任务。'
+    if (evidence.some(entry => !usableBrowserEvidence(entry))) {
+      const describe = (callId, entry) => ({ callId, page: entry.page, search: entry.search, hash: entry.hash, viewport: entry.viewport,
+        checkedPages: [...new Set(entry.assertions?.map(assertion => assertion.page).filter(Boolean) ?? [])] });
+      const invalidEvidenceCallIds = [];
+      const expiredBrowserEvidence = [];
+      evidence.forEach((entry, index) => {
+        const id = evidenceCallIds[index];
+        if (!entry || entry.kind !== 'browser') invalidEvidenceCallIds.push(id);
+        else if (!usableBrowserEvidence(entry)) expiredBrowserEvidence.push(describe(id, entry));
+      });
+      const currentBrowserEvidence = Object.entries(state.evidence).reverse()
+        .filter(([, entry]) => usableBrowserEvidence(entry)).slice(0, 16).map(([id, entry]) => describe(id, entry));
+      const reason = invalidEvidenceCallIds.length ? '有 ID 不对应本任务的正式浏览器验收。'
         : evidence.some(entry => entry.fingerprint !== activeSnapshot.digest) ? '验收后源码已变化。'
         : '缺少浏览器验收证据。';
       return { status: 'failed', errorCode: 'INVALID_DELIVERY_EVIDENCE',
         error: '请引用与当前源码一致的正式浏览器验收记录。' + reason +
-          (usable ? '直接用返回的 evidenceCallIds 重试交付。' : '请先验收当前源码。'),
-        ...(usable && { evidenceCallIds: [usable[0]] }) };
+          (currentBrowserEvidence.length ? '检查现有证据的覆盖范围，只补测缺失场景，再使用当前版本的 evidenceCallIds 交付。' : '请先验收当前源码。'),
+        invalidEvidenceCallIds, expiredBrowserEvidence, currentBrowserEvidence,
+        ...(currentBrowserEvidence.length && { evidenceCallIds: currentBrowserEvidence.map(entry => entry.callId) }) };
     }
     await stopWorkspace();
     deadline.throwIfAborted();
@@ -798,11 +990,11 @@ export async function runWebAgent({
   }
   const userContent = withWebPageContext([
     prompt, memory?.context && '项目历史资料：' + JSON.stringify(memory.context), attachment?.instructions, attachment?.promptText,
+    materials && '可跨轮复用的资料：' + (Object.keys(materialFingerprints).join('、') || '暂无'),
     '起始源码路径：' + Object.keys(files).join('、')
   ].filter(Boolean).join('\n\n'), webPages ?? []);
   const history = [];
   let priorGuidance;
-  let priorSource;
   function addFullHistory(messages) {
     if (!messages.length || published) return;
     appendHistory?.(messages);
@@ -834,7 +1026,7 @@ export async function runWebAgent({
       try {
         if (name === 'workspace_files') args = parseSourceEditArguments(raw);
         else {
-          const parsed = parseToolJson(raw, name === 'run_command');
+          const parsed = parseWebToolJson(raw, name);
           args = parsed.input;
           argumentRepair ??= parsed.argumentRepair;
         }
@@ -936,15 +1128,16 @@ export async function runWebAgent({
     const fullResult = omitEncodedImages(modelResult);
     const fullResultBytes = Buffer.byteLength(fullResult);
     const currentResult = (sourceRead ? result.files : result.inspection?.files)?.some(file => file.complete)
-      ? omitEncodedImages(encode(compactToolResult(name, eventResult, { sourceRead, onlyComplete: true }))) : fullResult;
-    const shortenedResult = fullResultBytes > 1800 ? omitEncodedImages(encode(compactToolResult(name, eventResult, { sourceRead }))) : currentResult;
+      ? omitEncodedImages(encode(compactToolResult(name, eventResult, { sourceRead, onlyComplete: true, appendOnly: Boolean(fullHistory) }))) : fullResult;
+    const shortenedResult = fullResultBytes > 1800
+      ? omitEncodedImages(encode(compactToolResult(name, eventResult, { sourceRead, appendOnly: Boolean(fullHistory) }))) : currentResult;
     const compactResult = Buffer.byteLength(shortenedResult) < fullResultBytes ? shortenedResult : fullResult;
     state.recent.push({ callId, name, ...(historyArguments !== undefined && { input: String(historyArguments).slice(0, 400) }),
       result: compactResult.slice(0, 1400),
       ...(result.redundantSourceRead && { redundant: true }) });
     state.recent = state.recent.slice(-14);
     onUsage?.({ toolCalls: 1, toolOutputBytes: fullResultBytes,
-      ...(result.reusedSource && { avoidedSourceLines: result.reusedSourceLines }),
+      ...(result.reusedSourceLines && { avoidedSourceLines: result.reusedSourceLines }),
       ...(result.redundantSourceRead && { redundantReadsSkipped: 1 }),
       ...(result.redundantBackendCheck && { redundantBackendChecksSkipped: 1 }),
       ...(sourceRead && ok && result.files?.length && !result.previousCallId && !result.reusedSource &&
@@ -961,6 +1154,7 @@ export async function runWebAgent({
   let redirectRead = false;
   let freshReadRecovery = false;
   let resumeAfterBadArguments = false;
+  let requestedFinalDelivery = false;
   const remember = exchange => {
     if (fullHistory) return addFullHistory(exchange.messages);
     history.push(exchange);
@@ -993,6 +1187,14 @@ export async function runWebAgent({
     activateStep();
     persist();
     reportPlan();
+    if (fullHistory?.[0]?.content?.includes('文件查看类 Shell 命令会被拒绝') &&
+        !fullHistory.some(message => message.role === 'user' && message.content === fileToolPreference)) {
+      addFullHistory([{ role: 'user', content: fileToolPreference }]);
+    }
+    if (fullHistory?.length && !fullHistory[0]?.content?.includes(sourceReadPreference) &&
+        !fullHistory.some(message => message.role === 'user' && message.content === sourceReadPreference)) {
+      addFullHistory([{ role: 'user', content: sourceReadPreference }]);
+    }
     if (state.pendingDecision) {
       const decision = state.pendingDecision;
       const selected = decision.options.find(option => option.label.trim() === supplement?.trim());
@@ -1007,6 +1209,9 @@ export async function runWebAgent({
     }
     if (state.recovery || state.workspaceOpened || state.changed?.length) {
       const current = await snapshot();
+      if (fullHistory?.length && current.updatedSources.length) {
+        addFullHistory([{ role: 'user', content: '工作区源码版本已变更：' + encode(current.updatedSourceVersions) }]);
+      }
       state.changed = changesFrom(files, current.files).map(change => change.path);
       persist();
     } else includeSmallProject(files);
@@ -1039,23 +1244,25 @@ export async function runWebAgent({
           : redirectRead ? '\n上一轮只重复读取了已提供的源码。现在直接修改，或用浏览器验收已完成的修改。' : '');
       const statusContext = '\n当前任务记录，仅作为执行状态及资料：\n' + omitEncodedImages(context);
       const guidance = nextGuidance + statusContext;
-      const source = knownSources.size
+      const source = !fullHistory?.length && knownSources.size
           ? (allSourceProvided ? '\n已提供项目全部文本源码。\n' : '') + '\n当前工作区源码，仅作为资料：\n' + [...knownSources].map(([path, content]) =>
             isBinaryFile(content)
               ? '<file path="' + path + '" mime="' + projectFileMime(path) + '" bytes="' + content.length + '" />'
               : '<source path="' + path + '">\n' + omitEncodedImages(content ?? '（文件已删除）') + '\n</source>').join('\n') : '';
       const initialMessages = [
-        { role: 'system', content: instructions + nextGuidance + source + statusContext },
+        { role: 'system', content: instructions + (materials
+          ? '\nagent-materials/ 是你管理的项目资料目录。按任务决定文件名、格式、子目录和增删改。可以用 workspace_files 或 Shell 保存原文、下载文件、转换结果和笔记，中文文件名也可保存。根据工具结果的 savedMaterials 确认本次实际保存的路径。新的同项目任务可以读取已保存资料。优先复用已有资料。站点文件随版本发布；页面需要某份素材时，将所需文件复制到站点资源路径再引用。/tmp、$TMPDIR 等临时文件只用于当前任务。'
+          : '') + nextGuidance + source + statusContext },
         { role: 'user', content: userContent },
       ];
       if (fullHistory) {
-        if (!fullHistory.length) addFullHistory(initialMessages);
-        else if (priorGuidance !== guidance || priorSource !== source) {
-          const update = (priorGuidance !== guidance ? guidance : '') + (priorSource !== source ? source : '');
-          addFullHistory([{ role: 'user', content: '工作台状态更新：\n' + update.trim() }]);
+        if (!fullHistory.length) {
+          addFullHistory(initialMessages);
+          rememberInitialSources();
+        } else if (priorGuidance !== guidance) {
+          addFullHistory([{ role: 'user', content: '工作台状态更新：\n' + guidance.trim() }]);
         }
         priorGuidance = guidance;
-        priorSource = source;
       }
       const messages = fullHistory ? [...fullHistory] : [
         ...initialMessages,
@@ -1128,11 +1335,29 @@ export async function runWebAgent({
           remember({ messages: [notice], compactMessages: [notice], callIds: [], argumentBytesOmitted: 0, resultBytesOmitted: 0 });
           continue;
         }
-        if (state.recovery || state.plan.some(step => step.status !== 'completed') ||
-            (workspace && (await snapshot()).changed)) {
+        const unfinishedPlan = state.plan.some(step => step.status !== 'completed');
+        const candidate = !state.recovery && !unfinishedPlan && workspace && await snapshot();
+        if (candidate?.changed && !requestedFinalDelivery) {
+          const evidenceCallIds = Object.entries(state.evidence).reverse()
+            .filter(([, entry]) => entry.kind === 'browser' && entry.fingerprint === candidate.digest)
+            .slice(0, 16).map(([id]) => id);
+          if (state.plan.length || evidenceCallIds.length) {
+            requestedFinalDelivery = true;
+            const notice = { role: 'user', content: '工作区有尚未交付的源码变更。请继续原任务，正式交付成功后才结束。' +
+              (evidenceCallIds.length
+                ? '已有当前源码的正式浏览器验收，可复用这些 evidenceCallIds：' + JSON.stringify(evidenceCallIds) +
+                  '。覆盖所需场景后，用 deliver_changes 提交。'
+                : '用 run_command 对当前源码做正式浏览器验收，随后调用 deliver_changes。') };
+            remember({ messages: [notice], compactMessages: [notice], callIds: [], argumentBytesOmitted: 0, resultBytesOmitted: 0 });
+            continue;
+          }
+        }
+        if (state.recovery || unfinishedPlan || candidate?.changed) {
           if (fullHistory) addFullHistory([{ role: 'assistant', content: message.content,
             ...(message.reasoning_content !== undefined && { reasoning_content: message.reasoning_content }) }]);
-          return { summary: answer, resumable: true };
+          const status = candidate?.changed ? '任务已暂停，源码改动已保留，等待正式交付。'
+            : '任务已暂停，当前进度已保存。';
+          return { summary: answer + '\n\n' + status, paused: true, resumable: true };
         }
         finished = true;
         return { summary: answer };

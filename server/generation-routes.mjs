@@ -336,12 +336,12 @@ export function registerGenerationRoutes({
           chat,
         );
       }
-      if (modelId !== "demo" && item.kind === "website") {
+      if (item.kind === "website") {
         store.run(
           "INSERT INTO generation_runs (message_id, base_revision, checkpoint) VALUES (?, ?, ?)",
           messageId,
           item.active_revision,
-          JSON.stringify({ taskId: messageId }),
+          modelId === "demo" ? null : JSON.stringify({ taskId: messageId }),
         );
       }
       if (chat)
@@ -498,6 +498,25 @@ export function registerGenerationRoutes({
           attachments: knowledgeDocumentId ? attachments : [],
         };
         let ocrFallback;
+        async function completeWithUsage(selected, messages, maxTokens, options) {
+          const { websiteHistory, ...requestOptions } = options ?? {};
+          const result = await completion(selected, addUserContext(messages, userContext, { firstUser: websiteHistory }), maxTokens, {
+            ...requestOptions,
+            ...(websiteHistory && { contextDate: resume?.created ?? startedAt }),
+          });
+          const usage = result?.usage;
+          const inputTokens = usage?.prompt_tokens;
+          if (!signal.aborted && Number.isSafeInteger(inputTokens) && inputTokens >= 0) {
+            const cacheHitTokens = usage.prompt_cache_hit_tokens;
+            const cacheMissTokens = usage.prompt_cache_miss_tokens;
+            const hasCacheUsage = isDeepSeek(selected) && Number.isSafeInteger(cacheHitTokens) && cacheHitTokens >= 0 &&
+              Number.isSafeInteger(cacheMissTokens) && cacheMissTokens >= 0 && cacheHitTokens + cacheMissTokens === inputTokens;
+            store.run("UPDATE messages SET context_usage = ? WHERE id = ? AND state = 'running'",
+              JSON.stringify({ model: selected.model, inputTokens, ...(hasCacheUsage && { cacheHitTokens, cacheMissTokens }) }), messageId);
+            notify();
+          }
+          return result;
+        }
         const turnCompletion = async (
           selected,
           messages,
@@ -507,12 +526,7 @@ export function registerGenerationRoutes({
           if (websiteThinking) options = { ...options, ...websiteThinking };
           if (ocrFallback) await ocrFallback;
           try {
-            return await completion(
-              selected,
-              addUserContext(messages, userContext),
-              maxTokens,
-              options,
-            );
+            return await completeWithUsage(selected, messages, maxTokens, options);
           } catch (error) {
             if (
               !(error instanceof UnsupportedImageInputError) ||
@@ -534,12 +548,7 @@ export function registerGenerationRoutes({
               ];
             });
             await ocrFallback;
-            return completion(
-              selected,
-              addUserContext(messages, userContext),
-              maxTokens,
-              options,
-            );
+            return completeWithUsage(selected, messages, maxTokens, options);
           }
         };
         if (!quickReply && modelId !== "demo") {

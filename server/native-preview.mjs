@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import Fastify, { LogController } from 'fastify';
-import { isBackendPath, projectFileMime, projectFilePath } from './project-files.mjs';
+import { isPrivateProjectPath, projectFileMime, projectFilePath } from './project-files.mjs';
 import { previewInput } from './preview-requests.mjs';
 
 const sourceTypes = {
@@ -152,7 +152,7 @@ export function makeNativePreview(base, parentOrigin, openShare) {
           return reply.code(result.status).type('application/json').send(result.body === null ? 'null' : JSON.stringify(result.body));
         }
         if (!['GET', 'HEAD'].includes(request.method) || !projectFilePath.test(path) ||
-            isBackendPath(path)) return reply.code(404).send();
+            isPrivateProjectPath(path)) return reply.code(404).send();
         const asset = await version.file(path);
         if (asset == null) return reply.code(404).send();
         const content = /\.html$/i.test(path) ? previewPage(String(asset), parent.origin, session.references) : asset;

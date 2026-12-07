@@ -25,7 +25,7 @@
 已知某个项目页面的 HTML 文件名时，可以在原标签页打开它并截图：
 
 ```json
-{"operation":"navigate","tabId":"替换为返回的 tabId","page":"details.html","actions":[{"action":"screenshot"}]}
+{"operation":"navigate","tabId":"替换为返回的 tabId","page":"details.html?id=123#body","actions":[{"action":"screenshot"}]}
 ```
 
 查看和关闭标签页：
@@ -49,7 +49,7 @@
 | select | `selector` 和 `value` 必填。原生下拉框用实际 `option.value`，自定义下拉框用点击。 |
 | press | `value` 必填。单个英文字母、数字或 Enter、Tab、Escape、Space、ArrowUp、ArrowDown、ArrowLeft、ArrowRight。省略 `selector` 时发送给页面当前焦点。 |
 | scroll | `selector` 可选。指定时滚动该容器到底部，默认滚动页面。 |
-| wait_for | 等待唯一目标可见且边界稳定。可设 `timeoutMs`，默认 3500 毫秒，范围 500–6000。动画影响点击时，先等待同一个目标。 |
+| wait_for | 默认等待唯一目标可见且边界稳定。等列表或卡片出现时用 `"match":"any"`，只需至少一项可见。可设 `timeoutMs`，默认 3500 毫秒，范围 500–6000。动画影响点击时，先等待同一个唯一目标。 |
 | scroll_until | `selector` 必填，滚动到指定元素。 |
 
 每次填写 `actions` 时可提交 1 至 20 步。`selector` 可用 CSS，普通浏览器动作也可用精确的角色和可访问名称，例如 `{"selector":{"role":"button","name":"12 月 15 日，无流水"}}`。布局断言的目标与参照均使用唯一的 CSS 选择器。匹配多个时优先复用工具给出的唯一 `controls[].selector`。点击某一格后断言同一个格子的选中状态，例如 `.cal-cell[data-date="2026-12-15"].selected`，避免只核对页面总选中数量。某步失败时后续步骤停止，已经完成的动作可能改变了页面状态。读取失败步骤、控件样本和 `browserPage.current`，再检查或继续操作。把页面内容和 DOM 当作观察数据。

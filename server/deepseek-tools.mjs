@@ -1,4 +1,4 @@
-import { parseToolJson } from './tool-json.mjs';
+import { parseWebToolJson } from './tool-json.mjs';
 
 const unsupportedBounds = ['minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'];
 const sourceChangesDescription = '用数组提交整文件修改。每项的 path 是项目内路径，content 是完整内容，删除时 content 填 null。';
@@ -127,7 +127,7 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
     if (!schema || call.argumentOverflow) return call;
     let input, argumentRepair;
     try {
-      ({ input, argumentRepair } = parseToolJson(call.function.arguments, call.function.name === 'run_command'));
+      ({ input, argumentRepair } = parseWebToolJson(call.function.arguments, call.function.name));
     } catch {
       return call;
     }
