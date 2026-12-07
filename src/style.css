@@ -154,7 +154,8 @@ p { line-height: 1.65; }
 .tabs button { min-height: 29px; padding: 4px 9px; border-color: transparent; background: transparent; }
 .tabs button[aria-pressed="true"] { background: var(--surface); border-color: var(--line); color: var(--ink); }
 .source-label { font-size: .75rem; color: var(--muted); }
-.thread { flex: 1 1 auto; padding: clamp(14px, 1.7vw, 24px); display: grid; gap: 22px; align-content: start; min-height: 180px; max-height: 56dvh; overflow: auto; overscroll-behavior: contain; }
+.thread { flex: 1 1 auto; padding: clamp(14px, 1.7vw, 24px); min-height: 180px; max-height: 56dvh; overflow: auto; overscroll-behavior: contain; }
+.thread-content { display: grid; gap: 22px; align-content: start; }
 .empty-thread { min-height: 180px; display: grid; align-content: center; justify-items: start; gap: 9px; max-width: 33ch; }
 .empty-thread h2 { font-size: 1.1rem; }
 .message-pair { display: grid; gap: 13px; min-width: 0; }

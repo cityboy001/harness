@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { chromium } from 'playwright-core';
 import { createCandidateWorkspace } from './candidate-workspace.mjs';
-import { compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
+import { browserScriptDefaultTimeoutMs, compareLayout, maxAcceptanceActions, maxScreenshotBytes, normalizeBrowserContext, previewActions, previewTestActions, relativeLayout } from './generation-browser.mjs';
 import { workspaceSourceDigest } from './workspace-source.mjs';
 import { readWorkspaceFrames, writeWorkspaceFrame } from './workspace-wire.mjs';
 
@@ -802,7 +802,7 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
     await tab.frame.locator('html[data-builder-preview-ready]').waitFor({ state: 'attached', timeout: 3500 });
   }
 
-  async function executeScript(tab, { code, filename }) {
+  async function executeScript(tab, { code, filename, timeoutMs = browserScriptDefaultTimeoutMs }) {
     if (filename !== undefined) {
       const { files } = await workspace.readFiles([filename]);
       code = files[filename];
@@ -813,7 +813,16 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
       throw new Error('Playwright 脚本必须是非空文本，最大 32 KB。');
     const cdp = await tab.context.newCDPSession(tab.page);
     const { targetInfo: { targetId } } = await cdp.send('Target.getTargetInfo').finally(() => cdp.detach());
-    return workspace.runBrowserScript(playwrightSnippetRunner, { endpoint: scriptEndpoint, targetId, projectOrigin: workspace.url, code });
+    const result = await workspace.runBrowserScript(playwrightSnippetRunner,
+      { endpoint: scriptEndpoint, targetId, projectOrigin: workspace.url, code }, timeoutMs);
+    if (result.timedOut) return { ...result, errorCode: 'BROWSER_SCRIPT_TIMEOUT',
+      error: `浏览器脚本达到 ${timeoutMs} 毫秒总时限，已停止执行。`,
+      nextAction: '先检查实际页面和已执行的操作。把剩余检查按页面分组，并为单个动作设置超时。确实需要时可提高 timeoutMs，最多 60000 毫秒。' };
+    if (result.status === 'failed' && /execution context was destroyed/i.test(result.error ?? '')) {
+      return { ...result, errorCode: 'BROWSER_DOCUMENT_CHANGED',
+        nextAction: '页面可能在脚本读取时发生导航。先用 browser_snapshot 或 browser_tabs 查看实际页面。点击会跳转时，等待目标 URL 和控件就绪后再读取。根据当前状态决定是否还需点击。' };
+    }
+    return result;
   }
 
   async function operate({ operation, tabId, documentId, actions = [], page, viewport, search, hash, dshInput }) {
@@ -846,6 +855,13 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
     const previous = tab?.document;
     let start;
     try {
+      if (tab && operation === 'act' && !tab.document) {
+        return { status: 'failed', errorCode: 'BROWSER_PREVIEW_NOT_OPEN',
+          error: '当前标签页已离开项目预览，本次操作未执行。',
+          nextAction: dshInput ? '用 browser_navigate 传项目相对路径，例如 {"url":"text.html?id=p002"}。确认页面后再继续。'
+            : '用 browser_operate 的 navigate，传原 tabId 和项目相对 page，再检查页面。',
+          steps: [] };
+      }
       if (!opening && operation !== 'navigate') await waitForDocument(tab);
       const active = tab?.document;
       const targetPage = page ?? active?.page ?? 'index.html';
@@ -855,6 +871,9 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
         const change = sourceChanged ? '源码已变化，需要重新加载。' : '当前文档已切换。';
         return { status: 'failed', errorCode: 'BROWSER_PAGE_MISMATCH',
           error: change + '本次未执行步骤。',
+          nextAction: sourceChanged
+            ? '保留 tabId，省略旧 documentId，用 act 先执行 inspect。工具会加载当前源码。再用返回的新 documentId 操作。'
+            : '先查看当前页面，再使用返回的 documentId。若要回到原页面，用 navigate 传原 tabId 和项目相对路径。',
           browserPage: { state: 'unchanged', reason: sourceChanged ? 'source_changed' : 'document_changed', previous, current: active },
           steps: [] };
       }
@@ -898,18 +917,24 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
           ...(pageAvailable && { current: tab.document }) } };
     }
   }
-  const projectUrl = ({ page, search, hash }) => 'http://project.local/' + page.split('/').map(encodeURIComponent).join('/') + search + (hash ?? '');
+  const projectUrl = ({ page, search, hash }) => '/' + page.split('/').map(encodeURIComponent).join('/') + (search ?? '') + (hash ?? '');
   function listedTabs() {
     return [...tabs.values()].filter(tab => tab.document);
   }
   async function browse(input) {
     const { dsh, action, index, page, search, hash } = input;
-    if (!dsh) return operate(input);
+    if (!dsh) {
+      const result = await operate(input);
+      if (result.browserPage?.current && ['open', 'navigate', 'act'].includes(input.operation)) {
+        activeTabId = result.browserPage.current.tabId;
+      }
+      return result;
+    }
     const available = listedTabs();
-    const current = tabs.get(activeTabId);
+    const current = tabs.get(activeTabId) ?? available.at(-1);
     const select = tab => { activeTabId = tab?.tabId; };
     const listed = () => ({ status: 'passed', pages: listedTabs().map(({ document, tabId }, index) => ({
-      index, url: projectUrl(document), current: tabId === activeTabId
+      index, url: projectUrl(document), current: tabId === (activeTabId ?? current?.tabId)
     })) });
     if (dsh === 'tabs' && action === 'list') return listed();
     if (dsh === 'tabs' && (action === 'select' || action === 'close')) {
@@ -921,24 +946,29 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
       } else {
         select(tab);
         const result = await operate({ operation: 'act', tabId: tab.tabId, dshInput: { dsh: 'snapshot' } });
-        return { ...listed(), ...result, url: projectUrl(tab.document) };
+        return { ...listed(), ...result, ...(tab.document && { url: projectUrl(tab.document) }) };
       }
       return listed();
     }
     const navigating = dsh === 'navigate';
     const opening = (navigating && !current) || (dsh === 'tabs' && action === 'new');
     if (!opening && !current) {
-      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND', error: '当前没有活动标签页。请先用 browser_navigate 打开项目预览。' };
+      return { status: 'failed', errorCode: 'BROWSER_TAB_NOT_FOUND',
+        error: '本次任务运行尚无活动标签页，操作未执行。',
+        nextAction: '先调用 browser_navigate 打开目标页，例如 {"url":"index.html"}。页面打开后再执行脚本、填表或截图。' };
     }
     const result = await operate({ operation: opening ? 'open' : navigating ? 'navigate' : 'act',
       tabId: current?.tabId, page, search, hash, dshInput: input });
     const active = result.browserPage?.current;
-    if (active && opening) activeTabId = active.tabId;
+    if (active) activeTabId = active.tabId;
     if (result.errorCode === 'BROWSER_TAB_CRASHED') {
       if (result.browserPage.previous?.tabId === activeTabId) select(undefined);
       result.error = '浏览器标签页已崩溃。请用 browser_navigate 重开并检查实际页面。';
     }
     if (active) result.url = projectUrl(active);
+    if (dsh === 'run_code_unsafe' && result.status === 'failed' && /project\.local|ERR_NAME_NOT_RESOLVED/.test(result.error ?? '')) {
+      result.nextAction = '先用 browser_navigate 传项目相对路径重新打开。脚本切页使用 new URL("/text.html?id=p002", page.url()).href。';
+    }
     return result;
   }
   return { browse, close };

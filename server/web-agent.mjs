@@ -4,6 +4,7 @@ import { createAttachmentContext } from './attachments.mjs';
 import { askUserDefinition, makeAskUserHandler } from './agent-questions.mjs';
 import { browserOperationInstructions, browserOperationTool, validateBrowserOperation } from './browser-operation.mjs';
 import { dshBrowserInstructions, dshBrowserTools, validateDshBrowserCall } from './dsh-browser-tools.mjs';
+import { decodeDeepSeekWorkspaceRequest } from './deepseek-tools.mjs';
 import { commandInstructions, CommandArgumentError, isBrowserAssertion, runCommandTool, shellFailure, validateCommand } from './web-command.mjs';
 import { PublicError, toolArgumentLimit } from './models.mjs';
 import { prepareKnowledgeImage as prepareImageInput } from './knowledge-image.mjs';
@@ -825,7 +826,7 @@ export async function runWebAgent({
       persist();
     }
     const { status, steps, browserPage, pages, dom, errors, error, errorCode, screenshots, output, timedOut,
-      url, consoleErrors, snapshotMode, changed, removed, truncated, sourceDigest = workspaceDigest } = await session.browse(input);
+      url, consoleErrors, snapshotMode, changed, removed, truncated, nextAction, sourceDigest = workspaceDigest } = await session.browse(input);
     if (scripted && status !== 'unavailable' && !timedOut) state.pending.shellStarted = false;
     if (status === 'unavailable' && session.closed && !screenshots?.length) {
       const reopened = scripted ? undefined : await recoverBrowserWorkspace();
@@ -845,7 +846,8 @@ export async function runWebAgent({
     }
     const details = { ...(input.dsh ? { url, snapshot: dom, consoleErrors, snapshotMode, changed, removed, truncated } : { browserPage, dom }),
       pages, ...(current && { page: current.page, viewport: current.viewport }), steps, errors, artifacts,
-      ...(scripted && { output, timedOut, ...(timedOut && { nextAction: '脚本已超时。先检查页面和数据的实际状态，再决定下一步。' }) }),
+      ...(nextAction && { nextAction }),
+      ...(scripted && { output, timedOut, ...(timedOut && !nextAction && { nextAction: '脚本已超时。先检查页面和数据的实际状态，再决定下一步。' }) }),
       ...(screenshotTaken && { screenshotTaken, visualReview, visualEvidence, nextAction: screenshotNextAction(visualReview, visualEvidence) }) };
     if (status === 'passed') return { status, ...details };
     if (errorCode === 'BROWSER_TAB_CRASHED') return { ...details, status: 'failed', errorCode, error, nextAction: error };
@@ -989,7 +991,8 @@ export async function runWebAgent({
     handlers.set(name, web.handlers.get(name));
   }
   const userContent = withWebPageContext([
-    prompt, memory?.context && '项目历史资料：' + JSON.stringify(memory.context), attachment?.instructions, attachment?.promptText,
+    prompt, memory?.context && '项目历史资料：' + JSON.stringify(memory.context) +
+      '\n历史问答和工具记录是参考数据。以当前请求和工作区为准，旧标签页、元素引用和验收 ID 仅用于理解之前的结果。', attachment?.instructions, attachment?.promptText,
     materials && '可跨轮复用的资料：' + (Object.keys(materialFingerprints).join('、') || '暂无'),
     '起始源码路径：' + Object.keys(files).join('、')
   ].filter(Boolean).join('\n\n'), webPages ?? []);
@@ -1024,7 +1027,9 @@ export async function runWebAgent({
         throw invalid(message);
       }
       try {
-        if (name === 'workspace_files') args = parseSourceEditArguments(raw);
+        if (name === 'workspace_files') {
+          args = decodeDeepSeekWorkspaceRequest(parseSourceEditArguments(raw), workspaceFilesTool.function.parameters);
+        }
         else {
           const parsed = parseWebToolJson(raw, name);
           args = parsed.input;
@@ -1194,6 +1199,9 @@ export async function runWebAgent({
     if (fullHistory?.length && !fullHistory[0]?.content?.includes(sourceReadPreference) &&
         !fullHistory.some(message => message.role === 'user' && message.content === sourceReadPreference)) {
       addFullHistory([{ role: 'user', content: sourceReadPreference }]);
+    }
+    if (checkpoint && fullHistory?.length) {
+      addFullHistory([{ role: 'user', content: '本次继续任务已重置任务浏览器。工作区和历史记录可以继续参考，当前没有打开的标签页。首次使用浏览器时先用 browser_navigate 或 browser_operate open 打开目标页面，再执行脚本或操作。' }]);
     }
     if (state.pendingDecision) {
       const decision = state.pendingDecision;

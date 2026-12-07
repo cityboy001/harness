@@ -250,8 +250,11 @@ export function makePreviews(directory, { launcher, max, idleMs, log, onStatusCh
         }
       });
     },
-    stop(projectId) {
-      return exclusive(projectId, () => clear(projectId));
+    stop(projectId, onStopped) {
+      return exclusive(projectId, async () => {
+        await clear(projectId);
+        return onStopped?.();
+      });
     },
     delete(projectId, action) {
       return exclusive(projectId, async () => {

@@ -1,6 +1,9 @@
 import { PublicError } from "./models.mjs";
 import { isPrivateProjectPath, projectFilePath } from './project-files.mjs';
 
+export const browserScriptDefaultTimeoutMs = 20_000;
+export const browserScriptMaxTimeoutMs = 60_000;
+
 const actionNames = [
   "inspect",
   "click",

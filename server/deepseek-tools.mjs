@@ -73,7 +73,7 @@ export function deepSeekStrictTools(tools) {
 
 export function deepSeekStrictMessages(messages, tools) {
   const note = strictToolInstruction + (tools.some(tool => tool.function.name === 'workspace_files')
-    ? '\nworkspace_files 的参数整体放进 request。下载候选并在同一次调用看图：{"request":{"operation":"write","downloads":[{"url":"https://example.com/bg.webp","path":"images/candidate.webp"}],"view":["images/candidate.webp"],"changes":null,"edits":null,"transfers":null,"read":null}}。选定后用 transfers 移动、edits 更新引用、changes 删除其他候选。changes 是 [{"path":"images/rejected.webp","content":null}] 一类数组。write.read 可查询更新后的文件；未使用的可选字段填 null。不要把同一路径同时填成删除目标和传送目标。'
+    ? '\nworkspace_files 的参数整体放进 request。before、after 和 content 用双引号围住的标准 JSON 字符串，源码换行写 \\n。下载候选并在同一次调用看图：{"request":{"operation":"write","downloads":[{"url":"https://example.com/bg.webp","path":"images/candidate.webp"}],"view":["images/candidate.webp"],"changes":null,"edits":null,"transfers":null,"read":null}}。选定后用 transfers 移动、edits 更新引用、changes 删除其他候选。changes 是 [{"path":"images/rejected.webp","content":null}] 一类数组。write.read 可查询更新后的文件；未使用的可选字段填 null。不要把同一路径同时填成删除目标和传送目标。'
     : '') + (tools.some(tool => tool.function.name === 'run_command')
     ? '\n严格模式下，run_command 的参数整体放进 request。普通 Shell 示例 {"request":{"verification":"shell","command":"pwd","timeoutMs":null}}。后端首次用 {"request":{"verification":"backend","regression":{"script":"Node.js 断言脚本"}}}，仅在已有回归脚本时用 script:null 复用。浏览器验收使用 request.verification=browser、request.checks 和可选的 request.deliverSummary。'
     : '');
@@ -120,6 +120,12 @@ function decodeArguments(schema, value) {
   }));
 }
 
+export function decodeDeepSeekWorkspaceRequest(input, schema) {
+  if (!input?.request || typeof input.request !== 'object' || Array.isArray(input.request) ||
+      Object.keys(input).length !== 1) return input;
+  return decodeArguments(schema, input.request);
+}
+
 export function decodeDeepSeekStrictCalls(calls, tools) {
   const schemas = new Map(tools.map(tool => [tool.function.name, tool.function.parameters]));
   return calls.map(call => {
@@ -131,7 +137,9 @@ export function decodeDeepSeekStrictCalls(calls, tools) {
     } catch {
       return call;
     }
-    if (['run_command', 'workspace_files', 'browser_operate', 'complete_plan_step'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
+    if (call.function.name === 'workspace_files' && input && Object.hasOwn(input, 'request')) {
+      input = decodeDeepSeekWorkspaceRequest(input, schema);
+    } else if (['run_command', 'browser_operate', 'complete_plan_step'].includes(call.function.name) && input && Object.hasOwn(input, 'request') &&
         Object.keys(input).length === 1 && input.request && typeof input.request === 'object' && !Array.isArray(input.request)) {
       input = { ...input.request };
       if (call.function.name === 'run_command' && input.verification === 'shell') delete input.verification;

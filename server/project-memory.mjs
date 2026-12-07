@@ -35,17 +35,6 @@ function formatTurn(row, limit, query) {
   };
 }
 
-function formatRecentTurn(row) {
-  const limit = 850;
-  const turn = formatTurn(row, limit);
-  const reply = typeof row.response === 'string' ? row.response.trim() : '';
-  if (reply.length > limit) {
-    // Long proposals often put the recommended scope or next step at the end.
-    turn.reply = reply.slice(0, 340) + '\n…\n' + reply.slice(-(limit - 343));
-  }
-  return turn;
-}
-
 export const historyTool = {
   type: 'function',
   function: {
@@ -102,7 +91,17 @@ export async function loadProjectMemory(store, projectId, config, completion, on
 
   let searches = 0;
   return {
-    context: { summary, recent: recent.map(formatRecentTurn) },
+    context: {
+      summary,
+      recent: recent.map(row => ({
+        id: row.id,
+        request: row.prompt,
+        reply: row.response ?? '',
+        state: row.state,
+        tools: store.all(`SELECT tool_name AS name, arguments, result, error, state
+          FROM agent_tool_calls WHERE message_id = ? ORDER BY started_at, rowid`, row.id)
+      }))
+    },
     get searches() { return searches; },
     get canSearch() { return recent.length > 0 && searches < historyCallLimit; },
     lookup(value) {

@@ -735,12 +735,12 @@ export async function createCandidateWorkspace(
           : 20000;
         return executeShell(command, root, env, limit);
       },
-      runBrowserScript(runner, input) {
+      runBrowserScript(runner, input, timeoutMs) {
         const windows = process.platform === "win32";
         const child = spawn(process.execPath, ["-e", runner], {
           cwd: root, env, detached: !windows, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
         });
-        const result = shellResult(child, windows, 20000);
+        const result = shellResult(child, windows, timeoutMs);
         child.stdin.on("error", () => {});
         child.stdin.end(JSON.stringify(input));
         return result;

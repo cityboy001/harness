@@ -12,13 +12,37 @@
 | 持久数据 | `/var/lib/ai-site-builder` |
 | SQLite 和项目文件备份 | `/var/backups/ai-site-builder`，由 `ai-site-builder-backup.timer` 每天运行，保留最近两份快照 |
 
+## 先确认 SSH 连接
+
+生产 SSH 地址为 `ubuntu@43.160.223.162`，端口 `22`。手动登录或上传时，绑定实际联网的 Wi-Fi 或以太网网卡的 IPv4。2026-12-07 使用 `Wi-Fi 2` 的 `192.168.31.127` 完成生产发布。换网后按当前地址填写。`deploy.bat` 会自动选择地址。
+
+```powershell
+Get-NetIPConfiguration |
+  Where-Object IPv4DefaultGateway |
+  Select-Object InterfaceAlias, @{Name='IPv4'; Expression={$_.IPv4Address.IPAddress}}, IPv4DefaultGateway
+
+$bind = '192.168.31.127'
+$target = 'ubuntu@43.160.223.162'
+$knownHosts = Join-Path $env:USERPROFILE '.ssh/known_hosts'
+ssh-keygen -F 43.160.223.162 -f $knownHosts
+ssh -v -b $bind -p 22 -o StrictHostKeyChecking=yes -o ConnectTimeout=10 $target 'printf "SSH OK\n"'
+```
+
+从列表里选实际联网的网卡。已验证环境中的 `Meta / 198.18.0.1` 是 TUN 虚拟网卡。登录显示 `SSH OK` 后，在同一个 PowerShell 窗口执行发布。若缺少已验证的主机密钥，先从云控制台等可信渠道核对指纹，再将确认的公钥加入 `known_hosts`。首次连接或主机密钥变更时都应核对。
+
 ## 脚本发布
 
 在仓库根目录运行。需要 Node.js 24.15.0 或更新版本、OpenSSH 的 `ssh-keygen`、本机 Chromium，以及已核验并写入 `~/.ssh/known_hosts` 的服务器公钥。首次使用或发布工具锁文件更新后，先运行 `npm ci --prefix deploy`。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
 
+Windows 可双击仓库根目录的 `deploy.bat`，也可在 PowerShell 中运行。批处理会自动选择有 IPv4 默认网关的物理网卡，并跳过本地全量测试。构建、生产容器检查、公网验证和自动回滚都会执行。
+
 ```powershell
-node deploy/deploy.mjs
+.\deploy.bat
+.\deploy.bat --check-ssh
+.\deploy.bat --bind-address $bind
 ```
+
+`--check-ssh` 只验证 SSH 认证。需要跑本地全量测试时，使用 `node deploy/deploy.mjs --bind-address $bind`。正式运行会在构建前检查 SSH。构建和测试使用系统临时目录，候选项目在仓库外运行。
 
 ### 独立预览域名
 
@@ -28,7 +52,9 @@ node deploy/deploy.mjs
 
 Agent 任务容器与正式浏览器验收都从本机 HTTP 服务直接打开项目文档。容器中的 `$PROJECT_URL` 指向项目入口页，Playwright/CDP 在主文档操作。页面链接、脚本、样式和 `/api/` 由浏览器按普通 HTTP 规则处理。
 
-SSH 握手受代理路由影响时，用 `--bind-address <实际网卡的 IPv4>` 指定源地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
+发布脚本用同一个 SSH 连接完成 SFTP 上传和远程执行。`--bind-address` 取本机实际网卡地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
+
+首次由部署脚本构建前端后，它会记录构建输入与 `dist/` 的内容指纹。后续发布只改后端时，若前端源码、资源、构建配置、依赖锁文件及相关环境变量都匹配，脚本会复用已核验的 `dist/`。看到 `Reusing verified frontend build from dist.` 就表示跳过了 Vite 构建。要强制重建，可运行 `.\deploy.bat --force-build`。
 
 脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
 
@@ -79,10 +105,10 @@ $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInv
 "release=$release"
 "sha256=$sha256"
 
-$target = 'SSH用户@服务器地址'
-scp $archive "${target}:builder-$release.tar.gz"
+# 沿用前面验证过的 $bind 和 $target。
+scp -P 22 -o "BindAddress=$bind" -o StrictHostKeyChecking=yes $archive "${target}:builder-$release.tar.gz"
 if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
-scp deploy/release.sh "${target}:builder-$release.sh"
+scp -P 22 -o "BindAddress=$bind" -o StrictHostKeyChecking=yes deploy/release.sh "${target}:builder-$release.sh"
 if ($LASTEXITCODE -ne 0) { throw 'scp failed' }
 ```
 
@@ -90,7 +116,7 @@ SSH 断连见第 5 节。发布、验证、回滚须分开调用，避免 Window
 
 ## 2. 在服务器上发布
 
-SSH 登录后使用与归档同时上传的发布脚本。脚本会一起切换工作台和两个容器镜像，执行候选容器冒烟测试，并在失败时回滚。重启期间运行中的预览会短暂中断。
+用 `ssh -b $bind -p 22 -o StrictHostKeyChecking=yes $target` 登录，执行与归档同时上传的发布脚本。脚本会一起切换工作台和两个容器镜像，执行候选容器冒烟测试，并在失败时回滚。重启期间运行中的预览会短暂中断。
 
 ```bash
 set -o pipefail
@@ -178,21 +204,18 @@ curl -fsS --retry 5 --retry-connrefused --max-time 5 \
 
 ## 5. 常见问题
 
-### SSH 认证前断连
+### 连接失败时按阶段排查
 
-出现 `kex_exchange_identification` 或 `Error reading SSH protocol banner` 时，先检查代理/TUN 路由。2026-11-29 实测，绑定实际网卡 IPv4 后连接成功，无需修改全局代理。下次重新查询网卡地址，替换示例中的 `192.168.1.3`：
+| 看到的报错 | 处理方式 |
+| --- | --- |
+| `Cannot assign requested address` 或绑定失败 | 网卡地址可能已变。重新查询实际网卡的 IPv4，同时更新 SSH、SCP 和部署命令里的 `$bind`。 |
+| `kex_exchange_identification`、`Error reading SSH protocol banner` 或握手超时 | 用文首的 `ssh -v -b $bind` 命令复测。先核对代理/TUN 是否接管这条路由，再看云控制台上的 SSH 入站规则和服务器状态。 |
+| SSH 连接 `43.160.223.162:22` 时返回 `Connection refused` | 通过云控制台核对实例是否在线、SSH 服务是否监听 22 端口，以及防火墙或安全组对当前公网出口 IP 的规则。绑网卡解决的是本机选路，服务器侧拒绝需在服务器或云控制台处理。 |
+| `Host key verification failed` 或 `No verified SSH host key` | 通过可信渠道核对服务器指纹，再更新 `known_hosts`。 |
+| `Permission denied (publickey,password)` 或认证失败 | 连接已进入认证阶段。核对 `服务器登录.txt` 的地址、用户名、密码，以及服务器允许的登录方式。 |
+| `Uploaded ...` 后 SSH 断开 | 先重新连上，检查同一发布编号、部署锁、服务和公网版本。脚本输出 `Release <编号> is live` 后才算通过上线检查。确认远端运行结果后再决定是否重发。 |
 
-```powershell
-Get-NetIPConfiguration | Select-Object InterfaceAlias,IPv4Address,IPv4DefaultGateway
-ssh -v -b 192.168.1.3 ubuntu@43.160.223.162
-scp -o BindAddress=192.168.1.3 $archive "ubuntu@43.160.223.162:builder-$release.tar.gz"
-```
-
-发布入口也支持绑定源地址。遇到认证失败时，核对 `服务器登录.txt` 中的地址、用户名和密码。
-
-```powershell
-node deploy/deploy.mjs --bind-address 192.168.1.3
-```
+服务启动后，脚本会显示 `Waiting for the local session API.`。如果本地端口还在启动，脚本会在后台重试，成功后继续公网校验。若出现 `Local session API check failed after retries`，查看最后一条连接错误、回滚结果和 `journalctl -u ai-site-builder`。发布成功后，批处理会在暂停窗口前单独打印 `发布成功 · 版本 <编号>`。
 
 ### Codex 提示 `blocked by policy`
 

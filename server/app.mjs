@@ -891,6 +891,23 @@ export async function createApp(config) {
     const item = ownedProject(request);
     const rev = revision(item);
     limit("share-create:" + item.user_id, 20, 3600000);
+    const previous = store.get(
+      "SELECT shares.*, revisions.version FROM shares JOIN revisions ON revisions.id = shares.revision_id WHERE shares.project_id = ?",
+      item.id,
+    );
+    if (previous && previous.expires > Date.now()) {
+      if (previous.revision_id === rev.id) return { share: shareDetails(item, previous) };
+      return sharedPreview.stop(shareProject(previous).id, () => {
+        const current = ownedProject(request);
+        const latest = revision(current);
+        const updated = store.run(
+          "UPDATE shares SET revision_id = ? WHERE id = ? AND expires > ?",
+          latest.id, previous.id, Date.now(),
+        );
+        if (!updated.changes) throw new PublicError(409, "分享链接已过期或撤销，请重新打开分享面板。");
+        return { share: shareDetails(current, { ...previous, revision_id: latest.id, version: latest.version }) };
+      });
+    }
     const value = token();
     const row = {
       id: id(),
@@ -901,10 +918,7 @@ export async function createApp(config) {
     };
     row.secret = store.encrypt(value, row.id, item.user_id);
     const replaced = store.transaction(() => {
-      const previous = store.get(
-        "SELECT id FROM shares WHERE project_id = ?",
-        item.id,
-      );
+      const expired = store.get("SELECT id FROM shares WHERE project_id = ?", item.id);
       store.run("DELETE FROM shares WHERE project_id = ?", item.id);
       store.run(
         "INSERT INTO shares (id, project_id, revision_id, token_hash, secret, expires) VALUES (?, ?, ?, ?, ?, ?)",
@@ -915,7 +929,7 @@ export async function createApp(config) {
         row.secret,
         row.expires,
       );
-      return previous;
+      return expired;
     });
     if (replaced) await retireShare(replaced);
     return reply.code(201).send({ share: shareDetails(item, row) });
@@ -933,15 +947,17 @@ export async function createApp(config) {
     return { ok: true };
   });
   function sharePreviewSession(accessToken, row, standalone = false) {
-    const files = nativeFiles(row);
+    function currentShare() {
+      if (standalone) return row;
+      const latest = publicShare(accessToken);
+      if (latest.id !== row.id) throw new PublicError(409, "分享版本已更新。");
+      return latest;
+    }
     return {
       standalone,
       expires: row.expires,
-      resolve() {
-        if (!standalone && publicShare(accessToken).id !== row.id) throw new PublicError(409, "分享版本已更新。");
-        return files;
-      },
-      request: input => requestShare(accessToken, row, input),
+      resolve: () => nativeFiles(currentShare()),
+      request: input => requestShare(accessToken, currentShare(), input),
     };
   }
   function openSharedPreview(request, reply, token) {
@@ -970,7 +986,7 @@ export async function createApp(config) {
     };
   });
   route('GET', '/shares/:token/site/:revision/*', async (request, reply) => {
-    reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    reply.header('X-Robots-Tag', 'noindex, nofollow, noarchive').header('Cache-Control', 'private, no-store');
     const { token: access, revision: expected, '*': path } = request.params;
     const row = publicShare(access);
     if (row.id !== expected) throw new PublicError(409, '分享版本已更新。');
@@ -989,15 +1005,22 @@ export async function createApp(config) {
   async function requestShare(accessToken, row, input) {
     limit("share-runtime:" + row.id, 360, 60000);
     const project = shareProject(row);
-    await sharedPreview.start(project, () => {
+    const currentShare = () => {
       const latest = publicShare(accessToken);
+      if (latest.id !== row.id || latest.revision_id !== row.revision_id) {
+        throw new PublicError(409, "分享版本已更新，请刷新页面。");
+      }
+      return latest;
+    };
+    await sharedPreview.start(project, () => {
+      const latest = currentShare();
       return {
         current: shareProject(latest),
         revision: latest,
         initialize: latest.initialized
           ? undefined
           : () => {
-              publicShare(accessToken);
+              currentShare();
               store.run(
                 "UPDATE shares SET initialized = 1 WHERE id = ?",
                 latest.id,
@@ -1005,9 +1028,7 @@ export async function createApp(config) {
             },
       };
     });
-    return sharedPreview.request(project.id, row.id, input, () =>
-      publicShare(accessToken),
-    );
+    return sharedPreview.request(project.id, row.id, input, currentShare);
   }
   route("POST", "/shares/:token/request", async (request) => {
     limit("share-guest:" + request.ip, 240, 60000);

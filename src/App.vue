@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   ArrowLeft, Blocks, BookOpen, BookText, Check, ChevronDown, CircleAlert, Code2, Database, Ellipsis, ExternalLink, FileCode2, FileText, Image as ImageIcon, LayoutGrid,
   Copy, Globe2, Link2, LoaderCircle, LockKeyhole, LogOut, Monitor, Paperclip, Pencil, Play, Plus, Presentation, RotateCw, Send, Settings2,
@@ -59,6 +59,9 @@ const creatingChat = ref(false);
 const loadingChat = ref(false);
 const conversation = ref<Conversation[]>([]);
 const thread = ref<HTMLElement | null>(null);
+const threadContent = ref<HTMLElement | null>(null);
+let followThread = true;
+let threadLayout = { height: 0, scrollHeight: 0 };
 
 const prompt = ref('');
 const thinkingLevels = [
@@ -183,8 +186,28 @@ function modelLabel(model: Model) {
   return model.name + ' · 自带 Key';
 }
 function scrollThread() {
-  void nextTick(() => { if (thread.value) thread.value.scrollTop = thread.value.scrollHeight; });
+  followThread = true;
+  void nextTick(() => {
+    if (followThread && thread.value) thread.value.scrollTop = thread.value.scrollHeight;
+  });
 }
+function onThreadScroll() {
+  const element = thread.value;
+  // Let the resize observer handle scroll changes caused by layout.
+  if (!element?.clientHeight || element.clientHeight !== threadLayout.height ||
+      element.scrollHeight !== threadLayout.scrollHeight) return;
+  followThread = element.scrollHeight - element.scrollTop - element.clientHeight < 36;
+}
+watch([thread, threadContent], ([element, content], _, onCleanup) => {
+  if (!element || !content) return;
+  const observer = new ResizeObserver(() => {
+    threadLayout = { height: element.clientHeight, scrollHeight: element.scrollHeight };
+    if (followThread && element.clientHeight) element.scrollTop = element.scrollHeight;
+  });
+  observer.observe(element);
+  observer.observe(content);
+  onCleanup(() => observer.disconnect());
+}, { flush: 'post' });
 function workspaceUrl(id?: string, chat = '', artifactId = '') {
   const url = new URL(location.href);
   if (id) url.searchParams.set('project', id);
@@ -260,10 +283,12 @@ async function manageShare(action: 'open' | 'create' | 'revoke') {
       shareLink.value = null;
       shareFeedback.value = '分享链接已撤销。';
     } else {
+      const updating = action === 'create' && shareLink.value && !shareLink.value.current;
       const data = action === 'open'
         ? await api<{ share: ShareLink | null }>(path)
         : await api<{ share: ShareLink }>(path, 'POST', {});
       shareLink.value = data.share;
+      if (updating && data.share?.current) shareFeedback.value = '原链接已更新为最新版本，访客刷新即可查看。';
     }
   } catch (error) {
     modalError.value = message(error);
@@ -396,6 +421,7 @@ async function selectChat(chat: string, updateUrl = true, force = false) {
   if (selectedChat.value !== chat || force) artifactReference.value = undefined;
   if (!force) chatDrafts.set(selectedChat.value, prompt.value);
   selectedChat.value = chat;
+  followThread = true;
   selectedArtifactId.value = '';
   prompt.value = chatDrafts.get(chat) ?? '';
   conversation.value = [];
@@ -544,7 +570,6 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
   const previous = conversation.value.at(-1);
   const changedHistory = result.messages.length !== conversation.value.length || latest?.state !== previous?.state;
   const changedAgentEvents = latest?.agent_events?.length !== previous?.agent_events?.length;
-  const atBottom = thread.value && thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight < 36;
   const previousLastDoc = (ppt.value || word.value)
     ? conversation.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
     : '';
@@ -567,7 +592,7 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
       setUrl(id, true, chat, latestDoc);
     }
   }
-  if (changedHistory || (changedAgentEvents && atBottom)) scrollThread();
+  if (followThread && (changedHistory || changedAgentEvents)) scrollThread();
   if (generationFinished && (tab.value === 'source' || source.value)) void loadSource(true);
   else if (changed && tab.value === 'source') void loadSource();
 }
@@ -616,6 +641,7 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
         consumeReadyAttachments();
       }
     }
+    if (chatId === selectedChat.value) scrollThread();
     await refreshWorkspace();
   } catch (error) {
     if (token === workspaceVersion) workspaceError.value = message(error);
@@ -882,7 +908,8 @@ onUnmounted(() => {
             :creating-chat="creatingChat" :blocked="loadingChat || sending || hasPendingAttachments" :active-generation="activeGeneration"
             @select-chat="selectChat($event)" @create-chat="createChat" @changed="onChatChanged" />
         </header>
-        <div ref="thread" class="thread" aria-live="polite">
+        <div ref="thread" class="thread" aria-live="polite" @scroll.passive="onThreadScroll">
+          <div ref="threadContent" class="thread-content">
           <p v-if="loadingChat" class="meta">正在加载对话…</p>
           <div v-else-if="!conversation.length" class="empty-thread">
             <span class="large-icon"><Sparkles :size="22" /></span>
@@ -939,6 +966,7 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
+        </div>
         </div>
         <div class="editor-area">
           <div v-if="activeModel?.source === 'platform' && !activeModel.available" class="model-note">
@@ -1115,13 +1143,14 @@ onUnmounted(() => {
               <button type="button" @click="copyShare"><Copy :size="15" /> 复制</button>
             </span>
           </label>
-          <p class="meta">版本 {{ shareLink.version }} · {{ formatDate(shareLink.expires) }} 到期<template v-if="!shareLink.current"> · 项目已有新版本</template></p>
+          <p class="meta">正在分享版本 {{ shareLink.version }} · {{ formatDate(shareLink.expires) }} 到期</p>
+          <p v-if="!shareLink.current" class="description">项目已有新版本。更新后，访客仍可使用这条链接。</p>
         </div>
         <p v-if="modalError" class="error" role="alert">{{ modalError }}</p>
         <p v-if="shareFeedback" class="success" role="status">{{ shareFeedback }}</p>
         <div class="dialog-actions wrap">
           <button v-if="shareLink" class="quiet danger-text" :disabled="busy" @click="manageShare('revoke')">撤销链接</button>
-          <button v-if="shareLink && !shareLink.current" class="primary" :disabled="busy" @click="manageShare('create')">分享新版并替换旧链接</button>
+          <button v-if="shareLink && !shareLink.current" class="primary" :disabled="busy" @click="manageShare('create')">{{ busy ? '正在更新…' : '更新到最新版本' }}</button>
           <button v-if="!shareLink" class="primary" :disabled="busy" @click="manageShare('create')">{{ busy ? '请稍候…' : '创建分享链接' }}</button>
         </div>
       </template>

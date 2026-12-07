@@ -31,7 +31,12 @@ test('aged requirements survive in SQLite and the model can look up exact origin
     for (let index = 3; index <= 5; index++) add('project-a', index, 'Newer turn ' + index);
     const recommendation = 'Recommended: cart badge, search filters, and order detail with cancellation.';
     const proposal = 'Feature menu. ' + 'Other proposals. '.repeat(150) + recommendation;
-    add('project-a', 6, 'Newer turn 6', proposal);
+    const latestRequest = 'Newer turn 6. ' + 'Detailed requirement. '.repeat(120);
+    add('project-a', 6, latestRequest, proposal);
+    const toolArguments = JSON.stringify({ operation: 'read', paths: ['index.html'] });
+    const toolResult = JSON.stringify({ status: 'passed', text: 'Full tool result. '.repeat(120) });
+    store.run(`INSERT INTO agent_tool_calls (id, message_id, tool_name, arguments, result, state, started_at)
+      VALUES (?,?,?,?,?,'complete',?)`, 'read-6', '6'.padStart(32, '0'), 'workspace_files', toolArguments, toolResult, 6);
     add('project-a', 7, 'Current unfinished request', null, 'running');
     const memory = await loadProjectMemory(store, 'project-a', model, async (_model, messages) => {
       const context = JSON.parse(messages[1].content);
@@ -41,8 +46,11 @@ test('aged requirements survive in SQLite and the model can look up exact origin
     });
     assert.deepEqual(memory.context.summary, summary);
     assert.equal(memory.context.recent.length, 4);
-    assert.ok(memory.context.recent.at(-1).reply.endsWith(recommendation));
-    assert.equal(memory.context.recent.at(-1).reply.length, 850);
+    assert.equal(memory.context.recent.at(-1).request, latestRequest);
+    assert.equal(memory.context.recent.at(-1).reply, proposal);
+    assert.deepEqual(JSON.parse(JSON.stringify(memory.context.recent.at(-1).tools)), [
+      { name: 'workspace_files', arguments: toolArguments, result: toolResult, error: null, state: 'complete' },
+    ]);
     assert.ok(!JSON.stringify(memory.context.recent).includes('newest first'));
     assert.match(JSON.stringify(store.get('SELECT summary FROM project_memory WHERE project_id = ?', 'project-a')), /newest first/);
     store.db.close();
@@ -59,6 +67,7 @@ test('aged requirements survive in SQLite and the model can look up exact origin
       if (calls === 1) {
         assert.match(messages[1].content, /newest first/);
         assert.match(messages[1].content, /Newer turn 6/);
+        assert.ok(messages[1].content.includes('Full tool result. '.repeat(120)));
         assert.ok(!messages[1].content.includes('AC-31'));
         assert.ok(options.tools.some(({ function: tool }) => tool.name === 'search_project_history'));
         return { message: { tool_calls: [{

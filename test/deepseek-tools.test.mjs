@@ -220,6 +220,37 @@ test('Web Agent sends the unified strict workspace tool to DeepSeek beta and pre
   assert.deepEqual(result, { summary: '已找到样式。' });
 });
 
+test('Web Agent accepts a strict workspace request containing raw multiline source', async t => {
+  const files = { 'index.html': '<h1>Ready</h1>' };
+  const source = 'const label = "白话";\nconsole.log(label);';
+  const raw = '{"request":{"operation":"write","changes":[{"path":"app-haptic.js","content":' +
+    '`' + source + '`' + '}],"edits":null,"transfers":null,"downloads":null,"read":null,"view":null}}';
+  let applied;
+  let turn = 0;
+  await runWebAgent({
+    taskId: 'workspace-backtick-request', prompt: '写入脚本', files, signal: t.signal, saveCheckpoint() {},
+    openWorkspace: () => ({
+      ready: () => ({ status: 'passed' }),
+      snapshot: () => ({ status: 'passed', files }),
+      applySource(input) {
+        applied = applySourceEdits(files, input);
+        return { status: 'passed', files: Object.keys(applied) };
+      },
+      async stop() {}, async remove() {},
+    }),
+    complete(messages) {
+      if (turn++ === 0) {
+        const message = toolCall('workspace_files', {});
+        message.tool_calls[0].function.arguments = raw;
+        return { message };
+      }
+      assert.equal(JSON.parse(messages.findLast(message => message.role === 'tool').content).status, 'passed');
+      return { message: { content: '处理完成。' } };
+    },
+  });
+  assert.deepEqual({ ...applied }, { 'app-haptic.js': source });
+});
+
 test('DeepSeek strict workspace writes preserve deletion and binary moves, and compatible endpoints keep their schema', async t => {
   const messages = [{ role: 'user', content: '编辑样式' }];
   const originalChanges = workspaceFilesTool.function.parameters.properties.changes;

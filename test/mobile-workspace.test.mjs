@@ -61,7 +61,7 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
       store.run('UPDATE projects SET active_revision = ? WHERE id = ?', revision, project);
       store.run(`INSERT INTO messages (id,project_id,prompt,model_id,model_name,state,response,created,result_type,context_usage)
         VALUES (?,?,?,'platform','DeepSeek','complete',?,?,'answer',?)`, '44444444444444444444444444444444',
-        project, '先前的问题', '先前的回复', Date.now(),
+        project, '先前的问题', '先前的回复\n'.repeat(90), Date.now(),
         JSON.stringify({ model: 'deepseek-flash', inputTokens: 32600, cacheHitTokens: 24450, cacheMissTokens: 8150 }));
     });
   } finally { store.db.close(); }
@@ -178,6 +178,21 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
   await desktop.getByRole('link', { name: '独立预览' }).waitFor();
   await desktop.locator('iframe[title="项目私有预览"]').waitFor();
   assert.equal(await desktop.getByRole('navigation', { name: '建站工作区视图' }).isVisible(), false);
+  await desktop.locator('.thread').evaluate(element => { element.scrollTop = 0; });
+  await desktop.reload();
+  await desktop.waitForFunction(() => {
+    const element = document.querySelector('.thread');
+    return element && element.scrollTop > 0 && element.scrollHeight - element.scrollTop - element.clientHeight < 2;
+  });
+  await desktop.locator('.thread-content').evaluate(element => {
+    const deferredContent = document.createElement('div');
+    deferredContent.style.height = '100px';
+    element.append(deferredContent);
+  });
+  await desktop.waitForFunction(() => {
+    const element = document.querySelector('.thread');
+    return element && element.scrollHeight - element.scrollTop - element.clientHeight < 2;
+  });
 
   const slider = desktop.getByRole('slider', { name: '思考强度' });
   const contextUsage = desktop.locator('.composer-context');
@@ -231,4 +246,14 @@ test('embedded preview loads directly, survives tab switches and refreshes on a 
   await embedded.getByRole('heading', { name: '每日待办' }).waitFor({ timeout: 12000 });
   assert.notEqual(await frame.getAttribute('src'), firstPreview.href);
   assert.equal(await frame.getAttribute('data-retained'), 'preview');
+  await desktop.reload();
+  await desktop.getByRole('button', { name: '分享预览' }).click();
+  const shareDialog = desktop.getByRole('dialog', { name: '分享预览' });
+  const shareInput = shareDialog.getByRole('textbox', { name: /分享链接/ });
+  assert.equal(await shareInput.inputValue(), share.json().share.url);
+  await shareDialog.getByRole('button', { name: '更新到最新版本' }).click();
+  await shareDialog.getByRole('status').getByText('原链接已更新为最新版本，访客刷新即可查看。').waitFor();
+  assert.equal(await shareInput.inputValue(), share.json().share.url);
+  await guest.reload();
+  await guest.getByRole('heading', { name: '每日待办' }).waitFor();
 });

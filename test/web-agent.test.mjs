@@ -162,6 +162,21 @@ test('source edit errors identify malformed values and text copied from the wron
   assert.equal(files['app.js'], 'const theme = "dark";');
 });
 
+test('source edits give a copyable JSON value for a newline mismatch and preserve literal escapes', () => {
+  const path = 'app.js';
+  const before = 'const title = "Old";\r\nrender(title);';
+  const files = { [path]: before };
+  const wrong = before.replace('\r\n', '\\n');
+  assert.throws(() => applySourceEdits(files, { edits: [{ path, before: wrong, after: 'ignored' }] }), error => {
+    assert.match(error.message, /本批尚未写入.*标准 JSON/);
+    assert.ok(error.message.includes(JSON.stringify({ before })));
+    return true;
+  });
+  const after = 'const title = "New\\nLine";\r\nrender(title);';
+  const input = parseSourceEditArguments(JSON.stringify({ edits: [{ path, before, after }] }));
+  assert.equal(applySourceEdits(files, input)[path], after);
+});
+
 test('browser acceptance identifies what intercepts a visible button click', { skip: !chromium, timeout: 15000 }, async () => {
   const result = await browserTest({
     files: { 'index.html': '<button id="save">Save</button><div id="scrim" style="position:fixed;inset:0"></div>', 'server.js': backend },
@@ -601,7 +616,10 @@ test('resuming restores read coverage from the saved request history', async t =
   turn = 0;
   await runWebAgent({ ...options, checkpoint, fullHistory: structuredClone(saved), complete(messages) {
     assert.deepEqual(messages.slice(0, saved.length), saved);
-    if (turn++ === 0) return readFiles({ reads: [{ path, startLine: 5, endLine: 6 }] });
+    if (turn++ === 0) {
+      assert.ok(messages.slice(saved.length).some(message => /继续任务已重置任务浏览器.*browser_navigate/u.test(message.content)));
+      return readFiles({ reads: [{ path, startLine: 5, endLine: 6 }] });
+    }
     assert.equal(lastTool(messages).reusedSourceLines, 2);
     assert.deepEqual(lastTool(messages).files[0].snippets, []);
     assert.equal(JSON.stringify(messages).match(/原文第 5 行/g).length, 1);

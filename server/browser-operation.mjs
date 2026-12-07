@@ -26,7 +26,7 @@ const properties = {
   documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
   page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，可带查询参数和锚点，例如 herb.html?id=shigao。open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
-  actions: { ...actions, description: 'act 必填，open、navigate 可选。执行交互、DOM 检查或截图。断言用 run_command 的 checks。',
+  actions: { ...actions, minItems: 0, description: 'open、navigate 只打开页面时可省略，空数组等同省略。act 需要至少一个操作，例如 [{"action":"inspect"}]。正式断言用 run_command 的 checks。',
     items: browserActionSchema(actionFields) }
 };
 
@@ -35,7 +35,8 @@ const operationSchemas = Object.entries(operations).map(([operation, fields]) =>
   type: 'object',
   properties: {
     operation: { ...properties.operation, enum: [operation] },
-    ...Object.fromEntries(fields.map(field => [field, properties[field]]))
+    ...Object.fromEntries(fields.map(field => [field, field === 'actions' && operation === 'act'
+      ? { ...properties.actions, minItems: 1 } : properties[field]]))
   },
   required: ['operation', ...requiredFields[operation]],
   additionalProperties: false
@@ -81,7 +82,13 @@ export function validateBrowserOperation(input) {
     const launch = normalizeBrowserContext({ viewport: size }, { 'index.html': true });
     if (launch.error) throw new CommandArgumentError(launch.error);
   }
-  if (steps === undefined && operation !== 'act') return { ...input, ...destination };
+  if (steps == null || (Array.isArray(steps) && !steps.length)) {
+    if (operation === 'act') {
+      throw new CommandArgumentError('act 至少需要一个 actions 步骤，例如 [{"action":"inspect"}]。只打开或切换页面请使用 open 或 navigate。');
+    }
+    const { actions: _emptyActions, ...navigation } = input;
+    return { ...navigation, ...destination };
+  }
   if (Array.isArray(steps)) {
     for (const [index, step] of steps.entries()) {
       if (!actionNames.includes(step?.action)) {

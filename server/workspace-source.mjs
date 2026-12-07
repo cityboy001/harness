@@ -52,11 +52,9 @@ export function omitEncodedImages(text) {
   return text.replace(/data:image\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=]+|(?:\/9j\/|iVBORw0KGgo|UklGR|R0lGOD)[A-Za-z0-9+/=]{100,}/g,
     '[图片内容已省略]');
 }
-const replaceImageExample = '{"changes":{"images/new-bg.svg":`<svg xmlns="http://www.w3.org/2000/svg">\n<rect width="32" height="32"/>\n</svg>`},"edits":[{"path":"index.html","before":`src="images/old-bg.svg"`,"after":`src="images/new-bg.svg"`}]}';
 const quotedEditExample = JSON.stringify({ edits: [{
-  path: 'index.html', before: '<button id="save">保存</button>', after: '<button id="save">保存备忘录</button>'
+  path: 'index.html', before: '<h1>旧标题</h1>\n<p>说明</p>', after: '<h1>新标题</h1>\n<p>说明</p>'
 }] });
-const multilineEditExample = '{"edits":[{"path":"index.html","before":`<h1>旧标题</h1>\n<p>旧说明</p>`,"after":`<h1>新标题</h1>\n<p>新说明</p>`}]}';
 const batchEditFormat = '同一需求中已经确定的修改合在一次调用。edits 没有固定条数上限。一个文件有多个替换点时，每处写一条并重复同一个 path；可以交错写多个文件的替换。数组按顺序应用，before 必须在该步的文件内容中唯一匹配。互相影响的修改优先合成一条，或让后续 before 匹配前一条替换后的正文。';
 const removeFileExample = JSON.stringify({ changes: { 'images/old-bg.svg': null } });
 const candidateExample = JSON.stringify({ operation: 'write',
@@ -70,12 +68,9 @@ const changesFormat = 'changes 是 JSON 对象，键是项目相对路径，值�
 const jsonSourceText = '标准 JSON 字符串内，源码双引号写成 ' + JSON.stringify('"').slice(1, -1)
   + '，源码反斜杠写成 ' + JSON.stringify('\\').slice(1, -1)
   + '，真实换行写成 ' + JSON.stringify('\n').slice(1, -1) + '。每个值只转义一次。';
-export const sourceEditRetryHint = '短片段用标准 JSON。' + jsonSourceText + '示例 ' + quotedEditExample + '。';
+export const sourceEditRetryHint = '用标准 JSON 字符串提交 before、after 和文件正文。' + jsonSourceText + '多行替换示例 ' + quotedEditExample + '。';
 export const sourceEditExampleText = sourceEditRetryHint
-  + '长段正文可用成对反引号包住 before、after 或 changes 的文件内容。反引号外不加双引号，正文里的引号、反斜杠、真实换行都照原文写。示例 ' + multilineEditExample
-  + '。正文含反引号时，两端使用比正文中任意连续反引号更长的反引号。空正文或以反引号开头、结尾的正文使用标准 JSON 字符串。路径和键用双引号。'
   + batchEditFormat
-  + '写入素材并更新引用示例：' + replaceImageExample + '。'
   + changesFormat + '用 downloads 下载到项目路径，或用 Shell 直接生成文件。transfers 可原样复制或移动；HTML/CSS 中用相对路径引用。';
 
 export function parseSourceEditArguments(raw) {
@@ -135,7 +130,7 @@ const writeProperties = {
   changes: {
     type: 'object', minProperties: 1,
     additionalProperties: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    description: changesFormat + '可以和 edits 一起提交，例如 ' + replaceImageExample,
+    description: changesFormat + '可以和 edits 一起提交。正文使用标准 JSON 字符串。',
   }
 };
 const imagePaths = { type: 'array', minItems: 1, maxItems: maxWorkspaceImagesPerCall, items: path };
@@ -173,7 +168,11 @@ export const workspaceFilesTool = {
 export function workspaceFileRequest(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PublicError(422, 'workspace_files 参数必须是对象。');
   const { operation, ...options } = input;
-  if (operation === 'read') validateSourceInspection(options);
+  if (operation === 'read') {
+    const { view: _ignoredView, ...readOptions } = options;
+    validateSourceInspection(readOptions);
+    return { operation, options: readOptions };
+  }
   else if (operation === 'write') {
     const { read, view, ...write } = options;
     validateSourceEditShape(write);
@@ -183,7 +182,7 @@ export function workspaceFileRequest(input) {
   }
   else if (operation !== 'view' || Object.keys(options).length !== 1 || !Array.isArray(options.paths) ||
       !validImagePaths(options.paths)) {
-    throw new PublicError(422, 'workspace_files 使用 read、write 或 view；view 需要 1 至 3 个项目图片路径。');
+    throw new PublicError(422, 'workspace_files 的 operation 填 read、write 或 view。read 示例 {"operation":"read","paths":["lesson.html"]}；write 用 changes 或 edits；view 示例 {"operation":"view","paths":["images/cover.png"]}。');
   }
   return { operation, options };
 }
@@ -335,8 +334,13 @@ export function applySourceEdits(files, input, downloaded = new Map()) {
     if (typeof after !== 'string') bad(location + '，替换内容 after 必须是字符串。');
     const start = source.indexOf(before);
     if (start < 0 || start !== source.lastIndexOf(before)) {
-      if (start < 0 && before.includes('\\n') && source.includes(before.replaceAll('\\n', '\n'))) {
-        bad(location + '，before 中有字面 \\n，文件里对应位置是真实换行。请在反引号里直接另起一行后重试。');
+      if (start < 0 && before.includes('\\n')) {
+        const multiline = ['\n', '\r\n'].map(eol => before.replaceAll('\\n', eol)).find(value => source.includes(value));
+        if (multiline) {
+          const example = multiline.length <= 350 && source.indexOf(multiline) === source.lastIndexOf(multiline)
+            ? '可直接复制 ' + JSON.stringify({ before: multiline }) + ' 中的 before。' : '';
+          bad(location + '，before 包含字面 \\n，文件对应位置是真实换行。本批尚未写入。请用标准 JSON 字符串重新提交 before 和 after。' + example);
+        }
       }
       const matchingPaths = start < 0 ? [...new Set([...Object.keys(files), ...Object.keys(changes)])]
         .filter(path => {

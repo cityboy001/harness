@@ -9,6 +9,15 @@ import { validateCommand } from '../server/web-command.mjs';
 const executablePath = process.env.BUILDER_TEST_CHROMIUM;
 const browserCall = (name, input) => validateDshBrowserCall('mcp__playwright-mcp__browser_' + name, input);
 
+test('browser navigation can omit steps while interactions and formal checks still require them', () => {
+  for (const actions of [undefined, null, []]) {
+    assert.deepEqual(validateBrowserOperation({ operation: 'open', page: 'text.html?id=p001', actions }),
+      { operation: 'open', page: 'text.html', search: '?id=p001' });
+    assert.throws(() => validateBrowserOperation({ operation: 'act', tabId: 'tab1', actions }), /act 至少需要.*inspect/);
+  }
+  assert.throws(() => validateCommand({ checks: { page: 'text.html', actions: [] } }), /至少|数量应为/);
+});
+
 test('optional observation targets and screenshot scale accept null as omission', () => {
   for (const empty of [null, 'null', ' null ']) {
     assert.deepEqual(browserCall('snapshot', { target: empty, depth: 4 }), { dsh: 'snapshot', depth: 4 });
@@ -24,6 +33,10 @@ test('optional observation targets and screenshot scale accept null as omission'
   assert.deepEqual(browserCall('snapshot', { target: '#qaPanel' }), { dsh: 'snapshot', target: '#qaPanel' });
   assert.throws(() => browserCall('click', {}), /缺少参数 target/);
   assert.throws(() => browserCall('click', { target: null }), /target 格式无效/);
+  assert.equal(browserCall('run_code_unsafe', { code: 'async page => page.title()', timeoutMs: 60000 }).timeoutMs, 60000);
+  for (const timeoutMs of [99, 60001]) {
+    assert.throws(() => browserCall('run_code_unsafe', { code: 'async page => page.title()', timeoutMs }), /100–60000/);
+  }
 });
 
 test('browser operations accept local query and hash while keeping click targets unique', {
@@ -48,9 +61,15 @@ test('browser operations accept local query and hash while keeping click targets
   const wrong = await browse({ operation: 'act', tabId, actions: [{ action: 'click', selector: '.row' }] });
   assert.equal(wrong.status, 'failed');
   assert.match(wrong.error ?? wrong.steps[0].error, /匹配到/);
-  const navigate = await browse({ operation: 'navigate', tabId, page: 'index.html?id=longgu' });
+  const navigate = await browse({ operation: 'navigate', tabId, page: 'index.html?id=longgu', actions: [] });
+  assert.equal(navigate.status, 'passed', navigate.error);
   assert.equal(navigate.browserPage.current.search, '?id=longgu');
   assert.equal(navigate.browserPage.current.hash, undefined);
+  const openMobile = await browse({ operation: 'open', page: 'index.html?id=p001',
+    viewport: { width: 390, height: 844 }, actions: [] });
+  assert.equal(openMobile.status, 'passed', openMobile.error);
+  assert.equal(openMobile.browserPage.current.search, '?id=p001');
+  assert.deepEqual(openMobile.browserPage.current.viewport, { width: 390, height: 844 });
   const checks = validateCommand({ checks: { page: 'index.html?id=longgu#read', actions: [
     { action: 'wait_for', selector: '.row', match: 'any' }, { action: 'assert_text', value: 'Visible' },
     { action: 'assert_text', selector: '#destination', value: '?id=longgu#read', exact: true },
@@ -77,7 +96,22 @@ test('DSH can fill a form and run a script on the selected tab without replacing
   const browse = (name, input) => browser.browse(browserCall(name, input));
   assert.throws(() => browserCall('run_code_unsafe', { filename: '../check.js' }), /相对路径/);
   assert.throws(() => browserCall('fill_form', { fields: [] }), /格式无效/);
-  assert.equal((await browse('navigate', { url: 'index.html' })).status, 'passed');
+  const initial = await browser.browse(validateBrowserOperation({ operation: 'open', page: 'index.html?id=first' }));
+  assert.equal(initial.status, 'passed', initial.error);
+  const shared = await browse('run_code_unsafe', { code: 'async page => new URL(page.url()).search' });
+  assert.equal(shared.status, 'passed', shared.error);
+  assert.equal(shared.browserPage.current.tabId, initial.browserPage.current.tabId);
+  assert.equal(shared.url, '/index.html?id=first');
+  assert.equal(shared.output.trim(), '?id=first');
+  const expired = await browse('run_code_unsafe', {
+    code: 'async () => { await new Promise(resolve => setTimeout(resolve, 5000)); }',
+    timeoutMs: 1000
+  });
+  assert.equal(expired.errorCode, 'BROWSER_SCRIPT_TIMEOUT');
+  assert.match(expired.error, /1000 毫秒/);
+  const sameTab = await browse('navigate', { url: '/index.html?id=next' });
+  assert.equal(sameTab.status, 'passed', sameTab.error);
+  assert.equal(sameTab.browserPage.current.tabId, initial.browserPage.current.tabId);
   assert.equal((await browse('tabs', { action: 'new', url: 'index.html' })).status, 'passed');
   const first = await browse('tabs', { action: 'select', index: 0 });
   const title = first.dom.match(/textbox "标题"[^\n]*\[ref=(e\d+)\]/)[1];

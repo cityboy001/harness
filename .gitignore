@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.deploy-build.json
 .env
 .builder-data/
 服务器登录.txt

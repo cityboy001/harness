@@ -615,14 +615,16 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   assert.equal((await request('GET', shareAdmin, undefined, owner)).json().share.current, false);
   assert.equal((await guestCall('GET')).json().body[0].title, '访客待办');
   const replacement = await request('POST', shareAdmin, {}, owner);
+  assert.equal(replacement.statusCode, 200);
   assert.equal(replacement.json().share.version, 2);
-  assert.equal((await request('GET', sharePath)).statusCode, 404);
-  assert.equal((await app.inject(sharedFrame.root + 'index.html')).statusCode, 404);
-  assert.equal((await guestCall('GET')).statusCode, 404);
-  const replacementPath = 'shares/' + new URL(replacement.json().share.url).searchParams.get('share');
-  assert.equal((await request('GET', replacementPath)).statusCode, 200);
+  assert.equal(replacement.json().share.current, true);
+  assert.equal(replacement.json().share.url, firstLink.url);
+  assert.equal(replacement.json().share.expires, firstLink.expires);
+  assert.equal((await request('GET', sharePath)).json().version, 2);
+  assert.match((await app.inject(sharedFrame.root + 'index.html')).body, /已完成/);
+  assert.equal((await guestCall('GET')).json().body[0].title, '访客待办');
   assert.equal((await request('DELETE', shareAdmin, undefined, owner)).statusCode, 200);
-  assert.equal((await request('GET', replacementPath)).statusCode, 404);
+  assert.equal((await request('GET', sharePath)).statusCode, 404);
 
   assert.equal((await request('POST', project + '/preview/stop', {}, owner)).statusCode, 200);
   assert.equal((await call('GET', '/api/tasks', null, latest.revision)).statusCode, 409);

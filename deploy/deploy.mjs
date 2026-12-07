@@ -8,6 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import ssh2 from 'ssh2';
 import { create } from 'tar';
+import { buildFrontend } from './build-cache.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -15,10 +16,13 @@ const options = {
   help: { type: 'boolean', short: 'h' },
   credentials: { type: 'string', default: join(root, '服务器登录.txt') },
   'bind-address': { type: 'string', default: process.env.HARNESS_DEPLOY_BIND },
+  'auto-bind': { type: 'boolean' },
   chromium: { type: 'string', default: process.env.BUILDER_TEST_CHROMIUM ??
     (windows ? 'C:/Program Files/Google/Chrome/Application/chrome.exe' : '/usr/bin/chromium') },
   'reuse-dependencies': { type: 'boolean' },
+  'force-build': { type: 'boolean' },
   'skip-tests': { type: 'boolean' },
+  'check-ssh': { type: 'boolean' },
 };
 
 function run(command, args, settings = {}) {
@@ -41,19 +45,38 @@ async function credentials(path) {
   return { host, username, password };
 }
 
-function buildAndTest(args, directory) {
+function windowsBindAddress() {
+  if (!windows) throw new Error('--auto-bind is available on Windows. Use --bind-address on this system.');
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    $physical = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')
+    $routes = Get-NetIPConfiguration | Where-Object {
+      $_.InterfaceIndex -in $physical.ifIndex -and $_.IPv4DefaultGateway -and $_.IPv4Address
+    } | Sort-Object @{Expression = { $_.NetIPv4Interface.InterfaceMetric }}
+    foreach ($route in $routes) {
+      $address = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -AddressState Preferred |
+        Where-Object { -not $_.SkipAsSource -and $_.IPAddress -notlike '169.254.*' } |
+        Select-Object -First 1 -ExpandProperty IPAddress
+      if ($address) { $address; break }
+    }
+  `;
+  const address = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (!address) throw new Error('No active physical IPv4 adapter with a default gateway. Pass --bind-address with your local IPv4 address.');
+  console.log('Using local IPv4 address ' + address + '.');
+  return address;
+}
+
+async function buildAndTest(args) {
   const env = {
     ...process.env,
     BUILDER_TEST_CHROMIUM: resolve(args.chromium),
-    TEMP: directory,
-    TMP: directory,
-    TMPDIR: directory,
   };
   const npm = windows ? 'npm.cmd' : 'npm';
   const settings = { env, shell: windows };
   run('git', ['status', '--short']);
   if (!args['reuse-dependencies']) run(npm, ['ci'], settings);
-  run(npm, ['run', 'build'], settings);
+  const built = await buildFrontend(root, env, () => run(npm, ['run', 'build'], settings), { force: args['force-build'] });
+  if (!built) console.log('Reusing verified frontend build from dist.');
   if (!args['skip-tests']) run(npm, ['test', '--', '--test-concurrency=1'], settings);
 }
 
@@ -117,11 +140,7 @@ function serverHostKeys(host, port, file) {
   };
 }
 
-export async function publish(login, bindAddress, archive, release, digest, knownHosts = join(homedir(), '.ssh', 'known_hosts')) {
-  if (!/^\d{8}T\d{6}Z$/.test(release) || !/^[a-f0-9]{64}$/.test(digest)) {
-    throw new Error('Invalid release identifier or SHA-256.');
-  }
-  const script = (await readFile(join(import.meta.dirname, 'release.sh'), 'utf8')).replace(/\r\n/g, '\n');
+async function connectServer(login, bindAddress, knownHosts = join(homedir(), '.ssh', 'known_hosts')) {
   const port = login.port ?? 22;
   const verification = serverHostKeys(login.host, port, knownHosts);
   const client = new ssh2.Client();
@@ -139,6 +158,21 @@ export async function publish(login, bindAddress, archive, release, digest, know
       keepaliveCountMax: 3,
     });
     await ready;
+    return client;
+  } catch (error) {
+    client.end();
+    const source = bindAddress ? ' from ' + bindAddress : '';
+    throw new Error('SSH login to ' + login.host + ':' + port + source + ' failed: ' + error.message, { cause: error });
+  }
+}
+
+export async function publish(login, bindAddress, archive, release, digest, knownHosts) {
+  if (!/^\d{8}T\d{6}Z$/.test(release) || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new Error('Invalid release identifier or SHA-256.');
+  }
+  const script = (await readFile(join(import.meta.dirname, 'release.sh'), 'utf8')).replace(/\r\n/g, '\n');
+  const client = await connectServer(login, bindAddress, knownHosts);
+  try {
     const name = basename(archive);
     const pending = name + '.part';
     let uploadTimer;
@@ -176,9 +210,15 @@ async function main() {
   const { values: args } = parseArgs({ options });
   if (args.help) {
     console.log('Usage: node deploy/deploy.mjs [--credentials FILE] [--bind-address IP] [--chromium PATH]\n' +
-      '                        [--reuse-dependencies] [--skip-tests]');
+      '                        [--reuse-dependencies] [--force-build] [--skip-tests] [--check-ssh] [--auto-bind]');
     return;
   }
+  const login = await credentials(args.credentials);
+  const bindAddress = args['bind-address'] || (args['auto-bind'] ? windowsBindAddress() : undefined);
+  const connection = await connectServer(login, bindAddress);
+  connection.end();
+  console.log('SSH login verified for ' + login.host + '.');
+  if (args['check-ssh']) return;
   if (!args['skip-tests']) {
     const chromium = await stat(resolve(args.chromium)).catch(error => {
       if (error.code !== 'ENOENT') throw error;
@@ -186,23 +226,18 @@ async function main() {
     });
     if (!chromium?.isFile()) throw new Error('Set --chromium to the path of an installed Chromium browser.');
   }
-  const login = await credentials(args.credentials);
-  const buildTemp = await mkdtemp(join(root, '.tmp-build-deploy-'));
+  await buildAndTest(args);
+  const release = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
+  const directory = await mkdtemp(join(tmpdir(), 'builder-deploy-'));
   try {
-    buildAndTest(args, buildTemp);
-    const release = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
-    const directory = await mkdtemp(join(tmpdir(), 'builder-deploy-'));
-    try {
-      const archive = join(directory, 'builder-' + release + '.tar.gz');
-      const digest = await packageArchive(archive);
-      console.log('Prepared release ' + release);
-      await publish(login, args['bind-address'], archive, release, digest);
-    } finally {
-      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    }
+    const archive = join(directory, 'builder-' + release + '.tar.gz');
+    const digest = await packageArchive(archive);
+    console.log('Prepared release ' + release);
+    await publish(login, bindAddress, archive, release, digest);
   } finally {
-    await rm(buildTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
+  console.log('\n发布成功 · 版本 ' + release);
 }
 
 if (import.meta.main) {

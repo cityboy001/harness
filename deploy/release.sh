@@ -32,8 +32,16 @@ sync_app() {
 }
 
 check_service() {
-  sudo -n systemctl is-active "$service" &&
-    curl -fsS --retry 5 --retry-connrefused --max-time 5 "$local_url/api/session" -o /dev/null
+  local details
+  if ! sudo -n systemctl is-active --quiet "$service"; then
+    printf 'Service %s failed to reach active state.\n' "$service" >&2
+    return 1
+  fi
+  printf 'Waiting for the local session API.\n'
+  if ! details=$(curl -fsS --retry 5 --retry-connrefused --max-time 5 "$local_url/api/session" -o /dev/null 2>&1); then
+    printf 'Local session API check failed after retries: %s\n' "${details##*$'\n'}" >&2
+    return 1
+  fi
 }
 
 check_public() {
