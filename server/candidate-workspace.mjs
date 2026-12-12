@@ -31,7 +31,7 @@ import {
   validateSourceEditShape,
   webSourcePath as projectPath,
 } from "./workspace-source.mjs";
-import { isBackendPath, isBinaryFile, legacyBitmapBytes, legacyBitmapPath,
+import { isBackendPath, isBinaryFile, isUploadedProjectPath, legacyBitmapBytes, legacyBitmapPath,
   maxBackendBundleBytes, maxWorkspaceImagesPerCall, projectDirectoryPath, projectFileMime, projectFileSize, textProjectFile,
   WorkspaceSizeError, workspaceSnapshotBytes } from "./project-files.mjs";
 
@@ -81,7 +81,7 @@ async function readProjectFile(root, name) {
     }
     const path = join(root, name);
     if (!(await lstat(path)).isFile()) throw new Error("仅支持读取普通文件。");
-    if (!textProjectFile.test(name)) return await readBoundedFile(path, maxWorkspaceSourceBytes);
+    if (isUploadedProjectPath(name) || !textProjectFile.test(name)) return await readBoundedFile(path, maxWorkspaceSourceBytes);
     return utf8.decode(await readBoundedFile(path, maxFullSourceBytes));
   } catch (error) {
     if (error.code === "ENOENT") return null;
@@ -446,7 +446,7 @@ export async function createCandidateWorkspace(
       return res.end(JSON.stringify(body));
     }
     const name = decodeURIComponent(address.pathname.slice(1)) || 'index.html';
-    if (['GET', 'HEAD'].includes(req.method) && projectPath.test(name) && !isBackendPath(name)) {
+    if (['GET', 'HEAD'].includes(req.method) && projectPath.test(name) && !isBackendPath(name) && !isUploadedProjectPath(name)) {
       const asset = await readProjectFile(root, name);
       if (asset !== null) {
         res.setHeader('Content-Type', previewFileType(name));
@@ -591,9 +591,26 @@ export async function createCandidateWorkspace(
         chromium: env.CHROMIUM,
         browserControl: env.BROWSER_CTL,
       }),
-      async openUploadedFile(name, bytes) {
+      async openUploadedFile(name, bytes, destination) {
         if (!/^[a-f0-9]{32}\.[a-z0-9]{1,12}$/.test(name) || !Buffer.isBuffer(bytes)) {
           throw new Error("上传附件的文件名或内容无效。");
+        }
+        if (destination !== undefined) {
+          if (typeof destination !== 'string' || !isUploadedProjectPath(destination) || !projectPath.test(destination)) {
+            throw new Error('保存路径必须位于上传文件/目录内。');
+          }
+          return enqueue(async () => {
+            const current = await snapshotFiles();
+            const existing = current[destination];
+            if (existing !== undefined) {
+              if (Buffer.from(existing).equals(bytes)) return { status: 'passed', path: destination };
+              throw new Error('该路径已有其他文件，请指定新的保存路径。');
+            }
+            const size = workspaceSnapshotBytes({ ...current, [destination]: bytes });
+            if (size > maxWorkspaceSourceBytes) throw new WorkspaceSizeError(size);
+            await writeProjectFile(root, destination, bytes);
+            return { status: 'passed', path: destination };
+          });
         }
         await mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
         await writeProjectFile(uploadDirectory, name, bytes);

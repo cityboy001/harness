@@ -117,11 +117,13 @@ export interface AgentErrorRun {
 }
 export interface ProjectChat { id: string; title: string }
 export interface ChatChange { projectId: string; chatId: string; kind: 'rename' | 'delete' | 'clear' }
+export interface TurnSummary { id: string; prompt: string; preview: string; resultType: Conversation['result_type'] }
 export interface ProjectWorkspace {
   clearedChat?: string;
   project: Project;
   chats: ProjectChat[];
   messages: Conversation[];
+  turnIndex?: TurnSummary[];
   researchSearchAvailable: boolean;
   activeGeneration: { id: string; chat_id: string | null; agent_progress: string | null } | null;
 }
@@ -211,7 +213,7 @@ export interface ChatAttachment {
 }
 export interface ProjectBinaryFile { bytes: number; mime: string }
 export interface Revision { revision: string; version: number; files: Record<string, string>; binaryFiles?: Record<string, ProjectBinaryFile> }
-export interface ProjectMaterial { path: string; fingerprint: string; bytes: number; text: 0 | 1 }
+export interface ProjectMaterial { path: string; fingerprint: string; bytes: number; text: 0 | 1; upload?: boolean; image?: boolean }
 export type ProjectSource = Omit<Revision, 'revision' | 'version'> & { revision: string | null; version: number | null; materials: ProjectMaterial[] };
 export type PreviewSite = { revision: string } & (
   { previewUrl: string; root?: never; pages?: never } |

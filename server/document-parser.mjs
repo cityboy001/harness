@@ -3,8 +3,8 @@ import { Readable } from 'node:stream';
 import JSZip from 'jszip';
 import { PublicError } from './models.mjs';
 
-// 单个附件最大 10 MB，与前端校验和 Fastify bodyLimit 保持一致
-export const attachmentUploadLimit = 10 * 1024 * 1024;
+// 单个附件最大 20 MB，与前端校验和 Fastify bodyLimit 保持一致
+export const attachmentUploadLimit = 20 * 1024 * 1024;
 const textLimit = 600000;
 const archiveLimit = 32 * 1024 * 1024;
 
@@ -33,14 +33,14 @@ export function attachmentFileType(name) {
   return type;
 }
 
-function normalizeDocumentText(text) {
+function normalizeDocumentText(text, limit = textLimit) {
   const value = text.replace(/\r\n?/g, '\n').trim();
   if (!value || value.includes('\0')) throw new PublicError(422, '文件中没有可读取的文字内容。');
-  if (value.length > textLimit) throw new PublicError(413, '提取的文字过多，请将文件拆分后再上传。');
+  if (value.length > limit) throw new PublicError(413, '提取的文字过多，请将文件拆分后再上传。');
   return value;
 }
 
-function decodeText(bytes) {
+export function decodeText(bytes) {
   for (const encoding of ['utf-8', 'gb18030']) {
     try {
       return new TextDecoder(encoding, { fatal: true }).decode(bytes);
@@ -131,7 +131,8 @@ export function makeDocumentParser(key, request = fetch) {
     async submit(name, bytes, { signal } = {}) {
       const type = attachmentFileType(name);
       if (textExtensions.has(type)) {
-        return { text: normalizeDocumentText(decodeText(bytes)) };
+        if (bytes.length > attachmentUploadLimit) throw new PublicError(413, '文件大小超过 20 MB。');
+        return { text: normalizeDocumentText(decodeText(bytes), Infinity) };
       }
       const isImage = imageExtensions.has(type);
       const data = await mineru('file-urls/batch', {

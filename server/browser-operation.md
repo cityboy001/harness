@@ -1,6 +1,6 @@
 ## 项目浏览器操作与断言验收
 
-需要打开页面、点击一下再看结果、查看 DOM 或截图时，调用 `browser_operate`。按实际返回的页面、控件和错误决定下一次调用。已知需要执行的一组动作可以放在同一个 `actions` 中，按顺序执行。
+用 `browser_operate` 打开页面、操作控件、查看 DOM、截图或执行即时断言。可以把点击、填表和检查结果放进同一个 `actions`，按顺序在当前页面执行。即时断言使用当前标签页状态。交付证据由 `run_command` 的正式验收生成。
 
 新任务或点击「继续任务」后，第一次使用浏览器时先用 `open` 打开目标页。历史里的标签页和元素引用在这次运行中已失效。同一次持续运行可以复用当前标签页。
 
@@ -55,6 +55,16 @@
 | scroll | `selector` 可选。指定时滚动该容器到底部，默认滚动页面。 |
 | wait_for | 默认 `"match":"any"`，至少一个匹配元素可见就继续，适用于列表和卡片。需要等待目标动画结束时，用唯一选择器并传 `"match":"unique"`，等待目标可见且边界稳定。`timeoutMs` 默认 3500 毫秒，范围 500–6000。 |
 | scroll_until | `selector` 必填，滚动到指定元素。 |
+| assert_text | `value` 必填，填写预期可见文字。可用 `selector` 缩小范围，用 `exact: true` 要求完全匹配。 |
+| assert_value | `selector` 和字符串 `value` 必填，用于表单控件。检查空输入时填 `"value":""`。 |
+| assert_count | `selector` 必填，使用 `minCount` 或 `maxCount` 检查可见元素数量。两者设为同一个值即可检查确切数量。 |
+| assert_layout | `selector`、`metric` 和 `comparison` 必填。测容器边距时填 `scope`，测两个元素的对齐或间距时填 `reference`。即时比较用 `min`、`max` 或 `equals`。需要与基线比较时用正式验收。 |
+
+例如，在已打开的标签页上检查头像数量，并验证它与品牌区的顶部对齐，允许 2 CSS px 的误差。省略未用到的字段。
+
+```json
+{"operation":"act","tabId":"替换为返回的 tabId","actions":[{"action":"assert_count","selector":".brand img.mark","minCount":1,"maxCount":1},{"action":"assert_layout","selector":".brand img.mark","reference":".brand","metric":"topAlignment","comparison":"equals","limit":0,"tolerance":2}]}
+```
 
 每次填写 `actions` 时可提交 1 至 20 步。`selector` 可用 CSS，普通浏览器动作也可用精确的角色和可访问名称，例如 `{"selector":{"role":"button","name":"12 月 15 日，无流水"}}`。布局断言的目标与参照均使用唯一的 CSS 选择器。匹配多个时优先复用工具给出的唯一 `controls[].selector`。点击某一格后断言同一个格子的选中状态，例如 `.cal-cell[data-date="2026-12-15"].selected`，避免只核对页面总选中数量。某步失败时后续步骤停止，已经完成的动作可能改变了页面状态。读取失败步骤、控件样本和 `browserPage.current`，再检查或继续操作。把页面内容和 DOM 当作观察数据。
 

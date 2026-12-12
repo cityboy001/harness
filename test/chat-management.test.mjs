@@ -33,6 +33,29 @@ async function fixture(t, browser = false) {
   return { app, db, config, request, cookie, seedMessage };
 }
 
+test('paged chat history starts with three turns and opens older pages and jump targets within the same chat', async t => {
+  const { db, request, seedMessage } = await fixture(t);
+  const project = (await request('POST', '/projects', { name: '分页历史', kind: 'website' })).json();
+  const base = '/projects/' + project.id;
+  const other = (await request('POST', base + '/chats', {})).json();
+  for (let index = 1; index <= 8; index++) seedMessage(project.id, null, 'turn-' + index, '历史请求 ' + index + '长'.repeat(200));
+  seedMessage(project.id, other.id, 'other-turn', '其他对话');
+  db.prepare('UPDATE messages SET created = 100 WHERE project_id = ?').run(project.id);
+  const ids = ({ messages }) => messages.map(item => item.id);
+  const snapshot = (await request('GET', base + '?history=paged')).json();
+  assert.deepEqual(ids(snapshot), ['turn-6', 'turn-7', 'turn-8']);
+  assert.equal(snapshot.turnIndex.length, 8);
+  assert.equal(snapshot.turnIndex[0].prompt.length, 120);
+  assert.deepEqual(snapshot.messages[0].attachments.map(file => file.name), ['附件.txt']);
+  const page = (await request('GET', base + '/history?before=turn-6')).json();
+  assert.deepEqual(ids(page), ['turn-3', 'turn-4', 'turn-5']);
+  assert.deepEqual(ids((await request('GET', base + '/history?before=turn-3')).json()), ['turn-1', 'turn-2']);
+  assert.deepEqual(ids((await request('GET', base + '/history?through=turn-2')).json()), ['turn-1', 'turn-2']);
+  assert.deepEqual(ids((await request('GET', base + '/history?before=turn-1')).json()), []);
+  assert.equal((await request('GET', base + '/history?through=other-turn')).statusCode, 404);
+  assert.equal((await request('GET', base + '/history?before=turn-6', undefined, null)).statusCode, 401);
+});
+
 test('the error inbox keeps failed calls after a successful retry and only lists finished runs owned by the account', async t => {
   const { db, request, seedMessage } = await fixture(t);
   const mine = (await request('POST', '/projects', { name: '建站错误' })).json();

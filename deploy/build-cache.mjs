@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const inputs = [
+export const frontendBuildInputs = [
   'src', 'public', 'index.html', 'vite.config.ts', 'tsconfig.json',
   'package.json', 'package-lock.json', '.npmrc',
   '.env', '.env.local', '.env.production', '.env.production.local',
@@ -42,7 +42,7 @@ export async function buildFrontend(directory, env, build, { force = false } = {
     env: Object.keys(env).filter(key => /^(?:VITE_|BROWSERSLIST|NODE_ENV$|NODE_OPTIONS$|SOURCE_DATE_EPOCH$)/i.test(key))
       .sort().map(key => [key, env[key]]),
   };
-  const input = await fingerprint(directory, inputs, settings);
+  const input = await fingerprint(directory, frontendBuildInputs, settings);
   const saved = await readFile(stamp, 'utf8').then(JSON.parse).catch(error => {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
   });
@@ -51,7 +51,7 @@ export async function buildFrontend(directory, env, build, { force = false } = {
 
   await rm(stamp, { force: true });
   await build();
-  if (input && input === await fingerprint(directory, inputs, settings)) {
+  if (input && input === await fingerprint(directory, frontendBuildInputs, settings)) {
     const index = await lstat(join(directory, 'dist/index.html'));
     const output = index.isFile() && index.size > 0 && await fingerprint(directory, ['dist'], null);
     if (output) await writeFile(stamp, JSON.stringify({ input, output }));

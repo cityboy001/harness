@@ -30,7 +30,6 @@ const app = await createApp({
   launcher: env.PREVIEW_LAUNCHER,
   codeLauncher: env.CODE_LAUNCHER,
   browserLauncher: env.BROWSER_TEST_LAUNCHER,
-  demo: env.BUILDER_DEMO === '1',
   maxTokens: number('MODEL_MAX_TOKENS', 10000),
   deepseekMaxTokens: number('DEEPSEEK_MAX_TOKENS', 64000),
   generationTimeoutMs: number('GENERATION_TIMEOUT_MS', 0, 0, 2147483647),

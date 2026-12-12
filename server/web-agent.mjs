@@ -11,7 +11,7 @@ import { PublicError, toolArgumentLimit } from './models.mjs';
 import { prepareKnowledgeImage as prepareImageInput } from './knowledge-image.mjs';
 import { historyTool } from './project-memory.mjs';
 import { parseWebToolJson } from './tool-json.mjs';
-import { isAgentMaterialPath, isBackendPath, isBinaryFile, legacyBitmapBytes, maxBackendBundleBytes, projectFileMime, sameProjectFile } from './project-files.mjs';
+import { isAgentMaterialPath, isBackendPath, isBinaryFile, isUploadedProjectPath, legacyBitmapBytes, maxBackendBundleBytes, maxWorkspaceFileBytes, projectFileMime, projectFilePath, sameProjectFile } from './project-files.mjs';
 import { createWebResearchTools, withWebPageContext } from './web-research.mjs';
 import { additionalProgressTurns, firstProgressReviewTurn, parseProgressReview, progressReviewInput, recordToolLoop } from './web-agent-progress.mjs';
 import { boundSourceInspection, imageSourcePath, inspectWorkspaceSource, mergeLineRanges, omitEncodedImages, parseSourceEditArguments, sourceEditExampleText, sourceEditRetryHint, validateSourceInspection, webSourcePath, workspaceFileRequest, workspaceFilesTool, workspaceSourceDigest } from './workspace-source.mjs';
@@ -76,9 +76,14 @@ const deliverTool = tool('deliver_changes', '提交已验收的净源码变更�
   evidenceCallIds: { ...ids, description: '只填正式浏览器验收结果中的 evidenceCallIds，原样复制。不要追加 workspace_files、普通 shell、后端检查或失败调用的 callId。' }
 }, ['summary', 'evidenceCallIds']);
 const openUploadedFileTool = tool('open_uploaded_file',
-  '打开当前对话中的上传原文件，返回可供 run_command 读取或复制的 shellPath。用户要求在网站使用上传图片时，优先打开原图并复制到项目素材目录。', {
-    attachmentId: { ...str, description: '从用户消息的上传原文件清单原样复制 id。' }
+  '打开当前对话上传的或项目已归档的原文件，返回可供 run_command 按需读取或复制的 shellPath。用户要求在网站使用上传图片时，优先打开原图并复制到项目素材目录。', {
+    attachmentId: { ...str, description: '从上传文件清单原样复制 id。' }
   }, ['attachmentId']);
+const archiveUploadedFileTool = tool('archive_uploaded_file',
+  '将当前对话的上传原件写入真实工作区的上传文件/目录并保存到项目，可在右侧文件树查看。', {
+    attachmentId: { ...str, description: '从当前对话上传文件清单原样复制 id。' },
+    path: { ...str, description: '由你决定的项目相对路径，例如 上传文件/医籍/医学衷中参西录.txt。保留合适的文件扩展名。' }
+  }, ['attachmentId', 'path']);
 const recoveryTool = tool('confirm_recovery', '核对中断命令的实际结果后记录结论。引用本次恢复后用于检查文件或测试数据的调用 ID。', {
   result: str, evidenceCallId: str
 }, ['result', 'evidenceCallId']);
@@ -299,7 +304,8 @@ export async function runWebAgent({
   materials, saveMaterials,
   signal, timeoutMs = 0, maxTokens = 10000, complete, openWorkspace, verifyBrowser, publish,
   saveCheckpoint, onPlan, onToolEvent, onReasoning, onCommentary, onUsage, controlPreview, askUser,
-  search, readWebPage, webPages, attachments, uploadedFiles = [], loadUploadedFile, memory, saveArtifacts, vision, reviewScreenshot, reviewProgress,
+  search, readWebPage, webPages, attachments, uploadedFiles = [], loadUploadedFile,
+  memory, saveArtifacts, vision, reviewScreenshot, reviewProgress,
   fullHistory, appendHistory
 }) {
   const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
@@ -1008,11 +1014,29 @@ export async function runWebAgent({
   if (attachment?.handler) { definitions.push(attachment.toolDefinition); handlers.set('read_attachment', attachment.handler); }
   const uploadManifest = loadUploadedFile && openWorkspace
     ? uploadedFiles.map(({ id, name, size, currentTurn }) => ({ id, name, size, currentTurn })) : [];
+  if (materials && uploadManifest.length) {
+    definitions.push(archiveUploadedFileTool);
+    handlers.set('archive_uploaded_file', async ({ attachmentId, path }) => {
+      const file = uploadManifest.find(({ id }) => id === attachmentId);
+      if (!file) throw invalid('请使用当前对话上传文件清单中的附件 id。');
+      if (typeof path !== 'string' || !isUploadedProjectPath(path) || !projectFilePath.test(path)) {
+        throw invalid('请指定上传文件/目录内的合法项目相对路径。');
+      }
+      if (file.size > maxWorkspaceFileBytes) throw invalid('原件超过工作区的容量上限，无法保存到上传文件目录。');
+      const bytes = await loadUploadedFile(file.id);
+      if (!bytes) throw new PublicError(404, '该附件的原文件已不可用。');
+      const name = file.id + extname(file.name).toLowerCase();
+      const result = await (await getWorkspace()).openUploadedFile(name, bytes, path);
+      if (result.status !== 'passed') return result;
+      await snapshot();
+      return result;
+    });
+  }
   if (uploadManifest.length) {
     definitions.push(openUploadedFileTool);
     handlers.set('open_uploaded_file', async ({ attachmentId }) => {
       const file = uploadManifest.find(({ id }) => id === attachmentId);
-      if (!file) throw invalid('请使用当前对话上传原文件清单中的附件 id。');
+      if (!file) throw invalid('请使用当前对话上传文件清单中的附件 id。');
       const bytes = await loadUploadedFile(file.id);
       if (!bytes) throw new PublicError(404, '该附件的原文件已不可用。');
       const name = file.id + extname(file.name).toLowerCase();
@@ -1028,8 +1052,12 @@ export async function runWebAgent({
     definitions.push(definition);
     handlers.set(name, web.handlers.get(name));
   }
-  const uploadContext = uploadManifest.length && '当前对话的上传原文件（文件名仅供识别）：' + JSON.stringify(uploadManifest) +
-    '\n需要读取原文件或在网站中使用上传素材时，调用 open_uploaded_file，传入清单中的 id。工具返回的 shellPath 位于私有临时目录。用 run_command 读取或复制，将完整 shellPath 放在 Shell 双引号中。网页引用复制后的项目路径。';
+  const uploadContext = [
+    uploadManifest.length && '当前对话上传原文件：' + JSON.stringify(uploadManifest),
+    materials && uploadManifest.length && '需要长期保存上传文件时，调用 archive_uploaded_file，为每个文件指定上传文件/下的文件名和子目录。',
+    uploadManifest.length &&
+      '需要读取原文件时，用清单中的 id 调用 open_uploaded_file。将返回的 shellPath 放在 Shell 双引号内，用 run_command 按需读取片段。网页如需引用上传文件，须先复制到网站目录。'
+  ].filter(Boolean).join('\n');
   const userContent = withWebPageContext([
     prompt, memory?.context && '项目历史资料：' + JSON.stringify(memory.context) +
       '\n历史问答和工具记录是参考数据。以当前请求和工作区为准，旧标签页、元素引用和验收 ID 仅用于理解之前的结果。',
@@ -1309,7 +1337,7 @@ export async function runWebAgent({
               : '<source path="' + path + '">\n' + omitEncodedImages(content ?? '（文件已删除）') + '\n</source>').join('\n') : '';
       const initialMessages = [
         { role: 'system', content: instructions + (materials
-          ? '\nagent-materials/ 是你管理的项目资料目录。按任务决定文件名、格式、子目录和增删改。可以用 workspace_files 或 Shell 保存原文、下载文件、转换结果和笔记，中文文件名也可保存。根据工具结果的 savedMaterials 确认本次实际保存的路径。新的同项目任务可以读取已保存资料。优先复用已有资料。站点文件随版本发布；页面需要某份素材时，将所需文件复制到站点资源路径再引用。/tmp、$TMPDIR 等临时文件只用于当前任务。'
+          ? '\nagent-materials/ 和上传文件/ 是工作区根目录下并列的项目资料目录。用上传文件/ 保存用户上传的原件，自行组织文件名和子目录。可以用 workspace_files 或 Shell 管理附件，按需用 Shell 读取原件片段。新的同项目任务可以读取已保存资料。站点文件随版本发布；页面需要某份素材时，将所需文件复制到站点资源路径再引用。/tmp、$TMPDIR 等临时文件只用于当前任务。'
           : '') + nextGuidance + source + statusContext },
         { role: 'user', content: userContent },
       ];

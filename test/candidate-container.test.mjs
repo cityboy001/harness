@@ -265,6 +265,12 @@ test('the workspace runner transfers raw bytes and keeps uploads outside the pro
     `require('node:fs').copyFileSync(require('node:path').join(process.env.ATTACHMENTS_DIR, '${name}'), 'assets/uploaded.png')` + '"');
   assert.equal(copy.status, 'passed', JSON.stringify(copy));
   assert.deepEqual((await session.readFiles(['assets/uploaded.png'])).files['assets/uploaded.png'], picture);
+  const destination = '上传文件/参考资料/示例.png';
+  assert.deepEqual(await session.openUploadedFile(name, picture, destination), { status: 'passed', path: destination });
+  assert.deepEqual((await session.readFiles([destination])).files[destination], picture);
+  assert.equal((await session.openUploadedFile(name, bytes, destination)).status, 'failed');
+  assert.equal((await session.openUploadedFile(name, picture, 'assets/incorrect.png')).status, 'failed');
+  assert.equal((await fetch(new URL(destination, ready.url))).status, 404);
 });
 
 test('workspace snapshots and writes accept 529 chapter files and retain the byte limit', async t => {

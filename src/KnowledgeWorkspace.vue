@@ -48,7 +48,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  'update:selectedModel': [modelId: string];
   'select-chat': [chatId: string];
   'document-chat': [documentId: string | null];
   'create-chat': [];
@@ -838,7 +837,6 @@ onUnmounted(() => {
           :active-generation="activeGeneration"
           :workspace-error="workspaceError"
           @update:scope-folder-id="searchScopeFolderId = $event"
-          @update:selected-model="emit('update:selectedModel', $event)"
           @open-hit="openHitNode"
           @select-chat="openKnowledgeChat"
           @create-chat="emit('create-chat')"
@@ -881,7 +879,6 @@ onUnmounted(() => {
             :creating-chat="creatingChat" :active-generation="activeGeneration" :workspace-error="workspaceError"
             :attachment-pending="attachmentPending"
             :has-ready-image="hasReadyImage"
-            @update:selected-model="emit('update:selectedModel', $event)"
             @select-chat="openKnowledgeChat" @chat-changed="onChatChanged"
             @send-question="sendDocumentQuestion" @stop-generation="emit('stop-generation')"
             @show-models="emit('show-models')" @open-hit="openHitNode"

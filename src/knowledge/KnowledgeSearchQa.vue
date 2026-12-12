@@ -43,7 +43,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:scopeFolderId': [folderId: string | null];
-  'update:selectedModel': [modelId: string];
   'open-hit': [nodeId: string, highlightText?: string, excerpt?: string];
   'select-chat': [chatId: string];
   'create-chat': [];
@@ -115,11 +114,7 @@ const currentScopeLabel = computed(() => {
   return folderOptions.value.find((f) => f.id === props.scopeFolderId)?.label ?? '全部目录';
 });
 
-const activeModel = computed(() =>
-  props.models.find((m) => m.id === props.selectedModel && m.available) ??
-  props.models.find((m) => m.available) ??
-  props.models[0]
-);
+const activeModel = computed(() => props.models.find((model) => model.id === props.selectedModel));
 
 const runningInAnotherChat = computed(() =>
   Boolean(props.activeGeneration && (props.activeGeneration.chat_id ?? '') !== props.selectedChat)
@@ -281,16 +276,7 @@ watch([
       </label>
 
       <div class="kb-model-inline">
-        <select
-          :value="selectedModel"
-          aria-label="选择检索与问答大模型"
-          @change="emit('update:selectedModel', ($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="m in models" :key="m.id" :value="m.id">
-            {{ m.name }}{{ m.available ? '' : '（未配置）' }}
-          </option>
-        </select>
-        <button type="button" class="icon" title="配置模型" aria-label="配置模型" @click="emit('show-models')">
+        <button type="button" class="icon" title="模型设置" aria-label="打开模型设置" @click="emit('show-models')">
           <Settings2 :size="16" />
         </button>
       </div>

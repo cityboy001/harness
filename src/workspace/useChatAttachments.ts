@@ -18,7 +18,7 @@ interface ChatAttachmentOptions {
   closePreviewDialog: () => void;
 }
 
-const attachmentSizeLimit = 10 * 1024 * 1024;
+const attachmentSizeLimit = 20 * 1024 * 1024;
 const localAttachmentAccept = '.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log';
 const mineruAttachmentAccept = '.xls,.xlsx,.doc,.docx,.ppt,.pptx,.pdf,.jp2,.bmp';
 
@@ -189,7 +189,7 @@ export function useChatAttachments({
           continue;
         }
         if (file.size > attachmentSizeLimit) {
-          errors.push(fileName + ' 超过 10 MB 限制。');
+          errors.push(fileName + ' 超过 20 MB 限制。');
           continue;
         }
         try {

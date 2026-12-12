@@ -197,7 +197,7 @@ const assertionFields = {
   assert_text: [['value'], ['selector', 'exact', 'acceptanceId', 'precondition']],
   assert_value: [['selector', 'value'], ['acceptanceId']],
   assert_count: [['selector'], ['minCount', 'maxCount', 'acceptanceId', 'precondition']],
-  assert_layout: [['selector', 'metric'], ['scope', 'reference', 'comparison', 'limit', 'tolerance', 'acceptanceId']],
+  assert_layout: [['selector', 'metric', 'comparison'], ['scope', 'reference', 'limit', 'tolerance', 'acceptanceId']],
 };
 
 const locatorRoles = ['button', 'link', 'textbox', 'searchbox', 'combobox', 'option', 'checkbox', 'radio',
@@ -220,7 +220,7 @@ export function browserActionSchema(fields, assertions = false) {
     type: 'object',
     properties: {
       action: { type: 'string', enum: [action] },
-      ...Object.fromEntries([...required, ...optional].map(key => [key,
+      ...Object.fromEntries([...required, ...optional.filter(key => Object.hasOwn(fields, key))].map(key => [key,
         key === 'selector' && action !== 'assert_layout' ? { anyOf: [fields[key], accessibleLocator] } : fields[key]]))
     },
     required: ['action', ...required],
@@ -312,7 +312,7 @@ export const browserTool = {
               },
               minCount: {
                 type: "integer",
-                minimum: 1,
+                minimum: 0,
                 description: "assert_count 要求的最少可见元素数。",
               },
               maxCount: {
@@ -459,7 +459,7 @@ function receivedLabel(value) {
 export function previewActionError(
   value,
   limit = maxActions,
-  { allowScreenshots = true } = {},
+  { allowScreenshots = true, allowLayoutBaseline = true } = {},
 ) {
   if (!Array.isArray(value))
     return `tests 必须是步骤数组，实际为${receivedType(value)}。`;
@@ -483,6 +483,12 @@ export function previewActionError(
     }
     const selector = validSelector(step.selector) || (step.action !== "assert_layout" && validAccessibleLocator(step.selector));
     const text = typeof step.value === "string" && step.value.length <= 300;
+    if (step.action === "assert_value" && (!selector || !text)) {
+      const problems = [];
+      if (!selector) problems.push(`selector 实际为${receivedType(step.selector)}，请填写定位表单控件的 CSS 选择器或 {role,name}`);
+      if (!text) problems.push(`value 实际为${receivedType(step.value)}，请填写最多 300 字符的字符串，空值用 ""`);
+      return `${label}的 assert_value 参数无效。${problems.join("。")}。示例：{"action":"assert_value","selector":"#title","value":""}。检查图片数量用 assert_count，检查可见文字用 assert_text。`;
+    }
     if (
       (step.selector !== undefined ||
         [
@@ -524,9 +530,6 @@ export function previewActionError(
     }
     if (step.action === "assert_text" && (!text || !step.value.trim())) {
       return `${label}的 assert_text.value 实际为${receivedType(step.value)}，需要 1 至 300 字符的非空可见文本。验证空输入用 assert_value（value: ""），验证元素是否显示用 assert_count。`;
-    }
-    if (step.action === "assert_value" && !text) {
-      return `${label}的 assert_value.value 必须是最多 300 字符的字符串，允许空字符串。`;
     }
     if (
       step.action === "assert_text" &&
@@ -571,13 +574,16 @@ export function previewActionError(
         limit: threshold,
         tolerance,
       } = step;
+      if (!layoutMetrics.includes(metric))
+        return `${label}的 assert_layout.metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join("、")}。`;
+      if (!allowLayoutBaseline && usesLayoutBaseline(step)) {
+        return `${label}的 assert_layout.comparison=${comparison} 需要基线，请用 run_command 的 checks。即时布局断言可用 min、max 或 equals。`;
+      }
       if (
         (!referenceMetrics.has(metric) || scope !== undefined) &&
         !validSelector(scope)
       )
-        return `${label}的 scope 需要组件容器的 CSS 选择器（1 至 240 字符）。Inset 用 selector 指定被测元素、scope 指定容器，例如 selector:"#editor", scope:"#workspace"。`;
-      if (!layoutMetrics.includes(metric))
-        return `${label}的 metric 为 ${receivedLabel(metric)}。支持 ${layoutMetrics.join("、")}。`;
+        return `${label}的 assert_layout.scope 实际为${receivedType(scope)}。Inset 必填容器的 CSS 选择器，例如 scope:"#workspace"。比较两个独立元素时可以省略 scope，并填写 reference。`;
       if (!layoutComparisons.includes(comparison)) {
         return `${label}的 comparison 为 ${receivedLabel(comparison)}。支持 ${layoutComparisons.join("、")}。`;
       }

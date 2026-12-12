@@ -111,7 +111,7 @@ export function createWebsiteGenerator({
             }
             const bytes = workspaceSnapshotBytes(Object.fromEntries([...current].map(([path, entry]) => [path, entry.content])));
             if (bytes > maxWorkspaceFileBytes) {
-              throw new PublicError(422, new WorkspaceSizeError(bytes).message + "请清理 agent-materials 后再保存。");
+              throw new PublicError(422, new WorkspaceSizeError(bytes).message + "请清理项目资料后再保存。");
             }
             for (const { path, content, fingerprint } of changes) {
               if (content === null) store.run("DELETE FROM project_agent_materials WHERE project_id = ? AND path = ?", item.id, path);

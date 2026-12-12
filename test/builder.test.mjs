@@ -557,9 +557,13 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   assert.equal((await request('POST', project + '/generate', { prompt: '超过额度' }, owner)).statusCode, 429);
 
   const shareAdmin = project + '/share';
-  const shareCreated = await request('POST', shareAdmin, {}, owner);
+  const day = 86400000;
+  assert.equal((await request('POST', shareAdmin, { days: 8 }, owner)).statusCode, 400);
+  const beforeShare = Date.now();
+  const shareCreated = await request('POST', shareAdmin, { days: 2 }, owner);
   assert.equal(shareCreated.statusCode, 201, shareCreated.body);
   const firstLink = shareCreated.json().share;
+  assert.ok(firstLink.expires >= beforeShare + 2 * day && firstLink.expires <= Date.now() + 2 * day);
   assert.equal(firstLink.version, 1);
   assert.equal((await request('GET', shareAdmin, undefined, owner)).json().share.url, firstLink.url);
   assert.equal((await request('GET', shareAdmin, undefined, outsider)).statusCode, 404);
@@ -623,7 +627,17 @@ test('complete build workflow, account boundaries and rollback', async (t) => {
   assert.equal((await request('GET', sharePath)).json().version, 2);
   assert.match((await app.inject(sharedFrame.root + 'index.html')).body, /已完成/);
   assert.equal((await guestCall('GET')).json().body[0].title, '访客待办');
+  assert.equal((await request('PATCH', shareAdmin, { days: 7 }, outsider)).statusCode, 404);
+  assert.equal((await request('PATCH', shareAdmin, { days: 1 }, owner)).statusCode, 409);
+  const beforeExtension = Date.now();
+  const extended = await request('PATCH', shareAdmin, { days: 7 }, owner);
+  assert.equal(extended.statusCode, 200, extended.body);
+  const extendedLink = extended.json().share;
+  assert.deepEqual(extendedLink, { ...replacement.json().share, expires: extendedLink.expires });
+  assert.ok(extendedLink.expires >= beforeExtension + 7 * day && extendedLink.expires <= Date.now() + 7 * day);
+  assert.equal((await guestCall('GET')).json().body[0].title, '访客待办');
   assert.equal((await request('DELETE', shareAdmin, undefined, owner)).statusCode, 200);
+  assert.equal((await request('PATCH', shareAdmin, { days: 7 }, owner)).statusCode, 409);
   assert.equal((await request('GET', sharePath)).statusCode, 404);
 
   assert.equal((await request('POST', project + '/preview/stop', {}, owner)).statusCode, 200);

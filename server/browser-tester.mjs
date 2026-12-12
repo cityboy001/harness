@@ -73,7 +73,7 @@ export function openBrowserSession(child, input, signal) {
     checkBackend() { return request({ op: 'check_backend' }, 10000); },
     databaseSnapshot() { return request({ op: 'database_snapshot' }, 20000, 24 * 1024 * 1024); },
     imageFiles(paths) { return request({ op: 'image_files', paths }, 20000, maxWorkspaceSourceBytes + 1024 * 1024); },
-    openUploadedFile(name, bytes) { return request({ op: 'open_uploaded_file', files: { [name]: bytes } }, 20000); },
+    openUploadedFile(name, bytes, destination) { return request({ op: 'open_uploaded_file', files: { [name]: bytes }, destination }, 20000); },
     readFiles(paths) { return request({ op: 'read_files', paths }, 20000); },
     writeFiles(files) { return request({ op: 'write_files', files }, 20000); },
     check(payload) { return request({ op: 'check', ...payload }, 50000); },

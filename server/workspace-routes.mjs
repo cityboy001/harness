@@ -1,6 +1,11 @@
 import { PublicError } from "./models.mjs";
 import { readTextField } from "./request-fields.mjs";
 
+const historyPageSize = 3;
+function turnSummary({ id, prompt, response, result_type }) {
+  return { id, prompt: prompt.slice(0, 120), preview: response?.slice(0, 180) ?? "", resultType: result_type };
+}
+
 function legacyWebsiteRunStatus({ state, result_type, response, has_checkpoint }) {
   if (!has_checkpoint) return {};
   // Website answers with a retained checkpoint came from a run that still had work pending.
@@ -115,9 +120,40 @@ export function registerWorkspaceRoutes(app, {
       ),
     };
   }
+  function workspaceSnapshot(item, chat, paged) {
+    if (!paged || item.kind === "knowledge") return readWorkspace(item, chat);
+    const rows = store.all(
+      `SELECT id, substr(prompt, 1, 120) AS prompt, substr(response, 1, 180) AS response, result_type
+       FROM messages WHERE project_id = ? AND chat_id IS ? ORDER BY created, rowid`,
+      item.id, chat,
+    );
+    const turnIndex = rows.map(turnSummary);
+    return { ...readWorkspace(item, chat, turnIndex.slice(-historyPageSize).map(({ id }) => id)), turnIndex };
+  }
   route("GET", "/projects/:id", async (request) => {
     const item = ownedProject(request);
-    return readWorkspace(item, projectChat(item.id, request.query.chat));
+    return workspaceSnapshot(item, projectChat(item.id, request.query.chat), request.query.history === "paged");
+  });
+  route("GET", "/projects/:id/history", async (request) => {
+    const item = ownedProject(request);
+    const chat = projectChat(item.id, request.query.chat);
+    const { before, through } = request.query;
+    const anchorId = before ?? through;
+    if (typeof anchorId !== "string" || (before !== undefined && through !== undefined)) {
+      throw new PublicError(400, "请选择一轮对话作为历史位置。");
+    }
+    const anchor = store.get(
+      "SELECT created, rowid AS position FROM messages WHERE project_id = ? AND chat_id IS ? AND id = ?",
+      item.id, chat, anchorId,
+    );
+    if (!anchor) throw new PublicError(404, "找不到这轮对话。");
+    const rows = store.all(
+      `SELECT id FROM messages WHERE project_id = ? AND chat_id IS ?
+       AND (created, rowid) ${through === undefined ? "<" : "<="} (?, ?)
+       ORDER BY created DESC, rowid DESC LIMIT ?`,
+      item.id, chat, anchor.created, anchor.position, historyPageSize,
+    );
+    return { messages: readWorkspace(item, chat, rows.map(({ id }) => id)).messages };
   });
   app.get(
     apiRoot + "/projects/:id/events",
@@ -133,7 +169,7 @@ export function registerWorkspaceRoutes(app, {
       reply.raw.writeHead(200, reply.getHeaders());
       workspaceEvents.subscribe(item.id, reply.raw, {
         authorized: () => store.session(session)?.id === item.user_id,
-        snapshot: () => readWorkspace(project(item.id, item.user_id), chat),
+        snapshot: () => workspaceSnapshot(project(item.id, item.user_id), chat, request.query.history === "paged"),
         update: (messages) =>
           readWorkspace(
             project(item.id, item.user_id),

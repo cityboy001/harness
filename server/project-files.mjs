@@ -1,7 +1,7 @@
 const projectDirectory = '[a-z0-9_-]{1,32}';
 const projectFileName = '[a-z0-9_-][a-z0-9_.-]{0,78}\\.[a-z0-9]{1,12}';
 const privateName = '[\\p{L}\\p{N}_-](?:[\\p{L}\\p{M}\\p{N}_. ()（）-]{0,126}[\\p{L}\\p{M}\\p{N}_()（）-])?';
-const privateRoot = '(?:agent-materials|backend)';
+const privateRoot = '(?:agent-materials|backend|上传文件)';
 export const projectFilePath = new RegExp(`^(?:(?:${projectDirectory}/){0,3}${projectFileName}|${privateRoot}/(?:${privateName}/){0,2}${privateName})$`, 'iu');
 export const projectDirectoryPath = new RegExp(`^(?:${projectDirectory}(?:/${projectDirectory}){0,2}|${privateRoot}(?:/${privateName}){0,2})$`, 'iu');
 export const maxTextFileBytes = 3 * 1024 * 1024;
@@ -11,7 +11,9 @@ export const maxWorkspaceImagesPerCall = 3;
 export const textProjectFile = /\.(?:html|css|js|mjs|json|svg|txt|md|csv|wiki)$/i;
 export const legacyBitmapPath = /\.(?:png|jpe?g|webp|gif)$/i;
 export const isBackendPath = path => path.toLowerCase() === 'server.js' || /^backend\//i.test(path);
-export const isAgentMaterialPath = path => /^agent-materials\//i.test(path);
+export const isUploadedProjectPath = path => path.startsWith('上传文件/');
+export const isAgentMaterialPath = path => /^agent-materials\//i.test(path) || isUploadedProjectPath(path);
+export const isUploadedImage = name => /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(name);
 export const isPrivateProjectPath = path => isBackendPath(path) || isAgentMaterialPath(path);
 
 const assetTypes = new Map([

@@ -10,6 +10,8 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
   const sourceFile = ref('');
   const materialText = ref<string | null>(null);
   const materialError = ref('');
+  const materialPage = ref(1);
+  const materialHasNext = ref(false);
   const preview = ref<Extract<PreviewSite, { previewUrl: string }> | null>(null);
   const previewError = ref('');
   const starting = ref(false);
@@ -43,14 +45,20 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
     ? 'projects/' + project.value.id + '/source/material?' + new URLSearchParams({ path: material.value.path })
     : undefined);
   const materialDownloadUrl = computed(() => materialUrl.value && './api/' + materialUrl.value);
-  watch([materialUrl, () => material.value?.fingerprint], ([url], _, onCleanup) => {
+  watch(materialUrl, () => { materialPage.value = 1; }, { flush: 'sync' });
+  watch([materialUrl, () => material.value?.fingerprint, materialPage], ([url, , page], _, onCleanup) => {
     materialText.value = null;
     materialError.value = '';
-    if (!url || !material.value?.text) return;
+    materialHasNext.value = false;
+    if (!url || !material.value?.text || material.value.image) return;
     let current = true;
     onCleanup(() => { current = false; });
-    void api<{ text: string | null }>(url + '&view=1').then(result => {
-      if (current) materialText.value = result.text;
+    const params = material.value.upload ? '&view=1&page=' + page : '&view=1';
+    void api<{ text: string | null; hasNext?: boolean }>(url + params).then(result => {
+      if (current) {
+        materialText.value = result.text;
+        materialHasNext.value = Boolean(result.hasNext);
+      }
     }).catch(error => {
       if (current) materialError.value = message(error);
     });
@@ -148,7 +156,7 @@ export function useWebsitePreview(project: Ref<Project | null>, workspaceError: 
 
   return {
     tab, source, sourceFile, fileNames, fileSizes, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
-    material, materialText, materialError, materialDownloadUrl,
+    material, materialText, materialError, materialDownloadUrl, materialPage, materialHasNext,
     preview, activePreviewRevision, previewError, starting, dataOpened,
     loadPreview, loadSource, resetWebsitePreview, setTab,
     startPreview: (draft = false) => changePreviewState('start', draft),

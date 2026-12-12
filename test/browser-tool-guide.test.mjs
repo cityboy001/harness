@@ -30,15 +30,15 @@ test('all browser manual examples match the actual tool schema and acceptance va
 
 test('the web agent guide examples validate against the browser operation and assertion tools', () => {
   const examples = jsonExamples(browserOperationInstructions);
-  assert.deepEqual(examples.map(example => example.operation ?? example.verification), ['open', 'act', 'navigate', 'list', 'close', 'write', 'write', 'browser']);
+  assert.deepEqual(examples.map(example => example.operation ?? example.verification), ['open', 'act', 'navigate', 'list', 'close', 'act', 'write', 'write', 'browser']);
   for (const example of examples) {
     assert.doesNotThrow(() => {
       if (example.operation === 'write') return workspaceFileRequest(example);
       return example.checks ? validateCommand(example) : validateBrowserOperation(example);
     });
   }
-  assert.throws(() => validateBrowserOperation({ operation: 'open', actions: [{ action: 'assert_text', value: 'Ready' }] }),
-    /断言用 run_command/);
+  assert.equal(validateBrowserOperation({ operation: 'open', actions: [{ action: 'assert_text', value: 'Ready' }] }).actions[0].action,
+    'assert_text');
   assert.throws(() => validateBrowserOperation({ operation: 'act', actions: [{ action: 'inspect' }] }), /需要 tabId/);
 });
 

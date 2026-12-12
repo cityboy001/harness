@@ -73,6 +73,9 @@ test('browser tool branches constrain operation fields and strip only optional s
   assert.deepEqual(Object.keys(act.properties), ['operation', 'tabId', 'documentId', 'actions']);
   const click = act.properties.actions.items.anyOf.find(branch => branch.properties.action.enum[0] === 'click');
   assert.deepEqual(Object.keys(click.properties), ['action', 'selector']);
+  const layout = act.properties.actions.items.anyOf.find(branch => branch.properties.action.enum[0] === 'assert_layout');
+  assert.deepEqual(layout.properties.comparison.enum, ['min', 'max', 'equals']);
+  assert.equal(layout.properties.acceptanceId, undefined);
   const calls = toolCall('browser_operate', { request: { operation: 'act', tabId: 'tab', documentId: null,
     actions: [{ action: 'click', selector: '#add' }, { action: 'screenshot', selector: null }] } }).tool_calls;
   const [decoded] = decodeDeepSeekStrictCalls(calls, [browserOperationTool]);

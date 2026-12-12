@@ -32,17 +32,18 @@ ssh -v -b $bind -p 22 -o StrictHostKeyChecking=yes -o ConnectTimeout=10 $target 
 
 ## 脚本发布
 
-在仓库根目录运行。需要 Node.js 24.15.0 或更新版本、OpenSSH 的 `ssh-keygen`、本机 Chromium，以及已核验并写入 `~/.ssh/known_hosts` 的服务器公钥。首次使用或发布工具锁文件更新后，先运行 `npm ci --prefix deploy`。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
+在仓库根目录运行。需要 Node.js 24.15.0 或更新版本及 npm、OpenSSH 的 `ssh-keygen`，以及已核验并写入 `~/.ssh/known_hosts` 的服务器公钥。运行本地全量测试时还需要 Chromium。批处理会在发布工具缺少依赖时执行 `npm ci --prefix deploy`。发布工具锁文件更新后可手动运行该命令。默认读取本地 `服务器登录.txt`，也可用 `--credentials` 指定文件位置。
 
-Windows 可双击仓库根目录的 `deploy.bat`，也可在 PowerShell 中运行。批处理会自动选择有 IPv4 默认网关的物理网卡，并跳过本地全量测试。构建、生产容器检查、公网验证和自动回滚都会执行。
+Windows 可双击仓库根目录的 `deploy.bat`，也可在 PowerShell 中运行。PATH 上找不到符合版本要求的 Node.js 时，批处理会尝试 `NVM_SYMLINK` 和 `NVM_HOME` 中已安装的版本，无需临时修改系统 PATH。批处理会自动选择有 IPv4 默认网关的物理网卡，并跳过本地全量测试。构建、生产容器检查、公网验证和自动回滚都会执行。
 
 ```powershell
 .\deploy.bat
 .\deploy.bat --check-ssh
+.\deploy.bat --build-only
 .\deploy.bat --bind-address $bind
 ```
 
-`--check-ssh` 只验证 SSH 认证。需要跑本地全量测试时，使用 `node deploy/deploy.mjs --bind-address $bind`。正式运行会在构建前检查 SSH。构建和测试使用系统临时目录，候选项目在仓库外运行。
+`--check-ssh` 只验证 SSH 认证。`--build-only` 在本地构建和打包，不连接服务器。需要跑本地全量测试时，使用 `node deploy/deploy.mjs --bind-address $bind`。正式运行会在构建前检查 SSH。Windows 的构建临时文件与发布归档使用 `.deploy-tmp` 下本次运行的独立目录，结束后清理。
 
 ### 独立预览域名
 
@@ -55,6 +56,8 @@ Agent 任务容器与正式浏览器验收都从本机 HTTP 服务直接打开�
 发布脚本用同一个 SSH 连接完成 SFTP 上传和远程执行。`--bind-address` 取本机实际网卡地址。浏览器路径可用 `--chromium` 指定。已按相同锁文件完成 `npm ci` 时，可用 `--reuse-dependencies` 跳过重新安装。
 
 首次由部署脚本构建前端后，它会记录构建输入与 `dist/` 的内容指纹。后续发布只改后端时，若前端源码、资源、构建配置、依赖锁文件及相关环境变量都匹配，脚本会复用已核验的 `dist/`。看到 `Reusing verified frontend build from dist.` 就表示跳过了 Vite 构建。要强制重建，可运行 `.\deploy.bat --force-build`。
+
+Windows 使用独立临时目录执行需要重新安装依赖的构建。默认发布若命中前端缓存，会直接打包已核验的产物，无须重新安装应用依赖。使用 `--reuse-dependencies` 时，构建会使用工作区现有的 `node_modules`。
 
 脚本构建并运行测试，打包当前工作区的应用文件，校验服务器依赖和归档哈希，再备份数据与应用。切换后检查服务、会话接口，并比对公网首页和新版 JS/CSS。切换或上线检查失败时，脚本恢复上一个应用版本。手动处理见下文。
 
@@ -213,7 +216,7 @@ curl -fsS --retry 5 --retry-connrefused --max-time 5 \
 | SSH 连接 `43.160.223.162:22` 时返回 `Connection refused` | 通过云控制台核对实例是否在线、SSH 服务是否监听 22 端口，以及防火墙或安全组对当前公网出口 IP 的规则。绑网卡解决的是本机选路，服务器侧拒绝需在服务器或云控制台处理。 |
 | `Host key verification failed` 或 `No verified SSH host key` | 通过可信渠道核对服务器指纹，再更新 `known_hosts`。 |
 | `Permission denied (publickey,password)` 或认证失败 | 连接已进入认证阶段。核对 `服务器登录.txt` 的地址、用户名、密码，以及服务器允许的登录方式。 |
-| `Uploaded ...` 后 SSH 断开 | 先重新连上，检查同一发布编号、部署锁、服务和公网版本。脚本输出 `Release <编号> is live` 后才算通过上线检查。确认远端运行结果后再决定是否重发。 |
+| `Uploaded ...` 后 SSH 断开 | BAT 会在约 3 分钟内重连，只查询同一发布编号的验收结果。服务器已通过公网验收时显示「发布成功」。超过等待时间仍没有结果时显示「暂未确认」（退出码 2）。先核对远端状态，再决定是否重跑。 |
 
 服务启动后，脚本会显示 `Waiting for the local session API.`。如果本地端口还在启动，脚本会在后台重试，成功后继续公网校验。若出现 `Local session API check failed after retries`，查看最后一条连接错误、回滚结果和 `journalctl -u ai-site-builder`。发布成功后，批处理会在暂停窗口前单独打印 `发布成功 · 版本 <编号>`。
 

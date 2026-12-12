@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,24 +12,31 @@ import { createApp } from '../server/app.mjs';
 import { createCandidateWorkspace } from '../server/candidate-workspace.mjs';
 import { UnsupportedImageInputError } from '../server/models.mjs';
 
-test('website Agent can open exact uploaded bytes with a text model and only within the current chat', async t => {
+test('website Agent opens current-chat uploads and saves exact bytes to a chosen workspace path', async t => {
   const data = await mkdtemp(join(tmpdir(), 'builder-original-uploads-'));
   const image = createCanvas(8, 8).toBuffer('image/png');
-  const document = Buffer.from('\ufeffcolumn\r\nvalue\r\n');
+  const document = Buffer.from('\ufeffcolumn\r\n' + 'value\r\n'.repeat(110000));
   const origin = 'http://localhost:3000';
   const staged = new Map();
+  const archivePath = '上传文件/原始资料/改名后的文件.csv';
+  let archiveReopened = false;
   let imageId, documentId, otherChatImageId, completionError;
   const app = await createApp({ data, demo: true, origin,
     assets: fileURLToPath(new URL('../dist/', import.meta.url)),
     autoRoute: false,
     async openWebWorkspace(_taskId, files) {
       const workspace = await createCandidateWorkspace({ files: files ?? {} });
+      if (files?.[archivePath]) {
+        assert.deepEqual(await readFile(join(workspace.ready().cwd, archivePath)), document);
+        archiveReopened = true;
+      }
       const openUploadedFile = workspace.openUploadedFile;
       workspace.stop = workspace.close;
       workspace.remove = async () => {};
-      workspace.openUploadedFile = async (name, bytes) => {
-        const result = await openUploadedFile(name, bytes);
-        staged.set(name, bytes);
+      workspace.openUploadedFile = async (name, bytes, destination) => {
+        const result = await openUploadedFile(name, bytes, destination);
+        if (destination) assert.deepEqual(await readFile(join(workspace.ready().cwd, destination)), bytes);
+        else staged.set(name, bytes);
         return result;
       };
       return workspace;
@@ -42,22 +49,35 @@ test('website Agent can open exact uploaded bytes with a text model and only wit
   function respond(messages, tools) {
     if (!tools?.some(tool => tool.function.name === 'deliver_changes')) return '{"answer":"已读取"}';
     const users = messages.filter(message => message.role === 'user');
-    if (!users.some(message => String(message.content).includes('核对上传原文件'))) return { message: { content: '已收到' } };
     const context = users.map(message => message.content).join('\n');
+    if (context.includes('打开归档原件')) {
+      assert.ok(context.includes(archivePath));
+      const result = messages.findLast(message => message.role === 'tool');
+      if (!result) return { message: { tool_calls: [{ id: 'reopen-upload', type: 'function', function: {
+        name: 'workspace_files', arguments: JSON.stringify({ operation: 'read', paths: [archivePath] }),
+      } }] } };
+      assert.equal(JSON.parse(result.content).status, 'passed');
+      return { message: { content: '已打开归档' } };
+    }
+    if (!users.some(message => String(message.content).includes('核对上传原文件'))) return { message: { content: '已收到' } };
     assert.match(context, new RegExp(imageId));
     assert.match(context, new RegExp(documentId));
     assert.doesNotMatch(context, new RegExp(otherChatImageId));
     assert.ok(tools.some(tool => tool.function.name === 'open_uploaded_file'));
+    assert.ok(tools.some(tool => tool.function.name === 'archive_uploaded_file'));
+    assert.ok(context.length < 10000, 'large upload must stay out of the initial context');
     const finished = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content));
-    const ids = [otherChatImageId, imageId, documentId];
+    const ids = [otherChatImageId, imageId, documentId, otherChatImageId, documentId];
     if (finished.length < ids.length) return { message: { tool_calls: [{
       id: 'upload-' + finished.length, type: 'function', function: {
-        name: 'open_uploaded_file', arguments: JSON.stringify({ attachmentId: ids[finished.length] }),
+        name: finished.length < 3 ? 'open_uploaded_file' : 'archive_uploaded_file',
+        arguments: JSON.stringify({ attachmentId: ids[finished.length], ...(finished.length >= 3 && { path: archivePath }) }),
       },
     }] } };
-    assert.deepEqual(finished.map(result => result.status), ['failed', 'passed', 'passed']);
+    assert.deepEqual(finished.map(result => result.status), ['failed', 'passed', 'passed', 'failed', 'passed']);
     assert.equal(finished[1].shellPath, '$ATTACHMENTS_DIR/' + imageId + '.png');
     assert.equal(finished[2].shellPath, '$ATTACHMENTS_DIR/' + documentId + '.csv');
+    assert.equal(finished[4].path, archivePath);
     return { message: { content: '已读取' } };
   }
   t.after(async () => { await app.close(); await rm(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
@@ -99,6 +119,17 @@ test('website Agent can open exact uploaded bytes with a text model and only wit
   documentId = await upload('source.csv', document);
   await send('核对上传原文件');
   assert.deepEqual(staged, new Map([[imageId + '.png', image], [documentId + '.csv', document]]));
+  const source = (await request('GET', path + '/source')).json();
+  assert.deepEqual(source.materials.filter(file => file.upload).map(file => file.path), [archivePath]);
+  const url = path + '/source/material?path=' + encodeURIComponent(archivePath);
+  assert.deepEqual((await request('GET', url)).rawPayload, document);
+  const page = (await request('GET', url + '&view=1&page=2')).json();
+  assert.equal(page.text.length, 24000);
+  assert.equal(page.hasNext, true);
+  staged.clear();
+  await send('打开归档原件', otherChat);
+  assert.equal(archiveReopened, true);
+  assert.equal(staged.size, 0);
 });
 
 test('Agent sends pasted images with the selected model, falls back to OCR for GLM, and keeps website references', async t => {

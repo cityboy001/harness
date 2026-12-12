@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import Fastify, { LogController } from "fastify";
 import { registerAgentTraceRoutes } from "./agent-trace-routes.mjs";
 import { registerAttachmentRoutes } from "./attachments.mjs";
 import { makeBrowserSession, makeBrowserTester, makeWebWorkspace } from "./browser-tester.mjs";
-import { makeDocumentParser } from "./document-parser.mjs";
+import { decodeText, makeDocumentParser, textExtensions } from "./document-parser.mjs";
 import { registerGeneratedFileRoutes } from "./generated-file-routes.mjs";
 import { registerGenerationRoutes } from "./generation-routes.mjs";
 import { makeKnowledgeImageLoader } from "./knowledge-image.mjs";
@@ -18,7 +18,7 @@ import { chatCompletion, PublicError, retryModelCompletion } from "./models.mjs"
 import { closePptBrowser } from "./ppt-browser.mjs";
 import { makeNativePreview } from "./native-preview.mjs";
 import { inspectPreviewData } from "./preview-data.mjs";
-import { describeProjectFiles, isAgentMaterialPath, isPrivateProjectPath, projectFileMime, projectFilePath } from "./project-files.mjs";
+import { describeProjectFiles, isAgentMaterialPath, isPrivateProjectPath, isUploadedImage, isUploadedProjectPath, projectFileMime, projectFilePath } from "./project-files.mjs";
 import { previewInput } from "./preview-requests.mjs";
 import { makePreviewAccess, sendPreviewSiteFile } from "./preview-site.mjs";
 import { makePreviews } from "./preview.mjs";
@@ -96,7 +96,14 @@ export async function createApp(config) {
     idleMs: config.idleMs ?? 900000,
     log: app.log,
   });
-  const shareWindow = config.shareWindow ?? 86400000;
+  const shareDay = 86400000;
+  const shareWindow = config.shareWindow ?? shareDay;
+  function shareDuration(days) {
+    if (!Number.isInteger(days) || days < 1 || days > 7) {
+      throw new PublicError(400, "分享有效期请选择 1 至 7 天。");
+    }
+    return days * shareDay;
+  }
   const tasks = new Map();
   const agentQuestions = new Map();
   let closing = false;
@@ -709,7 +716,10 @@ export async function createApp(config) {
       revision: rev?.id ?? null,
       version: rev?.version ?? null,
       ...describeProjectFiles(rev ? store.readRevisionFiles(rev) : {}, { includeBackend: true }),
-      materials,
+      materials: materials.map(file => isUploadedProjectPath(file.path) ? {
+        ...file, upload: true, image: isUploadedImage(file.path),
+        text: Number(Boolean(file.text) || textExtensions.has(extname(file.path).toLowerCase())),
+      } : file),
     };
   });
   route("GET", "/projects/:id/source/material", async (request, reply) => {
@@ -719,7 +729,18 @@ export async function createApp(config) {
       ? store.get('SELECT content FROM project_agent_materials WHERE project_id = ? AND path = ?', item.id, path) : null;
     if (!row) throw new PublicError(404, '找不到该项目资料。');
     reply.header('Cache-Control', 'private, no-store').header('X-Content-Type-Options', 'nosniff');
-    if (request.query?.view === '1') return { text: typeof row.content === 'string' ? row.content : null };
+    if (request.query?.view === '1') {
+      const text = typeof row.content === 'string' ? row.content
+        : isUploadedProjectPath(path) && textExtensions.has(extname(path).toLowerCase()) ? decodeText(row.content) : null;
+      if (text === null || !isUploadedProjectPath(path)) return { text };
+      const page = Number(request.query.page ?? 1);
+      const size = 24000;
+      if (!Number.isSafeInteger(page) || page < 1 || page > 10000) throw new PublicError(400, '预览页码无效。');
+      return { text: text.slice((page - 1) * size, page * size), hasNext: text.length > page * size };
+    }
+    if (request.query?.image === '1' && isUploadedProjectPath(path) && isUploadedImage(path)) {
+      return reply.type(projectFileMime(path)).send(Buffer.from(row.content));
+    }
     return reply.header('Content-Disposition', "attachment; filename*=UTF-8''" + encodedFilename(path))
       .type('application/octet-stream').send(Buffer.from(row.content));
   });
@@ -890,6 +911,8 @@ export async function createApp(config) {
   route("POST", "/projects/:id/share", async (request, reply) => {
     const item = ownedProject(request);
     const rev = revision(item);
+    const days = request.body?.days;
+    const duration = days === undefined ? shareWindow : shareDuration(days);
     limit("share-create:" + item.user_id, 20, 3600000);
     const previous = store.get(
       "SELECT shares.*, revisions.version FROM shares JOIN revisions ON revisions.id = shares.revision_id WHERE shares.project_id = ?",
@@ -900,12 +923,12 @@ export async function createApp(config) {
       return sharedPreview.stop(shareProject(previous).id, () => {
         const current = ownedProject(request);
         const latest = revision(current);
-        const updated = store.run(
-          "UPDATE shares SET revision_id = ? WHERE id = ? AND expires > ?",
+        const updated = store.get(
+          "UPDATE shares SET revision_id = ? WHERE id = ? AND expires > ? RETURNING *",
           latest.id, previous.id, Date.now(),
         );
-        if (!updated.changes) throw new PublicError(409, "分享链接已过期或撤销，请重新打开分享面板。");
-        return { share: shareDetails(current, { ...previous, revision_id: latest.id, version: latest.version }) };
+        if (!updated) throw new PublicError(409, "分享链接已过期或撤销，请重新打开分享面板。");
+        return { share: shareDetails(current, { ...updated, version: latest.version }) };
       });
     }
     const value = token();
@@ -913,7 +936,7 @@ export async function createApp(config) {
       id: id(),
       project_id: item.id,
       revision_id: rev.id,
-      expires: Date.now() + shareWindow,
+      expires: Date.now() + duration,
       version: rev.version,
     };
     row.secret = store.encrypt(value, row.id, item.user_id);
@@ -933,6 +956,21 @@ export async function createApp(config) {
     });
     if (replaced) await retireShare(replaced);
     return reply.code(201).send({ share: shareDetails(item, row) });
+  });
+  route("PATCH", "/projects/:id/share", async (request) => {
+    const item = ownedProject(request);
+    const now = Date.now();
+    const expires = now + shareDuration(request.body?.days);
+    const row = store.get(
+      `UPDATE shares SET expires = ? WHERE project_id = ? AND expires > ? AND expires < ?
+        RETURNING *, (SELECT version FROM revisions WHERE id = shares.revision_id) AS version`,
+      expires, item.id, now, expires,
+    );
+    if (!row) {
+      const active = store.get("SELECT id FROM shares WHERE project_id = ? AND expires > ?", item.id, now);
+      throw new PublicError(409, active ? "请选择比当前剩余时间更长的有效期。" : "分享链接已过期或撤销，请创建新链接。");
+    }
+    return { share: shareDetails(item, row) };
   });
   route("DELETE", "/projects/:id/share", async (request) => {
     const item = ownedProject(request);

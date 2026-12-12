@@ -845,9 +845,9 @@ export function createBrowserOperations(workspace, { executablePath, allowScript
     }
     if (opening && tabs.size >= maxTabs) return { status: 'failed', errorCode: 'BROWSER_TAB_LIMIT',
       error: '最多同时打开 ' + maxTabs + ' 个标签页。用 list 查看，再用 close 关闭一个页面。' };
-    const validated = actions.length ? previewActions(actions) : [];
-    if (!validated || validated.some(step => step.action.startsWith('assert_'))) {
-      return { status: 'failed', error: '浏览器操作只接受交互和观察。请观察操作后的页面状态。', steps: [] };
+    const validated = actions.length ? previewActions(actions, undefined, { allowLayoutBaseline: false }) : [];
+    if (!validated) {
+      return { status: 'failed', error: '浏览器操作或即时断言参数无效。', steps: [] };
     }
     const snap = await workspace.snapshot();
     if (snap.status !== 'passed') return snap;
@@ -1010,7 +1010,7 @@ if (import.meta.main) {
             else if (message.op === 'open_uploaded_file') {
               const entries = Object.entries(message.files ?? {});
               if (entries.length !== 1) throw new Error('每次只能打开一个上传附件。');
-              await respond(await workspace.openUploadedFile(...entries[0]));
+              await respond(await workspace.openUploadedFile(...entries[0], message.destination));
             }
             else if (!persistent && message.op === 'read_files') await respond(await workspace.readFiles(message.paths));
             else if (!persistent && message.op === 'write_files') { await workspace.writeFiles(message.files); await respond({ status: 'passed' }); }

@@ -65,8 +65,6 @@ restore_legacy_project_files() {
 }
 
 rollback() {
-  local status=$?
-  (( status != 0 )) || return 0
   printf 'Release %s failed after the code switch started. Restoring %s\n' "$release" "$previous" >&2
   if sudo -n systemctl stop "$service" &&
     restore_legacy_project_files &&
@@ -80,13 +78,27 @@ rollback() {
   else
     printf 'Rollback could not be verified. Snapshot: %s\n' "$previous" >&2
   fi
-  return "$status"
+}
+
+write_result() {
+  printf '%s %s\n' "$1" "$sha256" > "$stage/.deploy-result.tmp" &&
+    mv -f -- "$stage/.deploy-result.tmp" "$stage/.deploy-result"
+}
+
+finish_failed_release() {
+  local status=$?
+  (( status != 0 )) || return 0
+  if (( switching )); then rollback; fi
+  write_result failed || printf 'Could not save the failure status for %s.\n' "$release" >&2
+  exit "$status"
 }
 
 exec 9>"$app/.deploy.lock"
 flock -n 9
 printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c
 mkdir "$stage"
+switching=0
+trap finish_failed_release EXIT
 tar -xzf "$archive" -C "$stage"
 for manifest in package.json package-lock.json; do
   if ! cmp -s <(sed 's/\r$//' "$stage/$manifest") <(sed 's/\r$//' "$app/$manifest"); then
@@ -136,7 +148,7 @@ cp -a -- "$app/deploy/backup.mjs" "$previous/deploy/"
 cp -a -- "$app/server" "$app/src" "$app/test" "$app/dist" "$previous/"
 printf 'Rollback directory: %s\n' "$previous"
 
-trap rollback EXIT
+switching=1
 sudo -n systemctl stop "$service"
 sync_app "$stage"
 sudo -n docker image tag "$next_browser_image" "$browser_image"
@@ -150,6 +162,7 @@ BUILDER_TEST_WEB_CONTAINER=1 "$runtime" --test --test-name-pattern='production l
 sudo -n systemctl start "$service"
 check_service
 check_public "$stage/dist"
+write_result live
 trap - EXIT
 printf 'Release %s is live. Public index, entry assets and session verified.\n' "$release"
 if ! "$runtime" "$stage/deploy/prune-releases.mjs" "$release"; then

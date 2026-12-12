@@ -58,6 +58,14 @@ let generalKnowledgeChat = '';
 const creatingChat = ref(false);
 const loadingChat = ref(false);
 const conversation = ref<Conversation[]>([]);
+const turnIndex = ref<NonNullable<ProjectWorkspace['turnIndex']>>([]);
+const turnPositions = computed(() => new Map(turnIndex.value.map(({ id }, index) => [id, index])));
+const historyBusy = ref(false);
+const historyError = ref('');
+const activeTurn = ref('');
+const historyTooltip = ref<NonNullable<ProjectWorkspace['turnIndex']>[number]>();
+const historyTooltipTop = ref(0);
+let historyVersion = 0;
 const thread = ref<HTMLElement | null>(null);
 const threadContent = ref<HTMLElement | null>(null);
 let followThread = true;
@@ -70,6 +78,7 @@ const thinkingLevels = [
   { value: 'max', label: '最高' },
 ] as const;
 const thinkingLevel = ref(0);
+const thinkingPopoverOpen = ref(false);
 const selectedThinkingLevel = computed(() => thinkingLevels[thinkingLevel.value]);
 const chatDrafts = new Map<string, string>();
 const composerText = ref<HTMLTextAreaElement>();
@@ -87,6 +96,7 @@ const models = ref<Model[]>([]);
 const platform = ref<Model | null>(null);
 const selectedModel = ref('platform');
 const modelDraft = ref({ id: '', name: '', baseUrl: '', model: '', key: '', imageInput: 'auto' as ImageInputMode });
+const modelEditorOpen = ref(false);
 const modelFeedback = ref('');
 
 const modal = ref<'create' | 'rename' | 'delete' | 'models' | 'share' | 'attachment' | null>(null);
@@ -114,7 +124,7 @@ const {
 
 const {
   tab, source, sourceFile, fileNames, fileSizes, sourceText, sourceLineNumbers, binaryFile, binaryFileUrl,
-  material, materialText, materialError, materialDownloadUrl,
+  material, materialText, materialError, materialDownloadUrl, materialPage, materialHasNext,
   preview, activePreviewRevision, previewError, starting, dataOpened,
   loadPreview, loadSource, resetWebsitePreview, setTab, startPreview, stopPreview
 } = useWebsitePreview(currentProject, workspaceError);
@@ -129,6 +139,7 @@ const sourceDownloadName = computed(() => sourceFile.value.split('/').at(-1) || 
 
 const agentErrorsPage = ref(new URL(location.href).searchParams.get('view') === 'agent-errors');
 const shareLink = ref<ShareLink | null>(null);
+const shareDays = ref(1);
 const shareFeedback = ref('');
 let workspaceStream: EventSource | undefined;
 let workspaceReconnect: ReturnType<typeof setTimeout> | undefined;
@@ -139,7 +150,6 @@ let workspaceVersion = 0;
 
 const running = computed(() => Boolean(activeGeneration.value));
 const runningInAnotherChat = computed(() => activeGeneration.value !== null && (activeGeneration.value.chat_id ?? '') !== selectedChat.value);
-const customModels = computed(() => models.value.filter((model) => model.source === 'custom'));
 const research = computed(() => currentProject.value?.kind === 'research');
 const ppt = computed(() => currentProject.value?.kind === 'ppt');
 const word = computed(() => currentProject.value?.kind === 'word');
@@ -156,13 +166,11 @@ const projectGroups = computed(() => projectCategories.map((category) => ({
 })));
 const visibleProjectGroups = computed(() => projectGroups.value.filter((group) =>
   projectCategory.value === 'all' || projectCategory.value === group.kind));
-const workspaceModels = computed(() => currentProject.value && currentProject.value.kind !== 'website' ? models.value.filter((model) => model.source !== 'demo') : models.value);
-const activeModel = computed(() => workspaceModels.value.find((model) => model.id === selectedModel.value) ?? platform.value);
+const activeModel = computed(() => models.value.find((model) => model.id === selectedModel.value) ?? platform.value);
 function supportsThinking(model: Model | undefined | null) {
   return model?.source === 'platform' || Boolean(model?.baseUrl && /^https?:\/\/api\.deepseek\.com\.?(?=[:/]|$)/i.test(model.baseUrl));
 }
 const showThinkingControls = computed(() => currentProject.value?.kind === 'website' && supportsThinking(activeModel.value));
-const demoModel = computed(() => models.value.find((model) => model.source === 'demo'));
 
 function addArtifactReference(reference: ArtifactSelection) {
   artifactReference.value = reference;
@@ -182,7 +190,6 @@ function stateLabel(item: Project) {
 }
 function modelLabel(model: Model) {
   if (model.source === 'platform') return model.name + ' · 平台额度' + (model.available ? '' : '（未配置）');
-  if (model.source === 'demo') return model.name + ' · 离线样例';
   return model.name + ' · 自带 Key';
 }
 function scrollThread() {
@@ -197,6 +204,80 @@ function onThreadScroll() {
   if (!element?.clientHeight || element.clientHeight !== threadLayout.height ||
       element.scrollHeight !== threadLayout.scrollHeight) return;
   followThread = element.scrollHeight - element.scrollTop - element.clientHeight < 36;
+  if (element.scrollTop <= 64 && !followThread && !historyError.value) {
+    const first = conversation.value[0];
+    if (first && hasHistoryGap(first.id)) void loadHistory(first.id);
+  }
+}
+function resetChatHistory() {
+  historyVersion++;
+  conversation.value = [];
+  turnIndex.value = [];
+  activeTurn.value = '';
+  historyTooltip.value = undefined;
+  historyBusy.value = false;
+  historyError.value = '';
+}
+function hasHistoryGap(id: string, previousId?: string) {
+  const index = turnPositions.value.get(id) ?? 0;
+  const previous = previousId ? turnPositions.value.get(previousId) ?? -1 : -1;
+  return index > previous + 1;
+}
+function turnElement(id: string) {
+  return threadContent.value?.querySelector<HTMLElement>('#turn-' + CSS.escape(id));
+}
+function scrollToTurn(id: string) {
+  const target = turnElement(id);
+  const container = thread.value;
+  if (!target || !container) return;
+  activeTurn.value = id;
+  historyTooltip.value = undefined;
+  container.scrollTop += target.getBoundingClientRect().top - container.getBoundingClientRect().top - 12;
+}
+function showHistoryTooltip(event: Event, item: NonNullable<ProjectWorkspace['turnIndex']>[number]) {
+  const button = event.currentTarget as HTMLElement;
+  const area = button.closest('.thread-area')?.getBoundingClientRect();
+  if (!area) return;
+  historyTooltipTop.value = Math.max(0, Math.min(button.getBoundingClientRect().top - area.top, area.height - 110));
+  historyTooltip.value = item;
+}
+async function loadHistory(id: string, jump = false) {
+  const projectId = currentProject.value?.id;
+  if (!projectId || loadingChat.value || historyBusy.value) return;
+  const version = historyVersion;
+  followThread = false;
+  historyError.value = '';
+  if (jump && turnElement(id)) {
+    scrollToTurn(id);
+    return;
+  }
+  historyBusy.value = true;
+  try {
+    const params = new URLSearchParams({ [jump ? 'through' : 'before']: id });
+    if (selectedChat.value) params.set('chat', selectedChat.value);
+    const { messages } = await api<Pick<ProjectWorkspace, 'messages'>>('projects/' + projectId + '/history?' + params);
+    if (version !== historyVersion) return;
+    const anchor = turnElement(id);
+    const offset = anchor?.getBoundingClientRect().top;
+    const loaded = new Map(messages.map(item => [item.id, item]));
+    for (const item of conversation.value) loaded.set(item.id, item);
+    followThread = false;
+    conversation.value = turnIndex.value.flatMap(({ id }) => {
+      const item = loaded.get(id);
+      return item ? [item] : [];
+    });
+    await nextTick();
+    if (version !== historyVersion) return;
+    if (jump) {
+      scrollToTurn(id);
+    } else if (thread.value && anchor && offset !== undefined) {
+      thread.value.scrollTop += anchor.getBoundingClientRect().top - offset;
+    }
+  } catch (error) {
+    if (version === historyVersion) historyError.value = message(error);
+  } finally {
+    if (version === historyVersion) historyBusy.value = false;
+  }
 }
 watch([thread, threadContent], ([element, content], _, onCleanup) => {
   if (!element || !content) return;
@@ -249,7 +330,7 @@ function resetWorkspace() {
   creatingChat.value = false;
   loadingChat.value = false;
   chatDrafts.clear();
-  conversation.value = [];
+  resetChatHistory();
   workspaceError.value = '';
   prompt.value = '';
   sending.value = false;
@@ -267,11 +348,12 @@ async function initialize() {
     initialized.value = true;
   }
 }
-async function manageShare(action: 'open' | 'create' | 'revoke') {
+async function manageShare(action: 'open' | 'create' | 'extend' | 'revoke') {
   if (!currentProject.value || busy.value) return;
   const path = 'projects/' + currentProject.value.id + '/share';
   if (action === 'open') {
     shareLink.value = null;
+    shareDays.value = 1;
     modal.value = 'share';
   }
   busy.value = true;
@@ -286,8 +368,11 @@ async function manageShare(action: 'open' | 'create' | 'revoke') {
       const updating = action === 'create' && shareLink.value && !shareLink.value.current;
       const data = action === 'open'
         ? await api<{ share: ShareLink | null }>(path)
-        : await api<{ share: ShareLink }>(path, 'POST', {});
+        : action === 'extend'
+          ? await api<{ share: ShareLink }>(path, 'PATCH', { days: shareDays.value })
+          : await api<{ share: ShareLink }>(path, 'POST', updating ? {} : { days: shareDays.value });
       shareLink.value = data.share;
+      if (action === 'extend') shareFeedback.value = '原链接的有效期已延长。';
       if (updating && data.share?.current) shareFeedback.value = '原链接已更新为最新版本，访客刷新即可查看。';
     }
   } catch (error) {
@@ -314,9 +399,11 @@ async function enterAccount() {
 }
 async function loadProjects() { projects.value = await api<Project[]>('projects'); }
 async function loadModels() {
-  models.value = await api<Model[]>('models');
+  models.value = (await api<Model[]>('models')).filter((model) => model.source === 'platform' || model.source === 'custom');
   platform.value = models.value.find((model) => model.source === 'platform') ?? null;
-  if (!models.value.some((model) => model.id === selectedModel.value)) selectedModel.value = 'platform';
+  if (!models.value.some((model) => model.id === selectedModel.value && model.available)) {
+    selectedModel.value = models.value.find((model) => model.available)?.id ?? 'platform';
+  }
 }
 async function authenticate() {
   busy.value = true;
@@ -369,18 +456,21 @@ async function restoreRoute() {
   }
 }
 function workspaceData(id: string, chat: string) {
-  return api<ProjectWorkspace>('projects/' + id + (chat ? '?chat=' + encodeURIComponent(chat) : ''));
+  const params = new URLSearchParams({ history: 'paged' });
+  if (chat) params.set('chat', chat);
+  return api<ProjectWorkspace>('projects/' + id + '?' + params);
 }
 function updateWorkspace(result: ProjectWorkspace) {
   currentProject.value = result.project;
   researchSearchAvailable.value = result.researchSearchAvailable;
   chats.value = result.chats;
   activeGeneration.value = result.activeGeneration;
+  if (result.turnIndex) turnIndex.value = result.turnIndex;
   conversation.value = result.messages;
 }
 function selectLinkedArtifact(id: string) {
   const targetType = research.value ? 'report' : ppt.value ? 'ppt' : word.value ? 'word' : null;
-  const items = targetType ? conversation.value.filter(item => item.result_type === targetType) : [];
+  const items = targetType ? turnIndex.value.filter(item => item.resultType === targetType) : [];
   selectedArtifactId.value = items.find(item => item.id === id)?.id ?? items.at(-1)?.id ?? '';
 }
 async function openProject(id: string, updateUrl = true, chat = '', artifactId = '') {
@@ -401,7 +491,6 @@ async function openProject(id: string, updateUrl = true, chat = '', artifactId =
         (result.project.revision || result.project.draftRevision || result.project.hasSavedDraft)) {
       mobileWebsitePanel.value = 'result';
     }
-    if (result.project.kind !== 'website' && selectedModel.value === 'demo') selectedModel.value = 'platform';
     selectLinkedArtifact(artifactId);
     setUrl(id, !updateUrl, chat, selectedArtifactId.value);
     connectWorkspaceStream();
@@ -424,7 +513,7 @@ async function selectChat(chat: string, updateUrl = true, force = false) {
   followThread = true;
   selectedArtifactId.value = '';
   prompt.value = chatDrafts.get(chat) ?? '';
-  conversation.value = [];
+  resetChatHistory();
   workspaceError.value = '';
   switchAttachmentChat();
   loadingChat.value = true;
@@ -483,7 +572,9 @@ function connectWorkspaceStream() {
   const id = currentProject.value?.id;
   if (!id) return;
   const chat = selectedChat.value;
-  const path = './api/projects/' + id + '/events' + (chat ? '?chat=' + encodeURIComponent(chat) : '');
+  const params = new URLSearchParams({ history: 'paged' });
+  if (chat) params.set('chat', chat);
+  const path = './api/projects/' + id + '/events?' + params;
   const stream = new EventSource(new URL(path, location.href));
   workspaceStream = stream;
   const receive = (event: MessageEvent<string>, partial: boolean) => {
@@ -546,6 +637,7 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     return;
   }
   if (result.clearedChat === chat) {
+    resetChatHistory();
     chatDrafts.delete(chat);
     prompt.value = '';
     artifactReference.value = undefined;
@@ -556,7 +648,23 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
   }
   const changed = result.project.revision !== currentProject.value?.revision;
   const generationFinished = activeGeneration.value !== null && result.activeGeneration === null;
-  if (partial) {
+  if (result.turnIndex || (partial && !knowledge.value)) {
+    const index = new Map((result.turnIndex ?? turnIndex.value).map(item => [item.id, item]));
+    if (!result.turnIndex) {
+      for (const item of result.messages) index.set(item.id, {
+        id: item.id, prompt: item.prompt.slice(0, 120), preview: item.response?.slice(0, 180) ?? '', resultType: item.result_type,
+      });
+    }
+    const loaded = new Map(conversation.value.map(item => [
+      item.id, changed && item.has_checkpoint ? { ...item, has_checkpoint: 0 } : item,
+    ]));
+    for (const item of result.messages) loaded.set(item.id, item);
+    result.turnIndex = [...index.values()];
+    result.messages = result.turnIndex.flatMap(({ id }) => {
+      const item = loaded.get(id);
+      return item ? [item] : [];
+    });
+  } else if (partial) {
     if (!result.messages.length && !changed) result.messages = conversation.value;
     else {
       const messages = new Map<string, Conversation>(conversation.value.map(item => [
@@ -571,10 +679,10 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
   const changedHistory = result.messages.length !== conversation.value.length || latest?.state !== previous?.state;
   const changedAgentEvents = latest?.agent_events?.length !== previous?.agent_events?.length;
   const previousLastDoc = (ppt.value || word.value)
-    ? conversation.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id
+    ? turnIndex.value.findLast(item => item.resultType === (ppt.value ? 'ppt' : 'word'))?.id
     : '';
   updateWorkspace(result);
-  if (selectedArtifactId.value && !conversation.value.some(item => item.id === selectedArtifactId.value)) {
+  if (selectedArtifactId.value && !turnPositions.value.has(selectedArtifactId.value)) {
     selectedArtifactId.value = ''; setUrl(id, true, chat);
   }
   if (research.value && latest?.result_type === 'report' && latest.artifact_selection?.artifactId === selectedArtifactId.value) {
@@ -586,7 +694,7 @@ function applyWorkspaceUpdate(result: ProjectWorkspace, id: string, chat: string
     if (selectedArtifactId.value) setUrl(id, true, chat, selectedArtifactId.value);
   }
   if (ppt.value || word.value) {
-    const latestDoc = conversation.value.filter(item => item.result_type === (ppt.value ? 'ppt' : 'word')).at(-1)?.id ?? '';
+    const latestDoc = turnIndex.value.findLast(item => item.resultType === (ppt.value ? 'ppt' : 'word'))?.id ?? '';
     if (latestDoc && (!selectedArtifactId.value || latestDoc !== previousLastDoc)) {
       selectedArtifactId.value = latestDoc;
       setUrl(id, true, chat, latestDoc);
@@ -611,8 +719,8 @@ async function generate(value = prompt.value, retryModel?: string, resumeMessage
   if (knowledge.value && (documentId ?? null) !== knowledgeDocumentChat) return;
   sending.value = true;
   workspaceError.value = '';
-  const modelId = retryModel && workspaceModels.value.some((model) => model.id === retryModel && model.available) ? retryModel : activeModel.value?.id;
-  const requestModel = workspaceModels.value.find((model) => model.id === modelId) ?? activeModel.value;
+  const requestModel = models.value.find((model) => model.id === retryModel && model.available) ?? activeModel.value;
+  const modelId = requestModel?.id;
   const thinking = currentProject.value.kind === 'website' && supportsThinking(requestModel)
     ? { thinking: true, reasoningEffort: selectedThinkingLevel.value.value }
     : {};
@@ -664,12 +772,6 @@ async function stopGeneration() {
     if (token === workspaceVersion) stopping.value = false;
   }
 }
-function sample() {
-  if (!demoModel.value) return;
-  selectedModel.value = demoModel.value.id;
-  prompt.value = currentProject.value?.revision ? '添加按完成状态筛选。' : '做一个待办网站，可以新增、编辑和完成任务，刷新后保留记录。';
-}
-
 function projectModal(kind: 'create' | 'rename' | 'delete', item?: Project, projectKind: ProjectKind = 'website') {
   modalError.value = '';
   modal.value = kind;
@@ -708,15 +810,21 @@ async function saveProject() {
     busy.value = false;
   }
 }
-function editModel(model?: Model) {
+function resetModelEditor() {
+  modelEditorOpen.value = false;
+  modelDraft.value.key = '';
   modalError.value = '';
   modelFeedback.value = '';
+}
+function editModel(model?: Model) {
+  resetModelEditor();
   modelDraft.value = model
     ? { id: model.id, name: model.name, baseUrl: model.baseUrl || '', model: model.model, key: '', imageInput: model.imageInput ?? 'auto' }
     : { id: '', name: '', baseUrl: '', model: '', key: '', imageInput: 'auto' };
+  modelEditorOpen.value = true;
 }
 function showModels() {
-  editModel();
+  resetModelEditor();
   modal.value = 'models';
 }
 function openAgentErrors() {
@@ -734,7 +842,7 @@ async function modelAction(action: 'test' | 'save' | 'delete') {
     } else if (action === 'delete' && id) {
       await api('models/' + id, 'DELETE');
       await loadModels();
-      editModel();
+      resetModelEditor();
       modelFeedback.value = '模型配置已删除。';
     } else {
       const result = await api<Model>('models' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', fields);
@@ -859,7 +967,7 @@ onUnmounted(() => {
       :key="currentProject.id"
       :project-id="currentProject.id"
       :project-name="currentProject.name"
-      :models="workspaceModels"
+      :models="models"
       :selected-model="selectedModel"
       :chats="chats"
       :selected-chat="selectedChat"
@@ -872,7 +980,6 @@ onUnmounted(() => {
       :workspace-error="workspaceError || streamError"
       :attachment-pending="hasPendingAttachments"
       :has-ready-image="hasReadyImage"
-      @update:selected-model="selectedModel = $event"
       @select-chat="selectChat($event)"
       @document-chat="selectDocumentChat"
       @create-chat="createChat"
@@ -908,15 +1015,34 @@ onUnmounted(() => {
             :creating-chat="creatingChat" :blocked="loadingChat || sending || hasPendingAttachments" :active-generation="activeGeneration"
             @select-chat="selectChat($event)" @create-chat="createChat" @changed="onChatChanged" />
         </header>
+        <div class="thread-area" :class="{ 'has-history-rail': turnIndex.length > 3 }">
+          <nav v-if="turnIndex.length > 3" class="history-rail" aria-label="对话轮次导航"
+            @mouseleave="historyTooltip = undefined" @scroll.passive="historyTooltip = undefined">
+            <button v-for="(item, index) in turnIndex" :key="item.id" type="button"
+              :aria-label="'第 ' + (index + 1) + ' 轮：' + item.prompt"
+              :aria-current="(activeTurn || conversation.at(-1)?.id) === item.id ? 'true' : undefined"
+              @mouseenter="showHistoryTooltip($event, item)" @focus="showHistoryTooltip($event, item)"
+              @blur="historyTooltip = undefined" @click="loadHistory(item.id, true)"></button>
+          </nav>
+          <div v-if="historyTooltip" class="history-tooltip" aria-hidden="true" :style="{ top: historyTooltipTop + 'px' }">
+            <strong>{{ historyTooltip.prompt }}</strong>
+            <span v-if="historyTooltip.preview">{{ historyTooltip.preview }}</span>
+          </div>
         <div ref="thread" class="thread" aria-live="polite" @scroll.passive="onThreadScroll">
           <div ref="threadContent" class="thread-content">
           <p v-if="loadingChat" class="meta">正在加载对话…</p>
+          <p v-if="historyError" class="error" role="alert">{{ historyError }}</p>
           <div v-else-if="!conversation.length" class="empty-thread">
             <span class="large-icon"><Sparkles :size="22" /></span>
             <h2>{{ knowledge ? '想从资料中了解什么？' : research ? '你想了解什么？' : ppt ? '想做什么主题的 PPT？' : word ? '想撰写什么 Word 文档？' : currentProject.revision ? '这次想做什么？' : '你想做什么网站？' }}</h2>
             <p>{{ knowledge ? '文件解析完成后，可以提问并查看答案引用的原文。' : research ? '可以直接提问，也可以让助手调研并生成带来源的报告。' : ppt ? '描述主题、受众、页数或风格要求，Agent 会先在浏览器完成排版检查再输出。' : word ? '描述文档主题、用途、章节或内容要求，Agent 会先完成 A4 排版检查再输出。' : currentProject.revision ? '可以提问，也可以继续修改当前网站。' : '说说要实现的功能，生成后可以继续在这里修改。' }}</p>
           </div>
-          <div v-for="item in conversation" :key="item.id" class="message-pair">
+          <template v-for="(item, index) in conversation" :key="item.id">
+          <button v-if="hasHistoryGap(item.id, conversation[index - 1]?.id)" class="quiet history-more"
+            type="button" :disabled="historyBusy" @click="loadHistory(item.id)">
+            {{ historyBusy ? '正在加载历史…' : '加载更早的 3 轮' }}
+          </button>
+          <div :id="'turn-' + item.id" class="message-pair">
             <div class="user-turn">
               <div v-if="item.attachments?.length" class="message-attachments" aria-label="本轮附带文件">
                 <button v-for="file in item.attachments" :key="file.id" type="button"
@@ -966,14 +1092,13 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
+          </template>
+        </div>
         </div>
         </div>
         <div class="editor-area">
           <div v-if="activeModel?.source === 'platform' && !activeModel.available" class="model-note">
-            <CircleAlert :size="15" /><span>平台 DeepSeek 尚未配置。<button class="link" @click="showModels">添加自己的 Key</button><template v-if="demoModel && currentProject.kind === 'website'">，或<button class="link" @click="sample">试用待办演示</button>。</template></span>
-          </div>
-          <div v-else-if="activeModel?.source === 'demo'" class="model-note">
-            <CircleAlert :size="15" /><span>离线样例只生成待办网站。<button class="link" @click="sample">{{ currentProject.revision ? '填入修改示例' : '填入需求示例' }}</button></span>
+            <CircleAlert :size="15" /><span>平台 DeepSeek 尚未配置。<button class="link" @click="showModels(); editModel()">添加自己的 Key</button></span>
           </div>
           <div v-else-if="research && !researchSearchAvailable" class="model-note">
             <CircleAlert :size="15" /><span>网页搜索尚未配置，可提供公开 HTTPS 链接或 API 地址。</span>
@@ -988,7 +1113,7 @@ onUnmounted(() => {
             @dragenter="onComposerDragEnter" @dragover="onComposerDragOver"
             @dragleave="onComposerDragLeave" @drop="onComposerDrop">
             <input v-if="supportsAttachments" ref="attachmentPicker" type="file" :accept="attachmentAccept" multiple hidden @change="onAttachmentInput">
-            <div v-if="supportsAttachments && attachmentDragging" class="composer-drop-hint">松开以上传文件到当前对话（单文件最大 10 MB）</div>
+            <div v-if="supportsAttachments && attachmentDragging" class="composer-drop-hint">松开以上传文件到当前对话（单文件最大 20 MB）</div>
             <ChatAttachmentChips v-if="supportsAttachments" :files="attachments" removable :removing="removingAttachment"
               @open="openAttachmentPreview" @remove="removeAttachment" />
             <QuoteReference v-if="artifactReference" class="artifact-selection-reference"
@@ -997,30 +1122,33 @@ onUnmounted(() => {
             <textarea ref="composerText" v-model="prompt" @keydown.enter="sendOnEnter" @paste="onComposerPaste"
               :aria-label="knowledge ? '知识库问题' : research ? '调研主题' : ppt ? 'PPT 需求' : word ? 'Word 文档需求' : '建站需求'"
               :placeholder="knowledge ? '根据上传的资料提问…' : research ? '提问、继续讨论，或粘贴/上传文件生成调研报告…' : ppt ? '描述 PPT 主题、页数、风格，或粘贴/上传参考文件…' : word ? '描述 Word 文档主题、章节、受众，或粘贴/上传参考文件…' : currentProject.revision ? '提问、粘贴/上传文件，或描述你想修改的地方…' : '提问、粘贴/上传参考文件，或描述你想生成的网站…'" rows="3" maxlength="6000"></textarea>
-            <div v-if="showThinkingControls" class="composer-thinking">
-              <label for="thinking-effort">思考强度</label>
-              <div class="thinking-slider" :style="{ '--thinking-progress': (thinkingLevel * 50) + '%' }">
-                <div class="thinking-track" aria-hidden="true">
-                  <span v-for="(level, index) in thinkingLevels" :key="level.value" :class="{ reached: index <= thinkingLevel }"></span>
-                </div>
-                <input id="thinking-effort" v-model.number="thinkingLevel" type="range" min="0" :max="thinkingLevels.length - 1"
-                  step="1" :aria-valuetext="selectedThinkingLevel.label" />
-              </div>
-              <span class="thinking-value" aria-hidden="true">{{ selectedThinkingLevel.label }}</span>
-            </div>
             <div class="composer-actions">
+              <div v-if="showThinkingControls" class="thinking-popover">
+                <button class="quiet thinking-trigger" type="button" aria-haspopup="dialog" :aria-expanded="thinkingPopoverOpen"
+                  @click="thinkingPopoverOpen = !thinkingPopoverOpen">
+                  <Sparkles :size="15" /> 思考：{{ selectedThinkingLevel.label }}
+                </button>
+                <div v-if="thinkingPopoverOpen" class="thinking-popover-panel" role="dialog" aria-label="思考强度设置" @click.stop>
+                  <div class="thinking-popover-heading"><strong>思考强度</strong><span>{{ selectedThinkingLevel.label }}</span></div>
+                  <div class="thinking-slider" :style="{ '--thinking-progress': (thinkingLevel * 50) + '%' }">
+                    <div class="thinking-track" aria-hidden="true">
+                      <span v-for="(level, index) in thinkingLevels" :key="level.value" :class="{ reached: index <= thinkingLevel }"></span>
+                    </div>
+                    <input id="thinking-effort" v-model.number="thinkingLevel" type="range" min="0" :max="thinkingLevels.length - 1"
+                      step="1" :aria-valuetext="selectedThinkingLevel.label" />
+                  </div>
+                  <div class="thinking-level-labels" aria-hidden="true"><span v-for="level in thinkingLevels" :key="level.value">{{ level.label }}</span></div>
+                </div>
+              </div>
               <div class="model-choice">
-                <select v-model="selectedModel" aria-label="调用模型">
-                  <option v-for="model in workspaceModels" :key="model.id" :value="model.id">{{ modelLabel(model) }}</option>
-                </select>
-                <button class="icon" aria-label="打开模型设置" type="button" @click="showModels"><Settings2 :size="17" /></button>
-                <button v-if="supportsAttachments" class="quiet attach-trigger" type="button"
+                <button class="icon" aria-label="打开模型设置" title="模型设置" type="button" @click="showModels"><Settings2 :size="17" /></button>
+                <button v-if="supportsAttachments" class="icon" type="button"
                   :disabled="attachmentUploading || loadingChat"
-                  :title="attachmentMineru ? '上传或直接粘贴文件（Excel/Word/PPT/PDF/图片/文本，单文件最大 10 MB）' : '上传或粘贴图片和文本文件（单文件最大 10 MB）'"
+                  :aria-label="attachmentUploading ? '正在上传文件' : '上传文件'"
+                  :title="attachmentMineru ? '上传或直接粘贴文件（Excel/Word/PPT/PDF/图片/文本，单文件最大 20 MB）' : '上传或粘贴图片和文本文件（单文件最大 20 MB）'"
                   @click="attachmentPicker?.click()">
-                  <LoaderCircle v-if="attachmentUploading" class="spin" :size="15" />
-                  <Paperclip v-else :size="15" />
-                  <span>{{ attachmentUploading ? '上传中…' : '上传文件' }}</span>
+                  <LoaderCircle v-if="attachmentUploading" class="spin" :size="17" aria-hidden="true" />
+                  <Paperclip v-else :size="17" aria-hidden="true" />
                 </button>
               </div>
               <button v-if="activeGeneration && runningInAnotherChat" class="quiet" type="button" @click="selectChat(activeGeneration.chat_id ?? '')"><LoaderCircle class="spin" :size="14" /> 查看正在生成的对话</button>
@@ -1088,10 +1216,18 @@ onUnmounted(() => {
               <span v-if="fileSizes[sourceFile]" class="source-file-size">· {{ fileSizes[sourceFile] }}</span>
             </header>
             <div v-if="material" class="source-file-meta">
-              <span>Agent 资料</span>
+              <span>{{ material.upload ? '上传原件' : 'Agent 资料' }}</span>
               <a :href="materialDownloadUrl" :download="sourceDownloadName">下载文件</a>
+              <template v-if="material.upload && material.text && (materialPage > 1 || materialHasNext)">
+                <button type="button" :disabled="materialPage === 1 || materialText === null" @click="materialPage--">上一页</button>
+                <span>第 {{ materialPage }} 页</span>
+                <button type="button" :disabled="!materialHasNext" @click="materialPage++">下一页</button>
+              </template>
             </div>
             <p v-if="materialError" class="error notice" role="alert">{{ materialError }}</p>
+            <div v-else-if="material?.image && materialDownloadUrl" class="source-image-pane">
+              <KnowledgeImagePreview :key="materialDownloadUrl" :src="materialDownloadUrl + '&image=1'" :name="sourceFile" />
+            </div>
             <div v-else-if="material && (!material.text || materialText === null)" class="source-file-meta">
               <span>{{ material.text ? '正在读取资料…' : '下载查看文件内容' }}</span>
             </div>
@@ -1135,7 +1271,7 @@ onUnmounted(() => {
         </template>
       </template>
       <template v-else-if="modal === 'share'">
-        <p class="description">知道链接的人可以打开并操作预览，无需登录。访客使用独立数据，链接创建后 24 小时失效。</p>
+        <p class="description">知道链接的人可以打开并操作预览，无需登录。访客使用独立数据。</p>
         <div v-if="shareLink" class="stack">
           <label>分享链接
             <span class="share-copy">
@@ -1146,21 +1282,33 @@ onUnmounted(() => {
           <p class="meta">正在分享版本 {{ shareLink.version }} · {{ formatDate(shareLink.expires) }} 到期</p>
           <p v-if="!shareLink.current" class="description">项目已有新版本。更新后，访客仍可使用这条链接。</p>
         </div>
+        <label>{{ shareLink ? '新的有效期（从现在起）' : '分享有效期' }}
+          <select v-model.number="shareDays" :disabled="busy">
+            <option v-for="day in 7" :key="day" :value="day">{{ day }} 天</option>
+          </select>
+        </label>
         <p v-if="modalError" class="error" role="alert">{{ modalError }}</p>
         <p v-if="shareFeedback" class="success" role="status">{{ shareFeedback }}</p>
         <div class="dialog-actions wrap">
           <button v-if="shareLink" class="quiet danger-text" :disabled="busy" @click="manageShare('revoke')">撤销链接</button>
+          <button v-if="shareLink" :disabled="busy" @click="manageShare('extend')">延长有效期</button>
           <button v-if="shareLink && !shareLink.current" class="primary" :disabled="busy" @click="manageShare('create')">{{ busy ? '正在更新…' : '更新到最新版本' }}</button>
           <button v-if="!shareLink" class="primary" :disabled="busy" @click="manageShare('create')">{{ busy ? '请稍候…' : '创建分享链接' }}</button>
         </div>
       </template>
       <template v-else-if="modal === 'models'">
-        <p class="description">平台默认使用 DeepSeek。你也可以添加兼容 OpenAI Chat Completions 的接口。</p>
-        <div v-if="customModels.length" class="saved-models">
-          <button v-for="model in customModels" :key="model.id" :aria-pressed="modelDraft.id === model.id" @click="editModel(model)">{{ model.name }}</button>
-          <button class="quiet" @click="editModel()"><Plus :size="15" /> 添加</button>
+        <div class="stack">
+          <label>调用模型
+            <select v-model="selectedModel" :disabled="busy" @change="resetModelEditor">
+              <option v-for="model in models" :key="model.id" :value="model.id" :disabled="!model.available">{{ modelLabel(model) }}</option>
+            </select>
+          </label>
+          <div class="dialog-actions wrap">
+            <button v-if="activeModel?.source === 'custom'" type="button" :disabled="busy" @click="editModel(activeModel)">编辑当前模型</button>
+            <button type="button" :disabled="busy" @click="editModel()"><Plus :size="15" /> 添加自定义模型</button>
+          </div>
         </div>
-        <form class="stack" @submit.prevent="modelAction('save')">
+        <form v-if="modelEditorOpen" class="stack" @submit.prevent="modelAction('save')">
           <label>配置名称<input v-model.trim="modelDraft.name" required maxlength="48" placeholder="例如：我的 DeepSeek"></label>
           <label>接口地址（Base URL）<input v-model.trim="modelDraft.baseUrl" type="url" required maxlength="500" placeholder="https://api.example.com/v1"></label>
           <label>模型名<input v-model.trim="modelDraft.model" required maxlength="160" placeholder="例如 deepseek-flash"></label>
@@ -1172,14 +1320,14 @@ onUnmounted(() => {
             </select>
           </label>
           <label>API Key<input v-model.trim="modelDraft.key" type="password" autocomplete="new-password" :required="!modelDraft.id" maxlength="1024" :placeholder="modelDraft.id ? '留空保留现有 Key' : '输入 API Key'"></label>
-          <p v-if="modalError" class="error" role="alert">{{ modalError }}</p>
-          <p v-if="modelFeedback" class="success" role="status"><Check :size="16" /> {{ modelFeedback }}</p>
           <div class="dialog-actions wrap">
             <button v-if="modelDraft.id" type="button" class="quiet danger-text" :disabled="busy" @click="modelAction('delete')"><Trash2 :size="15" /> 删除配置</button>
             <button type="button" :disabled="busy" @click="modelAction('test')">测试连接</button>
             <button class="primary" :disabled="busy" type="submit">{{ busy ? '处理中…' : '保存并选用' }}</button>
           </div>
         </form>
+        <p v-if="modalError" class="error" role="alert">{{ modalError }}</p>
+        <p v-if="modelFeedback" class="success" role="status"><Check :size="16" /> {{ modelFeedback }}</p>
       </template>
       <form v-else class="stack" @submit.prevent="saveProject">
         <p v-if="modal === 'delete'">确定删除「{{ target?.name }}」吗？{{ target?.kind === 'knowledge' ? '该知识库的对话和文件解析内容将一起删除。' : target?.kind === 'research' ? '该项目的对话和报告将一起删除。' : target?.kind === 'ppt' ? '该项目的对话和所有 PPT 版本将一起删除。' : target?.kind === 'word' ? '该项目的对话和所有 Word 文档版本将一起删除。' : '该项目的对话、源码和预览数据将一起删除。' }}</p>

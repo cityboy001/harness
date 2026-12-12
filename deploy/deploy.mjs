@@ -1,14 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, stat } from 'node:fs/promises';
 import { once } from 'node:events';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { parseArgs, promisify } from 'node:util';
 import ssh2 from 'ssh2';
 import { create } from 'tar';
-import { buildFrontend } from './build-cache.mjs';
+import { buildFrontend, frontendBuildInputs } from './build-cache.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
@@ -23,6 +24,7 @@ const options = {
   'force-build': { type: 'boolean' },
   'skip-tests': { type: 'boolean' },
   'check-ssh': { type: 'boolean' },
+  'build-only': { type: 'boolean' },
 };
 
 function run(command, args, settings = {}) {
@@ -66,18 +68,57 @@ function windowsBindAddress() {
   return address;
 }
 
-async function buildAndTest(args) {
+async function buildAndTest(args, directory) {
   const env = {
     ...process.env,
+    ...(windows && { TEMP: directory, TMP: directory }),
     BUILDER_TEST_CHROMIUM: resolve(args.chromium),
   };
   const npm = windows ? 'npm.cmd' : 'npm';
-  const settings = { env, shell: windows };
+  const staged = windows && !args['reuse-dependencies'];
+  const cwd = staged ? directory : root;
+  const settings = { env, shell: windows, cwd };
+  let installed = false;
+  async function ensureDependencies() {
+    if (installed || args['reuse-dependencies']) return;
+    if (staged) {
+      const inputs = args['skip-tests'] ? frontendBuildInputs : [...frontendBuildInputs, 'server', 'test', 'deploy/backup.mjs'];
+      for (const name of inputs) {
+        const source = join(root, name);
+        if (await stat(source).catch(error => { if (error.code !== 'ENOENT') throw error; })) {
+          await cp(source, join(cwd, name), { recursive: true });
+        }
+      }
+    }
+    run(npm, ['ci'], settings);
+    installed = true;
+  }
   run('git', ['status', '--short']);
-  if (!args['reuse-dependencies']) run(npm, ['ci'], settings);
-  const built = await buildFrontend(root, env, () => run(npm, ['run', 'build'], settings), { force: args['force-build'] });
+  const built = await buildFrontend(root, env, async () => {
+    await ensureDependencies();
+    run(npm, ['run', 'build'], settings);
+    if (staged) {
+      const output = join(root, 'dist');
+      const previous = join(directory, 'previous-dist');
+      const hadOutput = await rename(output, previous).then(() => true, error => {
+        if (error.code !== 'ENOENT') throw error;
+        return false;
+      });
+      try {
+        await cp(join(cwd, 'dist'), output, { recursive: true });
+      } catch (error) {
+        await rm(output, { recursive: true, force: true });
+        if (hadOutput) await rename(previous, output);
+        throw error;
+      }
+    }
+  }, { force: args['force-build'] });
   if (!built) console.log('Reusing verified frontend build from dist.');
-  if (!args['skip-tests']) run(npm, ['test', '--', '--test-concurrency=1'], settings);
+  if (!args['skip-tests']) {
+    await ensureDependencies();
+    if (staged && !built) await cp(join(root, 'dist'), join(cwd, 'dist'), { recursive: true });
+    run(npm, ['test', '--', '--test-concurrency=1'], settings);
+  }
 }
 
 export async function packageArchive(archive) {
@@ -140,11 +181,14 @@ function serverHostKeys(host, port, file) {
   };
 }
 
-async function connectServer(login, bindAddress, knownHosts = join(homedir(), '.ssh', 'known_hosts')) {
+async function connectServer(login, bindAddress, knownHosts = join(homedir(), '.ssh', 'known_hosts'), readyTimeout = 20000) {
   const port = login.port ?? 22;
   const verification = serverHostKeys(login.host, port, knownHosts);
   const client = new ssh2.Client();
-  const ready = once(client, 'ready');
+  const ready = Promise.race([
+    once(client, 'ready'),
+    once(client, 'close').then(() => { throw new Error('SSH closed before authentication completed.'); }),
+  ]);
   client.on('error', error => console.error('SSH: ' + error.message));
 
   try {
@@ -153,7 +197,7 @@ async function connectServer(login, bindAddress, knownHosts = join(homedir(), '.
       port,
       localAddress: bindAddress,
       ...verification,
-      readyTimeout: 20000,
+      readyTimeout,
       keepaliveInterval: 15000,
       keepaliveCountMax: 3,
     });
@@ -166,12 +210,55 @@ async function connectServer(login, bindAddress, knownHosts = join(homedir(), '.
   }
 }
 
+class ReleaseStatusUnknown extends Error {}
+
+async function readReleaseResult(login, bindAddress, knownHosts, release, deadline) {
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const client = await connectServer(login, bindAddress, knownHosts, Math.min(10000, remaining()));
+  let timeout;
+  try {
+    const path = '/srv/ai-site-builder/.release-' + release + '/.deploy-result';
+    const read = async () => {
+      const channel = await promisify(client.exec.bind(client))('if [ -f ' + path + ' ]; then cat -- ' + path + '; fi');
+      const closed = once(channel, 'close');
+      let output = '';
+      channel.on('data', chunk => { output += chunk.toString(); });
+      const [status] = await closed;
+      return status === 0 ? output.trim() : '';
+    };
+    const expired = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('SSH status check timed out.')), Math.min(10000, remaining()));
+    });
+    return await Promise.race([read(), expired]);
+  } finally {
+    clearTimeout(timeout);
+    client.destroy();
+  }
+}
+
+export async function recoverReleaseResult(readResult, release, digest, timeoutMs = 180000) {
+  console.log('SSH 未收到发布结果，正在重连核对版本 ' + release + '…');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await readResult(deadline).catch(() => '');
+    if (result === 'live ' + digest) {
+      console.log('服务器已确认该版本通过上线验收。');
+      return;
+    }
+    if (result === 'failed ' + digest) throw new Error('服务器确认版本 ' + release + ' 发布失败，请查看远端日志。');
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await wait(Math.min(5000, remaining));
+  }
+  throw new ReleaseStatusUnknown('暂未确认版本 ' + release + ' 的结果。请先核对远端状态，再决定是否重跑。');
+}
+
 export async function publish(login, bindAddress, archive, release, digest, knownHosts) {
   if (!/^\d{8}T\d{6}Z$/.test(release) || !/^[a-f0-9]{64}$/.test(digest)) {
     throw new Error('Invalid release identifier or SHA-256.');
   }
   const script = (await readFile(join(import.meta.dirname, 'release.sh'), 'utf8')).replace(/\r\n/g, '\n');
   const client = await connectServer(login, bindAddress, knownHosts);
+  let status;
   try {
     const name = basename(archive);
     const pending = name + '.part';
@@ -194,31 +281,44 @@ export async function publish(login, bindAddress, archive, release, digest, know
     }
     console.log('Uploaded ' + name);
 
-    const channel = await promisify(client.exec.bind(client))('bash -s -- ' + release + ' ' + digest);
-    const closed = once(channel, 'close');
-    channel.pipe(process.stdout, { end: false });
-    channel.stderr.pipe(process.stderr, { end: false });
-    channel.end(script);
-    const [status] = await closed;
-    if (status !== 0) throw new Error('Remote release ' + release + ' failed. See the server output above.');
+    try {
+      const channel = await promisify(client.exec.bind(client))('bash -s -- ' + release + ' ' + digest);
+      const closed = once(channel, 'close');
+      channel.once('exit', code => { status = code; });
+      channel.pipe(process.stdout, { end: false });
+      channel.stderr.pipe(process.stderr, { end: false });
+      channel.end(script);
+      const [code] = await closed;
+      status ??= code;
+    } catch (error) {
+      console.error('SSH: ' + error.message);
+    }
   } finally {
     client.end();
   }
+  if (status === 0) return;
+  if (Number.isInteger(status)) throw new Error('Remote release ' + release + ' failed. See the server output above.');
+  await recoverReleaseResult(deadline => readReleaseResult(login, bindAddress, knownHosts, release, deadline), release, digest);
 }
 
 async function main() {
   const { values: args } = parseArgs({ options });
   if (args.help) {
     console.log('Usage: node deploy/deploy.mjs [--credentials FILE] [--bind-address IP] [--chromium PATH]\n' +
-      '                        [--reuse-dependencies] [--force-build] [--skip-tests] [--check-ssh] [--auto-bind]');
+      '                        [--reuse-dependencies] [--force-build] [--skip-tests] [--check-ssh] [--build-only] [--auto-bind]');
     return;
   }
-  const login = await credentials(args.credentials);
-  const bindAddress = args['bind-address'] || (args['auto-bind'] ? windowsBindAddress() : undefined);
-  const connection = await connectServer(login, bindAddress);
-  connection.end();
-  console.log('SSH login verified for ' + login.host + '.');
-  if (args['check-ssh']) return;
+  let login;
+  let bindAddress;
+  if (args['build-only'] && args['check-ssh']) throw new Error('Choose either --build-only or --check-ssh.');
+  if (!args['build-only']) {
+    login = await credentials(args.credentials);
+    bindAddress = args['bind-address'] || (args['auto-bind'] ? windowsBindAddress() : undefined);
+    const connection = await connectServer(login, bindAddress);
+    connection.end();
+    console.log('SSH login verified for ' + login.host + '.');
+    if (args['check-ssh']) return;
+  }
   if (!args['skip-tests']) {
     const chromium = await stat(resolve(args.chromium)).catch(error => {
       if (error.code !== 'ENOENT') throw error;
@@ -226,13 +326,20 @@ async function main() {
     });
     if (!chromium?.isFile()) throw new Error('Set --chromium to the path of an installed Chromium browser.');
   }
-  await buildAndTest(args);
-  const release = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
-  const directory = await mkdtemp(join(tmpdir(), 'builder-deploy-'));
+  const temporaryRoot = windows ? join(root, '.deploy-tmp') : tmpdir();
+  if (windows) await mkdir(temporaryRoot, { recursive: true });
+  const directory = await mkdtemp(join(temporaryRoot, 'builder-deploy-'));
+  let release;
   try {
+    await buildAndTest(args, directory);
+    release = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
     const archive = join(directory, 'builder-' + release + '.tar.gz');
     const digest = await packageArchive(archive);
     console.log('Prepared release ' + release);
+    if (args['build-only']) {
+      console.log('Local build and archive check passed.');
+      return;
+    }
     await publish(login, bindAddress, archive, release, digest);
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -243,7 +350,8 @@ async function main() {
 if (import.meta.main) {
   try { await main(); }
   catch (error) {
-    console.error('Deployment failed: ' + error.message);
-    process.exitCode = 1;
+    const unknown = error instanceof ReleaseStatusUnknown;
+    console.error(unknown ? error.message : 'Deployment failed: ' + error.message);
+    process.exitCode = unknown ? 2 : 1;
   }
 }

@@ -5,14 +5,12 @@ import { CommandArgumentError, ensureObject } from './web-command.mjs';
 export const browserOperationInstructions = readFileSync(new URL('./browser-operation.md', import.meta.url), 'utf8').trim();
 
 const { page, viewport, actions } = browserTool.function.parameters.properties;
-const actionNames = ['inspect', 'screenshot', 'click', 'fill', 'select', 'press', 'scroll', 'scroll_until', 'wait_for'];
+const { acceptanceId: _acceptanceId, ...sharedActionFields } = actions.items.properties;
 const actionFields = {
-  action: { type: 'string', enum: actionNames },
-  selector: actions.items.properties.selector,
-  value: actions.items.properties.value,
-  timeoutMs: actions.items.properties.timeoutMs,
-  match: actions.items.properties.match,
+  ...sharedActionFields,
+  comparison: { ...sharedActionFields.comparison, enum: ['min', 'max', 'equals'] }
 };
+const actionSchema = browserActionSchema(actionFields, true);
 const operations = {
   open: ['page', 'viewport', 'actions'],
   list: [],
@@ -26,8 +24,8 @@ const properties = {
   documentId: { type: 'string', description: '仅 act 可用，按需复制 browserPage.current.id 或 pages[].id。文档已跳转或待刷新时跳过本次所有步骤。' },
   page: { ...page, description: '仅用于 open、navigate。项目内的 HTML 路径，可带查询参数和锚点，例如 herb.html?id=shigao。open 默认为 index.html，navigate 必填。' },
   viewport: { ...viewport, description: '仅用于 open。默认 1050 × 730，宽 280–1920，高 240–1600。' },
-  actions: { ...actions, minItems: 0, description: 'open、navigate 只打开页面时可省略，空数组等同省略。act 需要至少一个操作，例如 [{"action":"inspect"}]。正式断言用 run_command 的 checks。',
-    items: browserActionSchema(actionFields) }
+  actions: { ...actions, minItems: 0, description: '按顺序执行交互与即时断言。open、navigate 只打开页面时可省略，空数组等同省略。act 至少需要一步。交付验收用 run_command 的 checks。',
+    items: actionSchema }
 };
 
 const requiredFields = { open: [], list: [], act: ['tabId', 'actions'], navigate: ['tabId', 'page'], close: [] };
@@ -46,7 +44,7 @@ export const browserOperationTool = {
   type: 'function',
   function: {
     name: 'browser_operate',
-    description: '打开、列出、导航、关闭项目预览标签页，在同一 tabId 上逐步点击、填写、读 DOM 或截图。每次调用后根据结果决定下一步。正式断言和交付验收用 run_command 的 checks。',
+    description: '打开、列出、导航或关闭项目标签页。在当前页面点击、填写、读 DOM、截图或执行即时断言。交付验收用 run_command 的 checks。',
     parameters: { type: 'object', properties, required: ['operation'], additionalProperties: false, anyOf: operationSchemas }
   }
 };
@@ -89,15 +87,15 @@ export function validateBrowserOperation(input) {
     const { actions: _emptyActions, ...navigation } = input;
     return { ...navigation, ...destination };
   }
-  if (Array.isArray(steps)) {
-    for (const [index, step] of steps.entries()) {
-      if (!actionNames.includes(step?.action)) {
-        throw new CommandArgumentError('第 ' + (index + 1) + ' 步只支持 ' + actionNames.join('、') + '。断言用 run_command 的 checks。');
-      }
-      ensureObject(step, actionFields, '第 ' + (index + 1) + ' 步');
-    }
-  }
-  const error = previewActionError(steps);
+  const options = { allowLayoutBaseline: false };
+  const error = previewActionError(steps, undefined, options);
   if (error) throw new CommandArgumentError('actions 无效。' + error.replace(/^tests/u, 'actions'));
-  return { ...input, ...destination, actions: previewActions(steps) };
+  for (const [index, step] of steps.entries()) {
+    const { properties: fields } = actionSchema.anyOf.find(schema => schema.properties.action.enum[0] === step.action);
+    if (Object.hasOwn(step, 'acceptanceId') || Object.hasOwn(step, 'precondition')) {
+      throw new CommandArgumentError('第 ' + (index + 1) + ' 步的 acceptanceId 和 precondition 只用于 run_command 的正式验收。即时断言请省略这些字段。');
+    }
+    ensureObject(step, fields, '第 ' + (index + 1) + ' 步 ' + step.action);
+  }
+  return { ...input, ...destination, actions: previewActions(steps, undefined, options) };
 }

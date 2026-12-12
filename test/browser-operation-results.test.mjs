@@ -39,12 +39,25 @@ test('optional observation targets and screenshot scale accept null as omission'
   }
 });
 
+test('interactive and formal assertions explain invalid selectors and values', () => {
+  const malformed = { action: 'assert_value', selector: null, value: null };
+  for (const validate of [
+    () => validateBrowserOperation({ operation: 'open', actions: [{ action: 'inspect' }, malformed] }),
+    () => validateCommand({ checks: { actions: [{ action: 'inspect' }, malformed] } }),
+  ]) {
+    assert.throws(validate, /第 2 步.*selector 实际为null.*value 实际为null.*""/);
+  }
+  assert.throws(() => validateBrowserOperation({ operation: 'open', actions: [
+    { action: 'assert_layout', selector: '#editor', metric: 'rightInset', scope: '#workspace', comparison: 'not_increase' },
+  ] }), /需要基线.*run_command/);
+});
+
 test('browser operations accept local query and hash while keeping click targets unique', {
   skip: !executablePath,
 }, async t => {
   const files = {
     'index.html': '<button hidden class="row">Hidden</button><button class="row">Visible</button><button class="row">Another</button>' +
-      '<output id="destination"></output><script>document.querySelector("#destination").textContent = location.search + location.hash</script>',
+      '<input id="title"><output id="destination"></output><script>document.querySelector("#destination").textContent = location.search + location.hash</script>',
     'server.js': 'function handle() { return {status:200,body:{ok:true}} }',
   };
   const workspace = await createCandidateWorkspace({ files }, { executablePath });
@@ -59,6 +72,23 @@ test('browser operations accept local query and hash while keeping click targets
   assert.equal(open.browserPage.current.search, '?id=shigao');
   assert.equal(open.browserPage.current.hash, '#read');
   const tabId = open.browserPage.current.tabId;
+  const filled = await browse({ operation: 'act', tabId, actions: [{ action: 'fill', selector: '#title', value: 'Saved' }] });
+  assert.equal(filled.status, 'passed', filled.error);
+  const instant = await browse({ operation: 'act', tabId, actions: [
+    { action: 'assert_value', selector: '#title', value: 'Saved' },
+    { action: 'assert_text', selector: '#destination', value: '?id=shigao#read' },
+    { action: 'assert_count', selector: '.row', minCount: 2, maxCount: 2 },
+    { action: 'assert_layout', selector: '#title', scope: 'body', metric: 'leftInset', comparison: 'min', limit: 0 },
+  ] });
+  assert.equal(instant.status, 'passed', JSON.stringify(instant.steps));
+  assert.equal(instant.browserPage.current.tabId, tabId);
+  assert.equal(instant.evidence, undefined);
+  const mismatch = await browse({ operation: 'act', tabId, actions: [
+    { action: 'assert_value', selector: '#title', value: 'Different' },
+    { action: 'fill', selector: '#title', value: 'Unreachable' },
+  ] });
+  assert.equal(mismatch.status, 'failed');
+  assert.equal(mismatch.steps.length, 1);
   const strictWait = await browse({ operation: 'act', tabId, actions: [{ action: 'wait_for', selector: '.row', match: 'unique' }] });
   assert.equal(strictWait.status, 'failed');
   assert.match(strictWait.steps[0].error, /匹配到 3 个元素/);
